@@ -2,6 +2,10 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 ROOT := ..
 BUILD := .build
+# Same LVGL tree the firmware builds against, including the icon-set hook the
+# main Makefile applies (see ../lvgl-patch.mk).
+LVGL_DIR := $(abspath $(ROOT)/lvgl)
+include $(ROOT)/lvgl-patch.mk
 CPPFLAGS += -I$(ROOT)
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections
@@ -20,10 +24,46 @@ CORE = $(ROOT)/src/system/streaming/subsonic.c \
        $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/md5.c \
        $(ROOT)/src/system/core/config.c $(ROOT)/src/system/playback/playlist.c
 
-.PHONY: test sanitize clean extractkeys qobuz
+.PHONY: test sanitize clean extractkeys qobuz gbdb sdhealth sdhealth-keys
 
 test: $(BUILD)/test_subsonic
 	python3 run_subsonic_tests.py $(BUILD)/test_subsonic
+
+# Tape Deck worker tests: a fake capture/output PCM and a real temporary card.
+.PHONY: tapedeck tools-ui
+tapedeck: $(BUILD)/test_taperecorder $(BUILD)/test_tapepads
+	$(BUILD)/test_taperecorder
+	$(BUILD)/test_tapepads
+
+$(BUILD)/test_taperecorder: test_taperecorder.c $(ROOT)/src/system/audio/taperecorder.c \
+                            $(ROOT)/src/system/audio/taperecorder.h $(ROOT)/webemu/alsa/asoundlib.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -I$(ROOT)/webemu $(CFLAGS) -DTAPE_SOUND_CLASS='"sound"' -DTAPE_ASOUND_ROOT='"asound"' \
+		-DTAPE_REC_LIMIT_SECONDS=1 -o $@ $(filter %.c,$^) $(LDFLAGS) -Wl,--wrap=time,--wrap=fsync $(LDLIBS)
+
+$(BUILD)/test_tapepads: test_tapepads.c $(ROOT)/src/system/audio/tapepads.c $(ROOT)/src/system/audio/tapepads.h \
+                       $(ROOT)/src/system/audio/tapewav.c $(ROOT)/src/system/audio/tapewav.h \
+                       $(ROOT)/src/system/audio/tapemix.c $(ROOT)/src/system/audio/tapemix.h \
+                       $(ROOT)/src/system/audio/tapestore.c $(ROOT)/src/system/audio/tapestore.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DTAPE_MIX_LIMIT_SECONDS=2 -o $@ $(filter %.c,$^) $(LDFLAGS) \
+		-Wl,--wrap=time,--wrap=fsync,--wrap=write $(LDLIBS)
+
+tools-ui: $(BUILD)/test_tools_pages
+	$(BUILD)/test_tools_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+# Game Boy ROM naming and optional Cover Art matching. No LVGL or emulator core.
+gbdb: $(BUILD)/test_gbdb
+	$(BUILD)/test_gbdb
+
+$(BUILD)/test_gbdb: test_gbdb.c $(ROOT)/src/system/gearboy/gbdb.c $(ROOT)/src/system/gearboy/gbdb.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_gbdb.c $(ROOT)/src/system/gearboy/gbdb.c $(LDFLAGS) $(LDLIBS)
+
+# Everything Subsonic: the bridge and its mock server, the download worker
+# against a real temporary card, and the pages drawn with LVGL.
+.PHONY: subsonic-all
+subsonic-all: test subsonicdl subsonic-ui
 
 # Pseudo-files (procfs/configfs) can have zero size or reject seeking.
 .PHONY: readfile
@@ -88,12 +128,24 @@ $(BUILD)/test_qobuzdl: test_qobuzdl.c $(ROOT)/src/system/streaming/qobuzdl.c $(R
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -I$(ROOT)/lvgl $(CFLAGS) -Wno-error=format-truncation -DLV_CONF_INCLUDE_SIMPLE=1 -DHOST_BUILD -o $@ test_qobuzdl.c $(ROOT)/src/system/streaming/qobuzdl.c $(ROOT)/src/system/streaming/podcastdl.c $(LDFLAGS) $(LDLIBS)
 
+# The Subsonic download worker against a fake transport and a real temporary
+# card: what is saved, what is not, and what a cut or cancelled transfer
+# leaves behind. No LVGL.
+.PHONY: subsonicdl
+subsonicdl: $(BUILD)/test_subsonicdl
+	$(BUILD)/test_subsonicdl
+
+$(BUILD)/test_subsonicdl: test_subsonicdl.c $(ROOT)/src/system/streaming/subsonicdl.c \
+                          $(ROOT)/src/system/streaming/subsonicdl.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -o $@ test_subsonicdl.c $(ROOT)/src/system/streaming/subsonicdl.c $(LDFLAGS) $(LDLIBS)
+
 $(BUILD)/test_subsonic: test_subsonic.c support.c $(CORE) $(shell find $(ROOT)/src/system -name '*.h')
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_subsonic.c support.c $(CORE) $(LDFLAGS) $(LDLIBS)
 
 sanitize:
-	$(MAKE) BUILD=.build/sanitize CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' test
+	$(MAKE) BUILD=.build/sanitize CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' test soundcloud jellyfin tapedeck sdbench vault
 
 # The battery guard: when the player warns at five percent, when it switches
 # itself off at one, and which readings leave standby alone. The rule is its own
@@ -104,9 +156,77 @@ GUARD_SRC = test_batteryguard.c $(ROOT)/src/system/device/batteryguard.c
 batteryguard: $(BUILD)/test_batteryguard
 	$(BUILD)/test_batteryguard
 
+# batteryhistory is listed separately below: it owns persistent charge points
+# and powered-on duration, while the guard only enforces the low-battery rule.
+
 $(BUILD)/test_batteryguard: $(GUARD_SRC) $(ROOT)/src/system/device/batteryguard.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(GUARD_SRC) $(LDFLAGS) $(LDLIBS)
+
+# The persistent charge-history state machine: charge-target and unplug edges,
+# with on-time made up only from the player's running sessions.
+BATTERYHISTORY_SRC = test_batteryhistory.c $(ROOT)/src/system/device/batteryhistory.c $(ROOT)/src/system/core/config.c
+.PHONY: batteryhistory
+batteryhistory: $(BUILD)/test_batteryhistory
+	$(BUILD)/test_batteryhistory
+
+$(BUILD)/test_batteryhistory: $(BATTERYHISTORY_SRC) $(ROOT)/src/system/device/batteryhistory.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(BATTERYHISTORY_SRC) $(LDFLAGS) $(LDLIBS)
+
+# Live battery profiler: stock sysfs units, rate estimation, comparison and
+# read-only PMIC access. No hardware or LVGL required.
+BATTERYPROFILE_SRC = test_batteryprofile.c $(ROOT)/src/system/device/batteryprofile.c $(ROOT)/src/system/device/axpcharge.c
+.PHONY: batteryprofile
+batteryprofile: $(BUILD)/test_batteryprofile
+	$(BUILD)/test_batteryprofile
+
+$(BUILD)/test_batteryprofile: $(BATTERYPROFILE_SRC) $(ROOT)/src/system/device/batteryprofile.h $(ROOT)/src/system/device/batteryguard.h $(ROOT)/src/system/device/axpcharge.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(BATTERYPROFILE_SRC) $(LDFLAGS) $(LDLIBS) \
+		-Wl,--wrap=open,--wrap=open64,--wrap=ioctl,--wrap=close
+
+# The read-only SD-card health benchmark: deterministic fake 4K reads plus the
+# real O_DIRECT/buffered file path. No LVGL or card hardware required.
+SDBENCH_SRC = test_sdbench.c $(ROOT)/src/system/device/sdbench.c
+.PHONY: sdbench
+sdbench: $(BUILD)/test_sdbench
+	$(BUILD)/test_sdbench
+
+$(BUILD)/test_sdbench: $(SDBENCH_SRC) $(ROOT)/src/system/device/sdbench.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SDBENCH_SRC) $(LDFLAGS) $(LDLIBS)
+
+# Every sd_health_* literal used by the page must be present, with a value, in
+# all eleven shipped language files; no stale keys and no silent truncation at
+# lang.c's MAX_ENTRIES. The rest of the INIs have historical language-specific
+# keys, so this check is deliberately scoped to the new page.
+sdhealth-keys:
+	python3 check_sdhealth_language_keys.py
+
+.PHONY: sdhealth
+sdhealth: sdbench sdhealth-keys sdhealth-ui
+
+# Exact percentage cutoff and hysteresis used by both charger paths.
+.PHONY: chargelimit
+chargelimit: $(BUILD)/test_chargelimit
+	$(BUILD)/test_chargelimit
+
+$(BUILD)/test_chargelimit: test_chargelimit.c $(ROOT)/src/system/device/chargelimit.c $(ROOT)/src/system/device/chargelimit.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_chargelimit.c $(ROOT)/src/system/device/chargelimit.c $(LDFLAGS) $(LDLIBS)
+
+# The charger-presence probe the charging screen stands on: online bits,
+# USB-sized voltages, and the battery in its Full / Not charging states --
+# the case the 80% charge limit produces. Fake supplies in a temporary
+# directory, no hardware.
+.PHONY: chargerattached
+chargerattached: $(BUILD)/test_chargerattached
+	$(BUILD)/test_chargerattached
+
+$(BUILD)/test_chargerattached: test_chargerattached.c $(ROOT)/src/system/device/chargerattached.c $(ROOT)/src/system/device/chargerattached.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_chargerattached.c $(ROOT)/src/system/device/chargerattached.c $(LDFLAGS) $(LDLIBS)
 
 # The Screensaver folder's rules: which files are pictures, judged from their
 # JPEG headers, and the random pick between them. Plain C, no LVGL.
@@ -137,6 +257,18 @@ $(BUILD)/test_bootpic: $(BOOTPIC_SRC) $(ROOT)/src/system/device/bootpic.h \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(BOOTPIC_SRC) $(LDFLAGS) $(LDLIBS)
 
+# The flash marker that carries the boot picture and splash brightness into
+# the boot script: the stock seven-byte field, the picture at byte eight and
+# the light field the packer's block applies after it draws.
+.PHONY: bootlogo
+bootlogo: $(BUILD)/test_bootlogo
+	$(BUILD)/test_bootlogo
+
+$(BUILD)/test_bootlogo: test_bootlogo.c $(ROOT)/src/system/device/bootlogo.c \
+                        $(ROOT)/src/system/device/bootlogo.h $(ROOT)/src/system/core/config.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_bootlogo.c $(ROOT)/src/system/core/config.c $(LDFLAGS) $(LDLIBS)
+
 # The software volume's arithmetic -- the whole level law for a USB DAC with
 # no control of its own. Plain C, no ALSA: the three routing answers
 # (Bluetooth, a card on the port, that card's control) are stubbed.
@@ -161,10 +293,23 @@ $(BUILD)/test_eq: $(EQ_SRC) $(ROOT)/src/system/audio/eq.h $(ROOT)/src/system/cor
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(EQ_SRC) $(LDFLAGS) $(LDLIBS)
 
+# Equal-power Q15 crossfade mixer, stateful resampler/channel-mapper,
+# ReplayGain Q15 precomputation, and deterministic shuffle-repeat look-ahead.
+XFADE_SRC = test_crossfade.c support.c $(ROOT)/src/system/audio/crossfade.c $(ROOT)/src/system/audio/replaygain.c \
+            $(ROOT)/src/system/playback/playlist.c $(ROOT)/src/system/core/config.c
+.PHONY: crossfade
+crossfade: $(BUILD)/test_crossfade
+	$(BUILD)/test_crossfade
+
+$(BUILD)/test_crossfade: $(XFADE_SRC) $(ROOT)/src/system/audio/crossfade.h $(ROOT)/src/system/audio/replaygain.h \
+                         $(ROOT)/src/system/playback/playlist.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(XFADE_SRC) $(LDFLAGS) $(LDLIBS)
+
 # The explicit V1 external-DAC host trial against a private fake sysfs tree.
 # Exercises the real role writes, bounded wait, rollback and crash recovery.
 .PHONY: usbhost
-usbhost: $(BUILD)/test_usbhostprobe $(BUILD)/test_usbhost_reset $(BUILD)/test_usb_ownership $(BUILD)/test_usbexport $(BUILD)/test_usb_storage $(BUILD)/test_usbaudio_arbitration $(BUILD)/test_usbaudio_volume $(BUILD)/test_usbhostmode $(BUILD)/test_card_release
+usbhost: $(BUILD)/test_usbhostprobe $(BUILD)/test_usbhost_reset $(BUILD)/test_usb_ownership $(BUILD)/test_usbexport $(BUILD)/test_usb_storage $(BUILD)/test_usbaudio_arbitration $(BUILD)/test_usbaudio_volume $(BUILD)/test_usbaudio_compat $(BUILD)/test_usbhostmode $(BUILD)/test_card_release
 	$(BUILD)/test_usbhostprobe
 	$(BUILD)/test_usbhost_reset
 	$(BUILD)/test_usb_ownership
@@ -172,6 +317,7 @@ usbhost: $(BUILD)/test_usbhostprobe $(BUILD)/test_usbhost_reset $(BUILD)/test_us
 	$(BUILD)/test_usb_storage
 	$(BUILD)/test_usbaudio_arbitration
 	$(BUILD)/test_usbaudio_volume
+	$(BUILD)/test_usbaudio_compat
 	$(BUILD)/test_usbhostmode
 	$(BUILD)/test_card_release
 
@@ -198,6 +344,17 @@ $(BUILD)/test_usbaudio_arbitration: test_usbaudio_arbitration.c $(ROOT)/src/syst
                                    stubs/lvgl/lvgl.h stubs/alsa/asoundlib.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbaudio_arbitration.c $(LDFLAGS) $(LDLIBS)
+
+# The 48 kHz/16 bit compatibility setting for a USB DAC that presents one
+# format and refuses the rest: where it is stored, that it is off until asked
+# for, that a change off the playback thread is saved by the poll rather than
+# there, that it is in force only while a card is really the output, and what
+# the attach notice says. The config is a two-cell fake; everything from the
+# setting to the notice is the real usbaudio.c.
+$(BUILD)/test_usbaudio_compat: test_usbaudio_compat.c $(ROOT)/src/system/audio/usbaudio.c \
+                               $(ROOT)/src/system/audio/usbaudio.h stubs/lvgl/lvgl.h stubs/alsa/asoundlib.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbaudio_compat.c $(LDFLAGS) $(LDLIBS)
 
 # Where the level physically happens on a USB DAC: the device's own control by
 # default, the samples the remainder, and the samples the whole of it when the
@@ -242,6 +399,23 @@ $(BUILD)/test_usbdac_eq: test_usbdac_eq.c $(ROOT)/src/system/audio/usbdac.c \
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbdac_eq.c \
 		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
 
+# The opt-in USB DAC low-latency profile: off by default, persistent across a
+# simulated restart, and compatible with the existing manual buffer override.
+.PHONY: usbdac-latency usbdac-latency-keys
+usbdac-latency: $(BUILD)/test_usbdac_latency usbdac-latency-keys
+	$(BUILD)/test_usbdac_latency
+
+usbdac-latency-keys:
+	python3 check_usbdac_language_keys.py
+
+$(BUILD)/test_usbdac_latency: test_usbdac_latency.c $(ROOT)/src/system/audio/usbdac.c \
+                              $(ROOT)/src/system/audio/usbdac.h \
+                              $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/audio/eq.h \
+                              $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/config.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbdac_latency.c \
+		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
+
 # The Wi-Fi worker's hidden-network join: the real wifi.c against a fake
 # wpa_cli on PATH (see test_wifi.c). Plain C, no LVGL and no radio.
 WIFI_SRC = test_wifi.c $(ROOT)/src/system/net/wifi.c
@@ -254,16 +428,49 @@ $(BUILD)/test_wifi: $(WIFI_SRC) $(ROOT)/src/system/net/wifi.h \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_wifi.c $(ROOT)/src/system/net/wifi.c $(LDFLAGS) $(LDLIBS)
 
+# Native transfer session against real TCP sockets and a temporary card. Use
+# an OS-assigned test port rather than the firmware's fixed port.
+WIFITRANSFER_SRC = test_wifitransfer_server.c $(ROOT)/src/system/net/wifitransfer.c \
+                   $(ROOT)/src/system/net/transferhttp.c
+.PHONY: wifitransfer
+wifitransfer: $(BUILD)/test_wifitransfer_server
+	python3 run_wifitransfer_tests.py $(BUILD)/test_wifitransfer_server
+
+$(BUILD)/test_wifitransfer_server: $(WIFITRANSFER_SRC) $(ROOT)/src/system/net/webpage.h \
+                                 $(ROOT)/src/system/net/wifitransfer.h $(ROOT)/src/system/net/transferhttp.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DWT_PORT=0 -o $@ $(WIFITRANSFER_SRC) $(LDFLAGS) $(LDLIBS)
+
+# Casting to a renderer, against a real one: the Python side answers SSDP,
+# describes itself, takes the DIDL and then fetches the track the way a
+# television does -- ranges, DLNA headers, and a second connection while the
+# first is still reading. Only Wi-Fi's interface address is substituted.
+DLNACAST_SRC = test_dlna_cast.c $(ROOT)/src/system/remote/dlna_cast.c \
+               $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+               $(ROOT)/src/system/core/config.c $(ROOT)/src/system/image/png_scaled.c
+.PHONY: dlnacast
+dlnacast: $(BUILD)/test_dlna_cast
+	python3 run_dlna_cast_tests.py $(BUILD)/test_dlna_cast
+
+$(BUILD)/test_dlna_cast: $(DLNACAST_SRC) $(ROOT)/src/system/remote/dlna_cast.h \
+                         $(ROOT)/src/system/net/http.h $(ROOT)/src/system/net/wifi.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(DLNACAST_SRC) $(LDFLAGS) $(LDLIBS)
+
 # Bluetooth's real A2DP-direction decision, startup wait policy and D-Bus
 # signal cache, with fake controller/process state. No radio or ALSA required.
-.PHONY: bluetooth
-bluetooth: $(BUILD)/test_bluetooth $(BUILD)/test_btstack $(BUILD)/test_btreceiver $(BUILD)/test_btmetadata $(BUILD)/test_btdiscovery $(BUILD)/test_btpcmvolume
+.PHONY: bluetooth btvolume
+bluetooth: $(BUILD)/test_bluetooth $(BUILD)/test_btstack $(BUILD)/test_btreceiver $(BUILD)/test_btmetadata $(BUILD)/test_btdiscovery $(BUILD)/test_btpcmvolume $(BUILD)/test_btvolume
 	$(BUILD)/test_bluetooth
 	$(BUILD)/test_btstack
 	$(BUILD)/test_btreceiver
 	$(BUILD)/test_btmetadata
 	$(BUILD)/test_btdiscovery
 	$(BUILD)/test_btpcmvolume
+	$(BUILD)/test_btvolume
+
+btvolume: $(BUILD)/test_btvolume
+	$(BUILD)/test_btvolume
 
 $(BUILD)/test_bluetooth: test_bluetooth.c $(ROOT)/src/system/bluetooth/bluetooth.c \
                          $(ROOT)/src/system/bluetooth/bluetooth.h $(ROOT)/src/system/bluetooth/btafh.c \
@@ -291,6 +498,11 @@ $(BUILD)/test_btdiscovery: test_btdiscovery.c $(ROOT)/src/system/bluetooth/btsta
 $(BUILD)/test_btpcmvolume: test_btpcmvolume.c $(ROOT)/src/system/bluetooth/btstack.c $(ROOT)/src/system/bluetooth/dbuslite.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_btpcmvolume.c $(LDFLAGS) $(LDLIBS)
+
+$(BUILD)/test_btvolume: test_btvolume.c $(ROOT)/src/system/bluetooth/btvolume.c \
+                        $(ROOT)/src/system/bluetooth/btvolume.h $(ROOT)/src/system/bluetooth/dbuslite.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_btvolume.c $(LDFLAGS) $(LDLIBS)
 
 # The AFH map, follow policy and actual HCI packet, using fake sockets.
 .PHONY: btafh
@@ -353,6 +565,24 @@ $(BUILD)/test_notes: $(NOTES_SRC) $(ROOT)/src/system/notes/notesstore.h $(ROOT)/
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(NOTES_SRC) $(LDFLAGS) $(LDLIBS)
 
+# The pocket vault: AES-256, HMAC and PBKDF2 against their published vectors,
+# then the file format against a temporary card -- creation, a wrong PIN, a
+# flipped byte, a changed iteration count, a truncated file, a PIN change and
+# erasure. No LVGL and no card of its own: the store reads /dev/urandom and a
+# path the test makes with mkdtemp.
+VAULT_SRC = test_vault.c $(ROOT)/src/system/vault/vaultstore.c \
+            $(ROOT)/src/system/crypto/aes256.c $(ROOT)/src/system/crypto/kdf.c \
+            $(ROOT)/src/system/core/sha256.c
+.PHONY: vault
+vault: $(BUILD)/test_vault
+	$(BUILD)/test_vault
+
+$(BUILD)/test_vault: $(VAULT_SRC) $(ROOT)/src/system/vault/vaultstore.h \
+                     $(ROOT)/src/system/crypto/aes256.h $(ROOT)/src/system/crypto/kdf.h \
+                     $(ROOT)/src/system/core/sha256.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(VAULT_SRC) $(LDFLAGS) $(LDLIBS)
+
 # The ListenBrainz module's rules without a network: the queue file on the
 # card, the JSON body a request carries and the answers the server sends. The
 # module is compiled into the test (its internals are what is checked); the
@@ -367,6 +597,18 @@ $(BUILD)/test_listenbrainz: $(LB_SRC) $(ROOT)/src/system/listenbrainz/listenbrai
 					$(ROOT)/src/system/core/json.h $(ROOT)/src/system/core/config.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(LB_SRC) $(LDFLAGS) $(LDLIBS)
+
+LASTFM_SRC = test_lastfm.c $(ROOT)/src/system/streaming/streamkeys.c \
+             $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/md5.c $(ROOT)/src/system/core/sha1.c
+.PHONY: lastfm
+lastfm: $(BUILD)/test_lastfm
+	$(BUILD)/test_lastfm
+
+$(BUILD)/test_lastfm: $(LASTFM_SRC) $(ROOT)/build_gen/streamkeys_key.h \
+                      $(ROOT)/src/system/lastfm/lastfm.h $(ROOT)/src/system/lastfm/lastfm.c \
+                      $(ROOT)/src/system/streaming/streamkeys.h $(ROOT)/src/system/core/config.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -o $@ $(LASTFM_SRC) $(LDFLAGS) $(LDLIBS)
 
 # The rows of Album Art Max: the now-playing arrangement that trades the media
 # controls for the artwork. The sleeve is asked for at the size this gives
@@ -425,6 +667,9 @@ TAGS_DECODE_SRC = $(ROOT)/src/system/decode/decode.c \
 TAGS_SRC = test_tags.c \
            $(ROOT)/src/system/tagmanager/tagwrite.c \
            $(ROOT)/src/system/library/metadata.c \
+           $(ROOT)/src/system/library/jisx0208.c \
+           $(ROOT)/src/system/library/tagtext.c \
+           $(ROOT)/src/system/library/id3chap.c \
            $(ROOT)/src/system/library/oggtags.c \
            $(ROOT)/src/system/library/vorbischap.c \
            $(ROOT)/src/system/library/tagdate.c \
@@ -522,6 +767,22 @@ $(BUILD)/test_led_rate: test_led_rate.c $(ROOT)/src/system/device/led.c \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_led_rate.c $(LDFLAGS) $(LDLIBS)
 
+LED_TELEMETRY_SRC = test_led_telemetry.c $(ROOT)/src/system/audio/visualizer.c $(ROOT)/src/system/core/config.c
+.PHONY: led-telemetry
+led-telemetry: $(BUILD)/test_led_telemetry
+	$(BUILD)/test_led_telemetry
+	$(BUILD)/test_led_telemetry glow
+	$(BUILD)/test_led_telemetry rainbow
+	$(BUILD)/test_led_telemetry pattern
+	$(BUILD)/test_led_telemetry pwm
+	$(BUILD)/test_led_telemetry unavailable
+
+$(BUILD)/test_led_telemetry: $(LED_TELEMETRY_SRC) $(ROOT)/src/system/device/led.c \
+                             $(ROOT)/src/system/device/led.h $(ROOT)/src/system/device/led_i2c.h \
+                             $(ROOT)/src/system/audio/visualizer.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(LED_TELEMETRY_SRC) $(LDFLAGS) $(LDLIBS)
+
 # The Most played list against the real library database: the play upsert
 # device_state.c runs at track start, the handle the page opens, and the
 # streaming reader the queue is built from. The card is a temporary directory
@@ -538,6 +799,47 @@ $(BUILD)/test_mostplayed: $(MOSTPLAYED_SRC) $(BUILD)/sqlite3_impl.o \
                           $(ROOT)/src/system/decode/mp4.h $(ROOT)/src/system/decode/apedec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(MOSTPLAYED_SRC) $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
+
+# The explicit marker: real library.c and SQLite, no LVGL. The advisory's
+# own parsing is exercised with real M4A fixtures by `make tags`.
+EXPLICIT_SRC = test_explicit.c $(ROOT)/src/system/library/library.c \
+               $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/utils.c
+.PHONY: explicit
+explicit: $(BUILD)/test_explicit
+	$(BUILD)/test_explicit
+
+$(BUILD)/test_explicit: $(EXPLICIT_SRC) $(BUILD)/sqlite3_impl.o \
+                        $(ROOT)/src/system/library/library.h $(ROOT)/src/gui/library/explicitmark.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(EXPLICIT_SRC) $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
+
+# The album grid's arithmetic: the four covers that fill the V1's 240x320
+# panel, and the same rules on the wide boards. No LVGL, no library: plain C.
+.PHONY: albumgrid
+albumgrid: $(BUILD)/test_albumgrid
+	$(BUILD)/test_albumgrid
+
+$(BUILD)/test_albumgrid: test_albumgrid.c $(ROOT)/src/gui/library/albumgrid.c \
+                         $(ROOT)/src/gui/library/albumgrid.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_albumgrid.c $(ROOT)/src/gui/library/albumgrid.c $(LDFLAGS) $(LDLIBS)
+
+# The day-by-day listening history behind the Stats page: the accumulator, the
+# one-a-minute write, the summary cards, the chart rows and the three top
+# lists, against the real database.
+LISTENINGSTATS_SRC = test_listeningstats.c $(ROOT)/src/system/library/library.c \
+                    $(ROOT)/src/system/library/listeningstats.c \
+                    $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/utils.c
+.PHONY: listeningstats
+listeningstats: $(BUILD)/test_listeningstats
+	$(BUILD)/test_listeningstats
+
+$(BUILD)/test_listeningstats: $(LISTENINGSTATS_SRC) $(BUILD)/sqlite3_impl.o \
+                             $(ROOT)/src/system/library/library.h $(ROOT)/src/system/library/listeningstats.h \
+                             $(ROOT)/src/system/library/cue.h \
+                             $(ROOT)/src/system/decode/mp4.h $(ROOT)/src/system/decode/apedec.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(LISTENINGSTATS_SRC) $(BUILD)/sqlite3_impl.o $(LDFLAGS) -Wl,--wrap=time $(LDLIBS)
 
 # The boot-time playback record: ordinary and CUE-virtual paths, the saved album
 # queue across a real database reopen, and no automatic card worker with Detect
@@ -567,6 +869,32 @@ $(BUILD)/test_podcastplayed: test_podcastplayed.c $(ROOT)/src/system/streaming/p
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_podcastplayed.c \
 		$(ROOT)/src/system/streaming/podcastplayed.c $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
+
+# The offline catcher's decisions with no network: feeds.txt is read the way a
+# hand-written file is, and the new-episode decision is the one that can fill
+# a card if it is wrong. The state is the real SQLite on a temporary card.
+.PHONY: podcastcatcher
+podcastcatcher: $(BUILD)/test_podcastcatcher
+	$(BUILD)/test_podcastcatcher
+
+$(BUILD)/test_podcastcatcher: test_podcastcatcher.c $(ROOT)/src/system/streaming/podcastcatcher.c \
+                              $(ROOT)/src/system/streaming/podcastcatcher_internal.h \
+                              $(ROOT)/src/system/streaming/podcastcatcher.h $(BUILD)/sqlite3_impl.o
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_podcastcatcher.c \
+		$(ROOT)/src/system/streaming/podcastcatcher.c $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
+
+# Per-episode playback bookmarks against the real SQLite. The module switch,
+# the config key and the podcast-folder test are stubbed; the store is real.
+.PHONY: podcastbookmark
+podcastbookmark: $(BUILD)/test_podcastbookmark
+	$(BUILD)/test_podcastbookmark
+
+$(BUILD)/test_podcastbookmark: test_podcastbookmark.c $(ROOT)/src/system/streaming/podcastbookmark.c \
+                               $(ROOT)/src/system/streaming/podcastbookmark.h $(BUILD)/sqlite3_impl.o
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_podcastbookmark.c \
+		$(ROOT)/src/system/streaming/podcastbookmark.c $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
 
 # The podcast catalogue on both of the directories it can use, which is to say
 # the requests each one builds and the structs each one fills. The real
@@ -674,9 +1002,19 @@ printf-flag:
 # disabling SDL, FreeType and device drivers; no audio service is linked.
 UI_SRC = $(ROOT)/tests/ui/test_main_menu.c $(ROOT)/src/gui/shell/main_menu.c \
          $(ROOT)/src/gui/library/music.c $(ROOT)/src/gui/shell/popover.c \
-         $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/pet/peticon.c \
-         $(ROOT)/src/gui/settings/appearance.c \
+         $(ROOT)/src/gui/shell/scrolltext.c \
+         $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c $(ROOT)/src/gui/pet/peticon.c \
+         $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+         $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+         $(ROOT)/src/gui/settings/appearance.c $(ROOT)/src/gui/settings/volumesteprow.c \
+         $(ROOT)/src/system/device/volumestep.c \
+         $(ROOT)/src/gui/shell/iconset.c \
+         $(ROOT)/src/system/image/stb_image_impl.c \
          $(ROOT)/src/gui/settings/bootpicpage.c \
+         $(ROOT)/src/gui/settings/glassbgpage.c \
+         $(ROOT)/src/gui/shell/glassbg.c $(ROOT)/src/gui/shell/glasswallpaper.c \
+         $(ROOT)/src/gui/settings/iconsetpage.c \
+         $(ROOT)/src/gui/settings/themefilepage.c \
          $(ROOT)/src/gui/shell/corners.c $(ROOT)/src/gui/shell/settingsrow.c \
          $(ROOT)/src/gui/shell/theme.c \
          $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/shell/main_menu_icons.c \
@@ -698,6 +1036,20 @@ $(BUILD)/test_power_display: test_power_display.c $(ROOT)/src/system/device/powe
                              $(ROOT)/src/gui/shell/chargescreen.c $(ROOT)/src/gui/shell/chargescreen.h $(UI_LVGL_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(UI_CPPFLAGS) $(CFLAGS) -o $@ test_power_display.c $(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
+
+# Wake-touch regression suite (issue #325): SYN_REPORT-framed touch_evdev,
+# EVIOCGKEY-backed panel_touch_flush, gbinput's BTN_TOUCH guard, and the
+# cst8xx_touch.ko point_num==0 binary patcher.
+.PHONY: touch-wake
+touch-wake: $(BUILD)/test_touch_wake
+	$(BUILD)/test_touch_wake
+	python3 test_cst8xx_wake_patch.py
+
+$(BUILD)/test_touch_wake: test_touch_wake.c $(ROOT)/src/system/device/touch_evdev.c \
+                          $(ROOT)/src/system/device/touch_evdev.h \
+                          $(ROOT)/src/system/gearboy/gbinput.c $(ROOT)/src/system/gearboy/gbinput.h $(UI_LVGL_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(UI_CPPFLAGS) $(CFLAGS) -o $@ test_touch_wake.c $(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
 
 # Curated order across API page boundaries, using a fake genre provider.
 .PHONY: qobuzgenre-order
@@ -731,6 +1083,36 @@ $(BUILD)/test_edge_lock: test_edge_lock.c $(ROOT)/src/gui/shell/edge_lock.h $(UI
 		-DLV_CONF_PATH='"$(abspath ui/lv_conf.h)"' -o $@ test_edge_lock.c \
 		$(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
 
+# Swipe-up-to-home gesture and its on/off toggle in switcher.c / gestures.c.
+.PHONY: home-swipe
+home-swipe: $(BUILD)/test_home_swipe
+	$(BUILD)/test_home_swipe
+
+$(BUILD)/test_home_swipe: test_home_swipe.c $(ROOT)/src/gui/shell/switcher.c \
+                          $(ROOT)/src/gui/shell/gestures.c $(ROOT)/src/gui/shell/gestures.h \
+                          $(ROOT)/src/system/core/config.c $(UI_LVGL_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(ROOT)/lvgl \
+		-DLV_CONF_PATH='"$(abspath ui/lv_conf.h)"' -o $@ test_home_swipe.c \
+		$(ROOT)/src/gui/shell/switcher.c $(ROOT)/src/gui/shell/gestures.c \
+		$(ROOT)/src/system/core/config.c $(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
+
+# Scroll offsets across navigation (issue #398): a page entered forward starts
+# at the top, a page returned to keeps its place. The real switcher.c history
+# and chevron against marked LVGL lists.
+.PHONY: switcher-scroll
+switcher-scroll: $(BUILD)/test_switcher_scroll
+	$(BUILD)/test_switcher_scroll
+
+$(BUILD)/test_switcher_scroll: test_switcher_scroll.c $(ROOT)/src/gui/shell/switcher.c \
+                               $(ROOT)/src/gui/shell/switcher.h $(ROOT)/src/gui/shell/gestures.c \
+                               $(ROOT)/src/system/core/config.c $(UI_LVGL_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(ROOT)/lvgl \
+		-DLV_CONF_PATH='"$(abspath ui/lv_conf.h)"' -o $@ test_switcher_scroll.c \
+		$(ROOT)/src/gui/shell/switcher.c $(ROOT)/src/gui/shell/gestures.c \
+		$(ROOT)/src/system/core/config.c $(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
+
 # Control Centre layout migration: the production parser and saved lists,
 # without constructing the unrelated radio/streaming services.
 .PHONY: quickpanel-layout
@@ -743,7 +1125,8 @@ $(BUILD)/test_quickpanel_layout: test_quickpanel_layout.c $(ROOT)/src/gui/shell/
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(ROOT)/lvgl \
 		-DLV_CONF_PATH='"$(abspath ui/lv_conf.h)"' -o $@ test_quickpanel_layout.c \
-		$(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
+		$(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(ROOT)/tests/ui/glassbg_stub.c \
+		$(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
 
 # The Bluetooth receiver's session on real LVGL screens: it parks behind the
 # equaliser pages the control centre opens, comes back with them, and ends the
@@ -772,7 +1155,7 @@ WIFIPAGE_SRC = $(ROOT)/tests/ui/test_wifi_pages.c $(ROOT)/src/gui/wireless/wifis
             $(ROOT)/src/gui/shell/popover.c $(ROOT)/src/gui/shell/spinner.c \
             $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
             $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/input/kblayout.c \
-            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 WIFIPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(WIFIPAGE_SRC)) \
             $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -786,15 +1169,26 @@ TIDALPAGE_SRC = $(ROOT)/tests/ui/test_tidal_pages.c $(ROOT)/src/gui/streaming/ti
             $(ROOT)/src/gui/shell/popover.c $(ROOT)/src/gui/shell/spinner.c \
             $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
             $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/input/kblayout.c \
-            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 TIDALPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(TIDALPAGE_SRC)) \
             $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
+TIDALPLADD_SRC = $(ROOT)/tests/ui/test_tidal_playlist_add.c $(ROOT)/src/gui/library/playlistpage.c \
+            $(ROOT)/src/system/streaming/tidalsync.c $(ROOT)/src/system/streaming/listcache.c \
+            $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/keyboard.c \
+            $(ROOT)/src/gui/shell/popover.c $(ROOT)/src/gui/shell/scrolltext.c \
+            $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
+            $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/input/kblayout.c \
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
+TIDALPLADD_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(TIDALPLADD_SRC)) \
+            $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
 SAVER_SRC = $(ROOT)/tests/ui/test_screensaver.c $(ROOT)/src/gui/settings/screensaver.c $(ROOT)/src/system/audio/visualizer.c \
+            $(ROOT)/src/gui/settings/screensaver_filaments.c \
             $(ROOT)/src/gui/shell/scrolltext.c $(ROOT)/src/gui/shell/settingsrow.c \
             $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
             $(ROOT)/src/gui/board_profile.c \
-            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 SAVER_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(SAVER_SRC)) \
             $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -806,18 +1200,25 @@ TOOLS_SRC = $(ROOT)/tests/ui/test_tools_pages.c \
             $(ROOT)/src/gui/games/game2048.c $(ROOT)/src/gui/games/dino.c \
             $(ROOT)/src/gui/notes/notes.c $(ROOT)/src/gui/notes/noteeditor.c \
             $(ROOT)/src/gui/tagmanager/tagmanager.c $(ROOT)/src/system/tagmanager/tagwrite.c \
-            $(ROOT)/src/gui/metronome/metronome.c \
+            $(ROOT)/src/gui/tapedeck/tapedeck.c \
+            $(ROOT)/src/gui/tapedeck/tapesampler.c \
             $(ROOT)/src/gui/pet/petpage.c $(ROOT)/src/gui/pet/peticon.c $(ROOT)/src/gui/pet/pikachu.c \
             $(ROOT)/src/system/pet/pet.c \
             $(ROOT)/src/system/notes/notesstore.c $(ROOT)/src/system/text/textfile.c \
             $(ROOT)/src/gui/library/textview.c $(ROOT)/src/gui/library/pictureview.c \
-            $(ROOT)/src/gui/shell/morepage.c $(ROOT)/src/gui/shell/gridpage.c \
+            $(ROOT)/src/gui/shell/morepage.c $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+            $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+            $(ROOT)/src/gui/streaming/jellyfin_icon.c \
             $(ROOT)/src/system/addons/addons.c \
             $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/keyboard.c \
-            $(ROOT)/src/gui/shell/popover.c $(ROOT)/src/system/input/kblayout.c \
+            $(ROOT)/src/gui/shell/popover.c $(ROOT)/src/gui/shell/confirm.c \
+            $(ROOT)/src/system/input/kblayout.c \
+            $(ROOT)/src/gui/vault/vaultpage.c $(ROOT)/src/system/vault/vaultstore.c \
+            $(ROOT)/src/system/crypto/aes256.c $(ROOT)/src/system/crypto/kdf.c \
+            $(ROOT)/src/system/core/sha256.c \
             $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
             $(ROOT)/src/gui/board_profile.c \
-            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 TOOLS_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(TOOLS_SRC)) \
             $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -842,7 +1243,7 @@ LYRICSEARCH_SRC = $(ROOT)/tests/ui/test_lyricsearch.c \
                   $(ROOT)/src/system/library/lrclib.c \
                   $(ROOT)/src/system/core/json.c \
                   $(ROOT)/src/system/core/config.c \
-                  $(ROOT)/src/system/core/lang.c
+                  $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 LYRICSEARCH_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(LYRICSEARCH_SRC)) \
                   $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -854,28 +1255,102 @@ GAMES_SRC = $(ROOT)/tests/ui/test_games.c \
             $(ROOT)/src/gui/games/game2048.c $(ROOT)/src/gui/games/dino.c \
             $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
             $(ROOT)/src/gui/board_profile.c \
-            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+            $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 GAMES_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(GAMES_SRC)) \
             $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
-# PEQ profile selection on the real page and DSP engine, with the shell and
-# network AutoEq browser stubbed. No audio device or network is needed.
+# PEQ profile selection and the band editor's keypad (frequency in Hz or kHz,
+# gain, Q) on the real page and DSP engine, with the shell and network AutoEq
+# browser stubbed. No audio device or network is needed.
 PEQPAGE_SRC = $(ROOT)/tests/ui/test_peq_profiles.c $(ROOT)/src/gui/audio/peqpage.c \
               $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/addons/addons.c \
               $(ROOT)/src/gui/shell/settingsrow.c \
               $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
               $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c \
-              $(ROOT)/src/system/core/lang.c
+              $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 PEQPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(PEQPAGE_SRC)) \
               $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
 # The rounded screen corners and their radius: the real masks drawn into a
 # framebuffer the way the panel is driven (only what was invalidated is redrawn),
 # so a corner that was not repainted when the arc moved is still there to find.
+# The Stats page's shape on the real renderer: the pills on one line, the two
+# summary cards side by side, seven bars with seven letters under them, and two
+# top lists inside the panel. The history it reads is a stub.
+# The Albums list toggled between its 2x2 grid and its original single-column
+# list on the V1 panel.
+ALBUMGRID_UI_SRC = $(ROOT)/tests/ui/test_albumgrid_ui.c $(ROOT)/src/gui/library/medialist.c \
+                   $(ROOT)/src/gui/library/albumgrid.c $(ROOT)/src/gui/shell/settingsrow.c \
+                   $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/board_profile.c \
+                   $(ROOT)/src/system/core/config.c $(ROOT)/tests/ui/glassbg_stub.c
+ALBUMGRID_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(ALBUMGRID_UI_SRC)) \
+                   $(BUILD)/ui/src/gui/shell/scrolltext.o \
+                   $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+.PHONY: albumgrid-ui
+albumgrid-ui: $(BUILD)/test_albumgrid_ui
+	$(BUILD)/test_albumgrid_ui
+
+$(BUILD)/ui/src/gui/library/medialist.o: UI_CFLAGS += -Wno-missing-field-initializers
+
+$(BUILD)/test_albumgrid_ui: $(ALBUMGRID_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+STATS_UI_SRC = $(ROOT)/tests/ui/test_stats.c $(ROOT)/src/gui/library/stats.c \
+               $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/theme.c \
+               $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c $(ROOT)/tests/ui/glassbg_stub.c
+STATS_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(STATS_UI_SRC)) \
+               $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+.PHONY: stats-ui
+stats-ui: $(BUILD)/test_stats
+	$(BUILD)/test_stats ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_stats: $(STATS_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+# The SD icon set loader: swap, palette, restore. Writes its own folders, so
+# no card or reader is involved.
+ICONSET_UI_SRC = $(ROOT)/tests/ui/test_iconset.c $(ROOT)/src/gui/shell/iconset.c \
+                 $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/shell/theme.c \
+                 $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c \
+                 $(ROOT)/src/system/image/stb_image_impl.c $(ROOT)/tests/ui/glassbg_stub.c
+ICONSET_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(ICONSET_UI_SRC)) \
+                 $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+.PHONY: iconset-ui
+iconset-ui: $(BUILD)/test_iconset
+	$(BUILD)/test_iconset
+
+$(BUILD)/test_iconset: $(ICONSET_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
 CORNERS_SRC = $(ROOT)/tests/ui/test_corners.c $(ROOT)/src/gui/shell/corners.c \
               $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c
 CORNERS_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(CORNERS_SRC)) \
               $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+# Liquid Glass: the theme wiring and the blurred-artwork backdrop. The player,
+# the cover blur and the cross-thread post are stubbed in the test itself.
+GLASS_UI_SRC = $(ROOT)/tests/ui/test_liquidglass.c $(ROOT)/src/gui/shell/glass.c \
+               $(ROOT)/src/gui/shell/glasswallpaper.c $(ROOT)/src/gui/shell/glassbg.c \
+               $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/system/core/config.c
+GLASS_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(GLASS_UI_SRC)) \
+               $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+COVERFLOW_UI_SRC = $(ROOT)/tests/ui/test_coverflow_glass.c \
+                   $(ROOT)/src/gui/nowplaying/coverflow.c \
+                   $(ROOT)/src/gui/shell/glass.c \
+                   $(ROOT)/src/gui/shell/glasswallpaper.c \
+                   $(ROOT)/src/gui/shell/glassbg.c \
+                   $(ROOT)/src/gui/shell/scrolltext.c \
+                   $(ROOT)/src/gui/shell/theme.c \
+                   $(ROOT)/src/gui/shell/icons.c \
+                   $(ROOT)/src/gui/board_profile.c \
+                   $(ROOT)/src/system/core/config.c \
+                   $(ROOT)/src/system/core/utils.c
+COVERFLOW_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(COVERFLOW_UI_SRC)) \
+                   $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
 # The V1 player deck's real flex layout, including switching to and from Waveform.
 PLAYERDECK_SRC = $(ROOT)/tests/ui/test_playerdeck.c
@@ -944,7 +1419,7 @@ $(BUILD)/test_hiresbadge_ui: $(HIRESBADGE_UI_OBJ)
 PLAYBUTTON_SRC = $(ROOT)/tests/ui/test_playbutton.c $(ROOT)/src/gui/nowplaying/playbutton.c \
                  $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
                  $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c \
-                 $(ROOT)/src/system/core/lang.c
+                 $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 PLAYBUTTON_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(PLAYBUTTON_SRC)) \
                  $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -953,7 +1428,7 @@ PLAYBUTTON_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(PLAYBUTTON_SRC)) \
 MUSICROWS_SRC = $(ROOT)/tests/ui/test_musicsettings_rows.c \
                 $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/theme.c \
                 $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/board_profile.c \
-                $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+                $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 MUSICROWS_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(MUSICROWS_SRC)) \
                 $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -961,8 +1436,80 @@ MUSICROWS_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(MUSICROWS_SRC)) \
 musicsettings-rows: $(BUILD)/test_musicsettings_rows
 	$(BUILD)/test_musicsettings_rows ../../sonix-packer/assets/V1/usr/resource/sonix/language
 
+# The Music page's tile arrangement, without LVGL: the rule album/artist/... tiles
+# are read and written by, and what happens to the "Most played" tile issue #494
+# took off the page. The real config.c is the store it reads.
+MUSICTILES_SRC = test_musictiles.c $(ROOT)/src/gui/settings/tilelayout.c $(ROOT)/src/system/core/config.c
+
+.PHONY: musictiles
+musictiles: $(BUILD)/test_musictiles
+	$(BUILD)/test_musictiles
+
+$(BUILD)/test_musictiles: $(MUSICTILES_SRC) $(ROOT)/src/gui/settings/tilelayout.h $(ROOT)/src/gui/library/music_tiles.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(MUSICTILES_SRC) $(LDFLAGS) $(LDLIBS)
+
+# Developer options: the USB 48 kHz compatibility row. The page is built by the
+# real devoptions_init(), so the row under test is the one the player draws, in
+# the place it draws it; what is checked is its position (under the External USB
+# DAC row), that its switch opens showing the setting, that a tap writes it, and
+# that a change made by audio.c -- which can switch it on by itself -- is what
+# the page shows when it is next opened.
+# devoptions.c is included by the test rather than compiled beside it: the page's
+# own static rows are what the checks look at, and they are only visible there.
+DEVOPTIONS_SRC = $(ROOT)/tests/ui/test_devoptions_usbcompat.c \
+                 $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/theme.c \
+                 $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/board_profile.c \
+                 $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
+DEVOPTIONS_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(DEVOPTIONS_SRC)) \
+                 $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+.PHONY: devoptions
+devoptions: $(BUILD)/test_devoptions_usbcompat
+	$(BUILD)/test_devoptions_usbcompat ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+# devoptions.c is listed again as a prerequisite because the test includes it:
+# the object rule cannot see through the #include, and without this an edit to
+# the page would leave this test running the binary from before it.
+$(BUILD)/test_devoptions_usbcompat: $(DEVOPTIONS_OBJ) $(ROOT)/src/gui/settings/devoptions.c
+	$(CC) $(LDFLAGS) -o $@ $(DEVOPTIONS_OBJ) -lpthread -lm -ldl
+
+
 $(BUILD)/test_musicsettings_rows: $(MUSICROWS_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+# The profiler page on the real V1 layout with synthetic PMIC/gauge samples.
+BATTERYPROFILE_UI_SRC = $(ROOT)/tests/ui/test_batteryprofile.c \
+                       $(ROOT)/src/gui/settings/batteryprofilepage.c $(ROOT)/src/system/device/batteryprofile.c \
+                       $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/theme.c \
+                       $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/board_profile.c \
+                       $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
+BATTERYPROFILE_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(BATTERYPROFILE_UI_SRC))
+.PHONY: batteryprofile-ui
+batteryprofile-ui: $(BUILD)/test_batteryprofile_ui
+	$(BUILD)/test_batteryprofile_ui ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_batteryprofile_ui: $(BATTERYPROFILE_UI_OBJ) $(UI_LVGL_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS) -Wl,--wrap=clock_gettime,--wrap=batteryprofile_read
+
+-include $(BATTERYPROFILE_UI_OBJ:.o=.d)
+
+# The SD card health page on the V1 panel. The benchmark worker is wrapped to
+# run synchronously with a fake result: running/progress, every verdict, USB
+# and card guards, the stalled-read watchdog, theme refresh and all languages.
+SDHEALTH_UI_SRC = $(ROOT)/tests/ui/test_sdhealthpage.c \
+                  $(ROOT)/src/gui/settings/sdhealthpage.c \
+                  $(ROOT)/src/system/device/sdbench.c \
+                  $(ROOT)/src/system/core/lang.c
+SDHEALTH_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(SDHEALTH_UI_SRC)) $(UI_LVGL_OBJ)
+.PHONY: sdhealth-ui
+sdhealth-ui: $(BUILD)/test_sdhealth_ui
+	$(BUILD)/test_sdhealth_ui ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_sdhealth_ui: $(SDHEALTH_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS) \
+		-Wl,--wrap=sdbench_run,--wrap=pthread_create,--wrap=pthread_detach
+
+-include $(SDHEALTH_UI_OBJ:.o=.d)
 
 # The volume pill with the level read as a voltage: the production overlay and
 # reading on the V1 layout, with the audio side reduced to what the test sets.
@@ -970,7 +1517,7 @@ $(BUILD)/test_musicsettings_rows: $(MUSICROWS_OBJ)
 VOLUMEOVERLAY_SRC = $(ROOT)/tests/ui/test_volume_overlay.c \
                     $(ROOT)/src/gui/shell/volume_overlay.c $(ROOT)/src/gui/shell/volumereadout.c \
                     $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
-                    $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c
+                    $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c $(ROOT)/tests/ui/glassbg_stub.c
 VOLUMEOVERLAY_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(VOLUMEOVERLAY_SRC)) \
                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
@@ -994,13 +1541,19 @@ STOCKKEYS_UI_SRC = $(ROOT)/tests/ui/test_stockkeys_ui.c \
                    $(ROOT)/src/gui/shell/icons.c \
                    $(ROOT)/src/gui/board_profile.c \
                    $(ROOT)/src/system/core/config.c \
-                   $(ROOT)/src/system/core/lang.c
+                   $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
 STOCKKEYS_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(STOCKKEYS_UI_SRC)) \
                    $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
-.PHONY: ui peq-ui corners playbutton stockkeys-ui tidal-ui
+.PHONY: ui peq-ui corners playbutton stockkeys-ui tidal-ui liquidglass-ui coverflow-ui
 corners: $(BUILD)/test_corners
 	$(BUILD)/test_corners
+
+liquidglass-ui: $(BUILD)/test_liquidglass
+	$(BUILD)/test_liquidglass
+
+coverflow-ui: $(BUILD)/test_coverflow_glass
+	$(BUILD)/test_coverflow_glass
 
 playbutton: $(BUILD)/test_playbutton
 	$(BUILD)/test_playbutton ../../sonix-packer/assets/V1/usr/resource/sonix/language
@@ -1014,10 +1567,11 @@ stockkeys-ui: $(BUILD)/test_stockkeys_ui
 # Three runs: the main page's arrangement is read once per process, so the one
 # saved by a build without the row and the one this build saves each get their
 # own.
-tidal-ui: $(BUILD)/test_tidal_pages
+tidal-ui: $(BUILD)/test_tidal_pages $(BUILD)/test_tidal_playlist_add
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language saved
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language arranged
+	$(BUILD)/test_tidal_playlist_add ../../sonix-packer/assets/V1/usr/resource/sonix/language
 
 $(BUILD)/test_peq_profiles: $(PEQPAGE_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
@@ -1026,7 +1580,10 @@ $(BUILD)/test_stockkeys_ui: $(ROOT)/build_gen/streamkeys_key.h $(STOCKKEYS_UI_OB
 	$(CC) -o $@ $(STOCKKEYS_UI_OBJ) $(LDFLAGS) $(LDLIBS)
 
 .PHONY: ui
-ui: $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensaver $(BUILD)/test_tools_pages $(BUILD)/test_wifi_pages $(BUILD)/test_chargescreen $(BUILD)/test_power_display $(BUILD)/test_lyricsearch $(BUILD)/test_games $(BUILD)/test_peq_profiles $(BUILD)/test_quickpanel_layout $(BUILD)/test_btreceiversession $(BUILD)/test_corners $(BUILD)/test_playbutton $(BUILD)/test_musicsettings_rows $(BUILD)/test_volume_overlay $(BUILD)/test_playerdeck $(BUILD)/test_vinylayout $(BUILD)/test_stickerlayout $(BUILD)/test_waveform_overlay $(BUILD)/test_hiresbadge_ui $(BUILD)/test_statusbar_ui $(BUILD)/test_stockkeys_ui $(BUILD)/test_tidal_pages
+ui: wifitransfer-ui batteryprofile-ui sdhealth-ui sdhealth-keys musictiles
+ui: $(BUILD)/test_sleeve_hold
+ui: $(BUILD)/test_browser_grid $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensaver $(BUILD)/test_tools_pages $(BUILD)/test_wifi_pages $(BUILD)/test_chargescreen $(BUILD)/test_power_display $(BUILD)/test_touch_wake $(BUILD)/test_lyricsearch $(BUILD)/test_games $(BUILD)/test_peq_profiles $(BUILD)/test_quickpanel_layout $(BUILD)/test_bootlogo $(BUILD)/test_btreceiversession $(BUILD)/test_home_swipe $(BUILD)/test_switcher_scroll $(BUILD)/test_corners $(BUILD)/test_playbutton $(BUILD)/test_musicsettings_rows $(BUILD)/test_albumgrid_ui $(BUILD)/test_stats $(BUILD)/test_volume_overlay $(BUILD)/test_playerdeck $(BUILD)/test_vinylayout $(BUILD)/test_stickerlayout $(BUILD)/test_waveform_overlay $(BUILD)/test_hiresbadge_ui $(BUILD)/test_statusbar_ui $(BUILD)/test_stockkeys_ui $(BUILD)/test_tidal_pages $(BUILD)/test_tidal_playlist_add $(BUILD)/test_soundcloud_pages $(BUILD)/test_qobuz_pages $(BUILD)/test_jellyfin_pages $(BUILD)/test_fwupdate $(BUILD)/test_ota_auto $(BUILD)/test_liquidglass $(BUILD)/test_coverflow_glass
+	$(BUILD)/test_sleeve_hold ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_qobuzgenregrid
 	$(BUILD)/test_main_menu ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_main_menu ../../sonix-packer/assets/V1/usr/resource/sonix/language saved
@@ -1036,14 +1593,24 @@ ui: $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensav
 	$(BUILD)/test_wifi_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_chargescreen ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_power_display
+	$(BUILD)/test_touch_wake
 	$(BUILD)/test_lyricsearch ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_games ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_peq_profiles ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_quickpanel_layout
+	$(BUILD)/test_bootlogo
 	$(BUILD)/test_btreceiversession
+	$(BUILD)/test_home_swipe
+	$(BUILD)/test_switcher_scroll
 	$(BUILD)/test_corners
+	$(BUILD)/test_liquidglass
+	$(BUILD)/test_coverflow_glass
 	$(BUILD)/test_playbutton ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_musicsettings_rows ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_browser_grid
+	$(BUILD)/test_albumgrid_ui
+	$(BUILD)/test_stats ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_musictiles
 	$(BUILD)/test_volume_overlay
 	$(BUILD)/test_playerdeck
 	$(BUILD)/test_vinylayout
@@ -1055,6 +1622,12 @@ ui: $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensav
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language saved
 	$(BUILD)/test_tidal_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language arranged
+	$(BUILD)/test_tidal_playlist_add ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_soundcloud_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_qobuz_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_jellyfin_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_fwupdate
+	$(BUILD)/test_ota_auto
 
 $(BUILD)/test_main_menu: $(UI_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
@@ -1071,7 +1644,25 @@ $(BUILD)/test_tools_pages: $(TOOLS_OBJ)
 $(BUILD)/test_wifi_pages: $(WIFIPAGE_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
+WIFITRANSFER_UI_SRC = $(ROOT)/tests/ui/test_wifitransfer.c $(ROOT)/src/gui/shell/settingsrow.c \
+                      $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
+                      $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
+WIFITRANSFER_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(WIFITRANSFER_UI_SRC)) $(UI_LVGL_OBJ)
+.PHONY: wifitransfer-ui
+wifitransfer-ui: $(BUILD)/test_wifitransfer_ui
+	$(BUILD)/test_wifitransfer_ui ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_wifitransfer_ui: $(WIFITRANSFER_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+-include $(WIFITRANSFER_UI_OBJ:.o=.d)
+
 $(BUILD)/test_tidal_pages: $(TIDALPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+$(BUILD)/ui/src/gui/library/playlistpage.o: UI_CFLAGS += -Wno-missing-field-initializers -Wno-error=format-truncation
+
+$(BUILD)/test_tidal_playlist_add: $(TIDALPLADD_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
 # tidalpage.c copies a few strings into buffers GCC cannot prove are large
@@ -1089,6 +1680,12 @@ $(BUILD)/test_games: $(GAMES_OBJ)
 $(BUILD)/test_corners: $(CORNERS_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
+$(BUILD)/test_liquidglass: $(GLASS_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+$(BUILD)/test_coverflow_glass: $(COVERFLOW_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
 $(BUILD)/test_playbutton: $(PLAYBUTTON_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
@@ -1101,7 +1698,7 @@ $(BUILD)/ui/lvgl/%.o: $(ROOT)/lvgl/%.c ui/lv_conf.h $(ROOT)/lv_conf.h
 	@mkdir -p $(dir $@)
 	$(CC) $(UI_CPPFLAGS) $(filter-out -Werror,$(UI_CFLAGS)) -c $< -o $@
 
--include $(sort $(QOBUZGENRE_UI_OBJ:.o=.d) $(PEQPAGE_OBJ:.o=.d) $(UI_OBJ:.o=.d) $(SAVER_OBJ:.o=.d) $(CHARGE_OBJ:.o=.d) $(WIFIPAGE_OBJ:.o=.d) $(LYRICSEARCH_OBJ:.o=.d) $(GAMES_OBJ:.o=.d) $(CORNERS_OBJ:.o=.d) $(PLAYBUTTON_OBJ:.o=.d) $(MUSICROWS_OBJ:.o=.d) $(VOLUMEOVERLAY_OBJ:.o=.d) $(PLAYERDECK_OBJ:.o=.d) $(VINYLLAYOUT_OBJ:.o=.d) $(STICKERLAYOUT_OBJ:.o=.d) $(WAVEOVERLAY_OBJ:.o=.d) $(HIRESBADGE_UI_OBJ:.o=.d) $(STOCKKEYS_UI_OBJ:.o=.d) $(TIDALPAGE_OBJ:.o=.d))
+-include $(sort $(QOBUZGENRE_UI_OBJ:.o=.d) $(PEQPAGE_OBJ:.o=.d) $(UI_OBJ:.o=.d) $(SAVER_OBJ:.o=.d) $(CHARGE_OBJ:.o=.d) $(WIFIPAGE_OBJ:.o=.d) $(LYRICSEARCH_OBJ:.o=.d) $(GAMES_OBJ:.o=.d) $(CORNERS_OBJ:.o=.d) $(GLASS_UI_OBJ:.o=.d) $(COVERFLOW_UI_OBJ:.o=.d) $(STATS_UI_OBJ:.o=.d) $(PLAYBUTTON_OBJ:.o=.d) $(MUSICROWS_OBJ:.o=.d) $(VOLUMEOVERLAY_OBJ:.o=.d) $(PLAYERDECK_OBJ:.o=.d) $(VINYLLAYOUT_OBJ:.o=.d) $(STICKERLAYOUT_OBJ:.o=.d) $(WAVEOVERLAY_OBJ:.o=.d) $(HIRESBADGE_UI_OBJ:.o=.d) $(STOCKKEYS_UI_OBJ:.o=.d) $(TIDALPAGE_OBJ:.o=.d) $(DEVOPTIONS_OBJ:.o=.d))
 
 # Smart Mix track-count limits and traversal, with a memory-only graph fixture.
 GENIUS_SRC = test_genius.c $(ROOT)/src/system/library/genius.c
@@ -1112,6 +1709,65 @@ genius: $(BUILD)/test_genius
 $(BUILD)/test_genius: $(GENIUS_SRC) $(ROOT)/src/system/library/genius.h $(ROOT)/src/system/library/geniusdb.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(GENIUS_SRC) $(LDFLAGS) $(LDLIBS)
+
+# The whole Smart Mix path against synthetic 25k and 50k libraries: the real
+# builder writes a staging genius.db, the real reader decodes it, and the real
+# walker builds a mix from it. The index is the only stub.
+GENIUSLARGE_SRC = test_geniuslarge.c \
+                  $(ROOT)/src/system/library/geniusbuild.c \
+                  $(ROOT)/src/system/library/geniusdb.c \
+                  $(ROOT)/src/system/library/genius.c \
+                  $(ROOT)/src/system/core/sha256.c
+.PHONY: geniuslarge
+geniuslarge: $(BUILD)/test_geniuslarge
+	$(BUILD)/test_geniuslarge
+
+$(BUILD)/test_geniuslarge: $(GENIUSLARGE_SRC) $(BUILD)/sqlite3_impl.o \
+                           $(ROOT)/src/system/library/geniusbuild.h \
+                           $(ROOT)/src/system/library/geniusdb.h \
+                           $(ROOT)/src/system/library/genius.h \
+                           $(ROOT)/src/system/library/library.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(GENIUSLARGE_SRC) $(BUILD)/sqlite3_impl.o $(LDFLAGS) $(LDLIBS)
+
+# Wi-Fi update descriptions: remove GitHub's HTML banner before the notes cap,
+# retain Markdown, decode JSON/entities, and keep truncated UTF-8 valid.
+RELEASE_NOTES_SRC = test_release_notes.c $(ROOT)/src/system/device/releasenotes.c \
+                    $(ROOT)/src/system/core/json.c
+.PHONY: release-notes
+release-notes: $(BUILD)/test_release_notes
+	$(BUILD)/test_release_notes
+
+$(BUILD)/test_release_notes: $(RELEASE_NOTES_SRC) $(ROOT)/src/system/device/releasenotes.h \
+                             $(ROOT)/src/system/device/ota.h $(ROOT)/src/system/core/json.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(RELEASE_NOTES_SRC) $(LDFLAGS) $(LDLIBS)
+
+# The same card on the V1 panel, with the production renderer and fake OTA.
+FWUPDATE_UI_SRC = $(ROOT)/tests/ui/test_fwupdate.c $(ROOT)/src/gui/settings/fwupdate.c \
+                  $(ROOT)/src/system/device/releasenotes.c $(ROOT)/src/system/core/json.c
+FWUPDATE_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(FWUPDATE_UI_SRC)) \
+                  $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+.PHONY: fwupdate-ui
+fwupdate-ui: $(BUILD)/test_fwupdate
+	$(BUILD)/test_fwupdate
+
+$(BUILD)/test_fwupdate: $(FWUPDATE_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(FWUPDATE_UI_OBJ:.o=.d)
+
+# The auto OTA notice: the real confirm card and the real timers, with the
+# check, Wi-Fi, LED, dot, page and config stubbed.
+OTAAUTO_UI_SRC = $(ROOT)/tests/ui/test_ota_auto.c $(ROOT)/src/gui/shell/confirm.c $(ROOT)/src/gui/settings/ota_auto.c
+OTAAUTO_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(OTAAUTO_UI_SRC)) \
+                 $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+.PHONY: otauto-ui
+otauto-ui: $(BUILD)/test_ota_auto
+	$(BUILD)/test_ota_auto
+
+$(BUILD)/test_ota_auto: $(OTAAUTO_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(OTAAUTO_UI_OBJ:.o=.d)
 
 # The stock TempoTec release version and its separate Sonix metadata field.
 .PHONY: basebuild
@@ -1182,6 +1838,14 @@ $(BUILD)/test_hiresbadge: test_hiresbadge.c $(ROOT)/src/gui/nowplaying/hiresbadg
 # test against the declarations-only ALSA header. The one routine of it that is
 # run against a mixer, the write of the two channel controls, gets the test's
 # own recording one; the linker drops the rest.
+.PHONY: volumestep
+volumestep: $(BUILD)/test_volumestep
+	$(BUILD)/test_volumestep
+
+$(BUILD)/test_volumestep: test_volumestep.c $(ROOT)/src/system/device/volumestep.c $(ROOT)/src/system/core/config.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
 .PHONY: volumereadout
 volumereadout: $(BUILD)/test_volumereadout
 	$(BUILD)/test_volumereadout
@@ -1202,3 +1866,338 @@ statusbar-ui: $(BUILD)/test_statusbar_ui
 $(BUILD)/test_statusbar_ui: $(STATUSBAR_UI_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 -include $(BUILD)/ui/tests/ui/test_statusbarstyle.d
+
+# SoundCloud API v2, credentials, client_id rotation, progressive & HLS cache,
+# AES-128-CBC, Ogg Opus and Go+ fMP4 -> ADTS AAC unwrapping.
+SOUNDCLOUD_CORE = $(ROOT)/src/system/streaming/soundcloud.c \
+                  $(ROOT)/src/system/streaming/soundcloudcache.c \
+                  $(ROOT)/src/system/streaming/streamkeys.c \
+                  $(ROOT)/src/system/streaming/streamturn.c \
+                  $(ROOT)/src/system/net/hls.c \
+                  $(ROOT)/src/system/net/http.c \
+                  $(ROOT)/src/system/net/tls.c \
+                  $(ROOT)/src/system/image/png_scaled.c \
+                  $(ROOT)/src/system/core/json.c \
+                  $(ROOT)/src/system/core/config.c \
+                  $(ROOT)/src/system/core/sha256.c \
+                  $(ROOT)/src/system/core/utils.c \
+                  $(ROOT)/src/system/library/metadata.c \
+                  $(ROOT)/src/system/library/jisx0208.c \
+                  $(ROOT)/src/system/library/tagtext.c \
+                  $(ROOT)/src/system/library/oggtags.c \
+                  $(ROOT)/src/system/library/vorbischap.c \
+                  $(ROOT)/src/system/library/tagdate.c \
+                  $(ROOT)/src/system/library/cue.c
+
+SOUNDCLOUD_DECODE = $(ROOT)/src/system/decode/decode.c \
+                    $(ROOT)/src/system/decode/sndfile.c \
+                    $(ROOT)/src/system/decode/stb_vorbis.c \
+                    $(ROOT)/src/system/decode/mp4.c \
+                    $(ROOT)/src/system/decode/apedec.c \
+                    $(ROOT)/src/system/decode/ape/apecore.c \
+                    $(ROOT)/src/system/decode/alacdec.c \
+                    $(ROOT)/src/system/decode/alac/alac.c \
+                    $(ROOT)/src/system/decode/aacdec.c \
+                    $(ROOT)/src/system/decode/dsd.c \
+                    $(ROOT)/src/system/decode/growfile.c \
+                    $(ROOT)/src/system/streaming/streambridge.c
+
+.PHONY: soundcloud soundcloud-ui
+soundcloud: $(BUILD)/test_soundcloud
+	$(BUILD)/test_soundcloud
+
+$(BUILD)/test_soundcloud: test_soundcloud.c $(ROOT)/build_gen/streamkeys_key.h $(SOUNDCLOUD_CORE) $(SOUNDCLOUD_DECODE)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -Wno-error=format-truncation -o $@ test_soundcloud.c $(SOUNDCLOUD_CORE) \
+		-Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-implicit-fallthrough -Wno-misleading-indentation $(SOUNDCLOUD_DECODE) \
+		$(LDFLAGS) $(LDLIBS)
+
+SOUNDCLOUDPAGE_SRC = $(ROOT)/tests/ui/test_soundcloud_pages.c \
+                     $(ROOT)/src/gui/streaming/soundcloudpage.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                     $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                     $(ROOT)/src/gui/shell/settingsrow.c \
+                     $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                     $(ROOT)/src/gui/shell/keyboard.c \
+                     $(ROOT)/src/gui/shell/popover.c \
+                     $(ROOT)/src/gui/shell/spinner.c \
+                     $(ROOT)/src/gui/shell/theme.c \
+                     $(ROOT)/src/gui/shell/icons.c \
+                     $(ROOT)/src/gui/board_profile.c \
+                     $(ROOT)/src/system/input/kblayout.c \
+                     $(ROOT)/src/system/core/config.c \
+                     $(ROOT)/src/system/core/lang.c \
+                     $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+SOUNDCLOUDPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(SOUNDCLOUDPAGE_SRC)) \
+                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+soundcloud-ui: $(BUILD)/test_soundcloud_pages
+	$(BUILD)/test_soundcloud_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_soundcloud_pages: $(SOUNDCLOUDPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(SOUNDCLOUDPAGE_OBJ:.o=.d)
+
+# The Subsonic home page, which is the same tiled grid as SoundCloud's: four
+# cards, two by two, in every language and every theme.
+SUBSONICPAGE_SRC = $(ROOT)/tests/ui/test_subsonic_pages.c \
+                     $(ROOT)/src/gui/streaming/subsonicpage.c \
+                     $(ROOT)/src/gui/streaming/subsonicdlpage.c \
+                     $(ROOT)/src/system/streaming/subsonicdl.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                     $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                     $(ROOT)/src/gui/shell/settingsrow.c \
+                     $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                     $(ROOT)/src/gui/shell/keyboard.c \
+                     $(ROOT)/src/gui/shell/popover.c \
+                     $(ROOT)/src/gui/shell/spinner.c \
+                     $(ROOT)/src/gui/shell/theme.c \
+                     $(ROOT)/src/gui/shell/icons.c \
+                     $(ROOT)/src/gui/board_profile.c \
+                     $(ROOT)/src/system/input/kblayout.c \
+                     $(ROOT)/src/system/core/config.c \
+                     $(ROOT)/src/system/core/lang.c \
+                     $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+SUBSONICPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(SUBSONICPAGE_SRC)) \
+                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+subsonic-ui: $(BUILD)/test_subsonic_pages
+	$(BUILD)/test_subsonic_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_subsonic_pages: $(SUBSONICPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(SUBSONICPAGE_OBJ:.o=.d)
+
+# The Radio home page, the same tiled grid again: Language, Country, Genre and
+# Flylo's favs, in every language and every theme.
+RADIOPAGE_SRC = $(ROOT)/tests/ui/test_radio_pages.c \
+                     $(ROOT)/src/gui/streaming/radiopage.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                     $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                     $(ROOT)/src/gui/shell/settingsrow.c \
+                     $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                     $(ROOT)/src/gui/shell/azindex.c \
+                     $(ROOT)/src/gui/shell/keyboard.c \
+                     $(ROOT)/src/gui/shell/popover.c \
+                     $(ROOT)/src/gui/shell/spinner.c \
+                     $(ROOT)/src/gui/shell/theme.c \
+                     $(ROOT)/src/gui/shell/icons.c \
+                     $(ROOT)/src/gui/board_profile.c \
+                     $(ROOT)/src/system/input/kblayout.c \
+                     $(ROOT)/src/system/core/config.c \
+                     $(ROOT)/src/system/core/lang.c \
+                     $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+RADIOPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(RADIOPAGE_SRC)) \
+                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+radio-ui: $(BUILD)/test_radio_pages
+	$(BUILD)/test_radio_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_radio_pages: $(RADIOPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(RADIOPAGE_OBJ:.o=.d)
+
+# The Qobuz home page: the same tiled grid again, with the account's four
+# destinations on it. The Qobuz client under the page is a stub, as the radio's
+# is in the suite above; the page and the shell are the real ones.
+QOBUZPAGE_SRC = $(ROOT)/tests/ui/test_qobuz_pages.c \
+                     $(ROOT)/src/gui/streaming/qobuzpage.c \
+                     $(ROOT)/src/gui/streaming/qobuzgenregrid.c \
+                     $(ROOT)/src/gui/streaming/qobuzgenre_icons.c \
+                     $(ROOT)/src/gui/streaming/qobuzgenreorder.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                     $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                     $(ROOT)/src/gui/shell/settingsrow.c \
+                     $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                     $(ROOT)/src/gui/shell/keyboard.c \
+                     $(ROOT)/src/gui/shell/popover.c \
+                     $(ROOT)/src/gui/shell/spinner.c \
+                     $(ROOT)/src/gui/shell/theme.c \
+                     $(ROOT)/src/gui/shell/icons.c \
+                     $(ROOT)/src/gui/board_profile.c \
+                     $(ROOT)/src/system/input/kblayout.c \
+                     $(ROOT)/src/system/core/config.c \
+                     $(ROOT)/src/system/core/lang.c \
+                     $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+QOBUZPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(QOBUZPAGE_SRC)) \
+                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+qobuz-ui: $(BUILD)/test_qobuz_pages
+	$(BUILD)/test_qobuz_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_qobuz_pages: $(QOBUZPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(QOBUZPAGE_OBJ:.o=.d)
+
+JELLYFIN_CORE = $(ROOT)/src/system/streaming/jellyfin.c \
+                $(ROOT)/src/system/streaming/jellyfincache.c \
+                $(ROOT)/src/system/streaming/streamturn.c \
+                $(ROOT)/src/system/net/http.c \
+                $(ROOT)/src/system/net/tls.c \
+                $(ROOT)/src/system/image/png_scaled.c \
+                $(ROOT)/src/system/core/json.c \
+                $(ROOT)/src/system/core/config.c \
+                $(ROOT)/src/system/core/utils.c \
+                $(ROOT)/src/system/library/metadata.c \
+                $(ROOT)/src/system/library/jisx0208.c \
+                $(ROOT)/src/system/library/tagtext.c \
+                $(ROOT)/src/system/library/oggtags.c \
+                $(ROOT)/src/system/library/vorbischap.c \
+                $(ROOT)/src/system/library/tagdate.c \
+                $(ROOT)/src/system/library/cue.c
+
+.PHONY: jellyfin jellyfin-ui
+jellyfin: $(BUILD)/test_jellyfin
+	$(BUILD)/test_jellyfin
+
+$(BUILD)/test_jellyfin: test_jellyfin.c $(JELLYFIN_CORE) $(SOUNDCLOUD_DECODE)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -Wno-error=format-truncation -o $@ test_jellyfin.c $(JELLYFIN_CORE) \
+		-Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-implicit-fallthrough -Wno-misleading-indentation $(SOUNDCLOUD_DECODE) \
+		$(LDFLAGS) $(LDLIBS)
+
+JELLYFINPAGE_SRC = $(ROOT)/tests/ui/test_jellyfin_pages.c \
+                   $(ROOT)/src/gui/streaming/jellyfinpage.c \
+                   $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                   $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                   $(ROOT)/src/gui/shell/settingsrow.c \
+                   $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                   $(ROOT)/src/gui/shell/keyboard.c \
+                   $(ROOT)/src/gui/shell/popover.c \
+                   $(ROOT)/src/gui/shell/spinner.c \
+                   $(ROOT)/src/gui/shell/theme.c \
+                   $(ROOT)/src/gui/shell/icons.c \
+                   $(ROOT)/src/gui/board_profile.c \
+                   $(ROOT)/src/system/input/kblayout.c \
+                   $(ROOT)/src/system/core/config.c \
+                   $(ROOT)/src/system/core/lang.c \
+                   $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+JELLYFINPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(JELLYFINPAGE_SRC)) \
+                   $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+jellyfin-ui: $(BUILD)/test_jellyfin_pages
+	$(BUILD)/test_jellyfin_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_jellyfin_pages: $(JELLYFINPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(JELLYFINPAGE_OBJ:.o=.d)
+
+# WebDAV/FTP client against loopback protocol fixtures, with the real libcurl
+# transport and a temporary card. No libcurl headers or external server.
+.PHONY: networkmusic
+networkmusic: $(BUILD)/test_networkmusic
+	python3 run_networkmusic_tests.py $(BUILD)/test_networkmusic
+
+# Remembered-password storage next to device_config.ini: write, mode 0600,
+# JSON round-trip, unlink on clear, refusal of anything unreadable.
+.PHONY: networkcredentials
+networkcredentials: $(BUILD)/test_networkcredentials
+	$(BUILD)/test_networkcredentials
+
+$(BUILD)/test_networkcredentials: test_networkcredentials.c $(ROOT)/src/system/net/networkcredentials.c \
+                                $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
+                                $(ROOT)/src/system/net/networkcredentials.h \
+                                $(ROOT)/src/system/core/json.h $(ROOT)/src/system/core/config.h \
+                                $(ROOT)/src/system/net/networkshare.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_networkcredentials.c \
+	    $(ROOT)/src/system/net/networkcredentials.c $(ROOT)/src/system/core/json.c \
+	    $(ROOT)/src/system/core/config.c $(LDFLAGS) $(LDLIBS)
+
+NETWORKMUSIC_SRC = test_networkmusic.c $(ROOT)/src/system/streaming/networkmusic.c \
+                   $(ROOT)/src/system/net/networkshare.c $(ROOT)/src/system/ebook/epub_xml.c \
+                   $(ROOT)/src/system/playback/playlist.c $(ROOT)/src/system/core/utils.c
+
+$(BUILD)/test_networkmusic: $(NETWORKMUSIC_SRC) $(ROOT)/src/system/streaming/networkmusic.h $(ROOT)/src/system/net/networkshare.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(NETWORKMUSIC_SRC) $(LDFLAGS) $(LDLIBS)
+
+NETWORKMUSIC_UI_COMMON = $(ROOT)/src/gui/shell/settingsrow.c $(ROOT)/src/gui/shell/keyboard.c \
+                       $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/board_profile.c \
+                       $(ROOT)/src/system/input/kblayout.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/tests/ui/glassbg_stub.c
+NETWORKMUSIC_UI_SRC = $(ROOT)/tests/ui/test_networkmusic.c $(ROOT)/src/system/net/networkshare.c \
+                      $(ROOT)/src/system/net/networkcredentials.c $(ROOT)/src/system/core/json.c $(NETWORKMUSIC_UI_COMMON)
+NETWORKMUSIC_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(NETWORKMUSIC_UI_SRC)) $(UI_LVGL_OBJ)
+.PHONY: networkmusic-ui
+ui: networkmusic-ui
+networkmusic-ui: $(BUILD)/test_networkmusic_ui
+	$(BUILD)/test_networkmusic_ui ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_networkmusic_ui: $(NETWORKMUSIC_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+# Use the WASM paths in just these UI objects, on the same headless LVGL as
+# the native test. Native network backends are deliberately not linked.
+LAN_PREVIEW_SRC = tests/ui/test_streaming_preview.c src/gui/streaming/streaming.c \
+                  src/gui/streaming/networkmusicpage.c src/gui/wireless/listentogether.c
+LAN_PREVIEW_SHARED = $(NETWORKMUSIC_UI_COMMON) $(ROOT)/src/system/net/networkcredentials.c \
+                     $(ROOT)/src/system/core/json.c $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c $(ROOT)/src/gui/pet/peticon.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c $(ROOT)/src/gui/streaming/jellyfin_icon.c
+LAN_PREVIEW_OBJ = $(addprefix $(BUILD)/ui-preview/,$(LAN_PREVIEW_SRC:.c=.o)) \
+                  $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(LAN_PREVIEW_SHARED)) $(UI_LVGL_OBJ)
+.PHONY: streaming-preview-ui
+ui: streaming-preview-ui
+streaming-preview-ui: $(BUILD)/test_streaming_preview
+	$(BUILD)/test_streaming_preview ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/ui-preview/%.o: $(ROOT)/%.c ui/lv_conf.h $(ROOT)/lv_conf.h
+	@mkdir -p $(dir $@)
+	$(CC) $(UI_CPPFLAGS) $(UI_CFLAGS) -D__EMSCRIPTEN__ -DHOST_WEB_EMU=1 -DHOST_BUILD=1 -c $< -o $@
+
+$(BUILD)/test_streaming_preview: $(LAN_PREVIEW_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+-include $(NETWORKMUSIC_UI_OBJ:.o=.d) $(LAN_PREVIEW_OBJ:.o=.d)
+
+# The lyrics size button, its popover and label reflow, without playback or networking.
+LYRICS_UI_SRC = $(ROOT)/tests/ui/test_lyrics_size.c $(ROOT)/src/system/library/lyrics.c $(ROOT)/src/gui/shell/popover.c \
+                $(ROOT)/src/gui/shell/icons.c $(ROOT)/src/gui/board_profile.c \
+                $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+LYRICS_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(LYRICS_UI_SRC)) $(UI_LVGL_OBJ)
+
+.PHONY: lyrics-size-ui
+ui: lyrics-size-ui
+lyrics-size-ui: $(BUILD)/test_lyrics_size
+	$(BUILD)/test_lyrics_size ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+# The included player translation unit is built without warnings-as-errors
+# in production too (the test discards its unrelated code at link time).
+$(BUILD)/ui/tests/ui/test_lyrics_size.o: UI_CFLAGS := $(filter-out -Werror,$(UI_CFLAGS))
+
+$(BUILD)/test_lyrics_size: $(LYRICS_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+-include $(LYRICS_UI_OBJ:.o=.d)
+
+# A press held still on the artwork opening the queue (issue #379), driven
+# through LVGL's own pointer and timer dispatch: the real player translation
+# unit, with the page the hold opens a page of the test's own and two entries in
+# the queue. The shell, the artwork and the faces are fixtures.
+SLEEVEHOLD_SRC = $(ROOT)/tests/ui/test_sleeve_hold.c $(ROOT)/src/system/playback/playlist.c \
+                 $(ROOT)/src/gui/board_profile.c \
+                 $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c
+SLEEVEHOLD_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(SLEEVEHOLD_SRC)) $(UI_LVGL_OBJ)
+
+.PHONY: sleeve-hold-ui
+ui: sleeve-hold-ui
+sleeve-hold-ui: $(BUILD)/test_sleeve_hold
+	$(BUILD)/test_sleeve_hold ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+# As for the lyrics page: the included player translation unit is built
+# without warnings-as-errors, and unrelated code is dropped at link time.
+$(BUILD)/ui/tests/ui/test_sleeve_hold.o: UI_CFLAGS := $(filter-out -Werror,$(UI_CFLAGS))
+
+$(BUILD)/test_sleeve_hold: $(SLEEVEHOLD_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+-include $(SLEEVEHOLD_OBJ:.o=.d)
+
+# Browser's recycled grid/list rows on the real LVGL layout engine.
+BROWSER_GRID_UI_OBJ = $(BUILD)/ui/tests/ui/test_browser_grid.o $(BUILD)/ui/src/gui/library/albumgrid.o \
+                      $(BUILD)/ui/src/gui/shell/scrolltext.o $(UI_LVGL_OBJ)
+.PHONY: browser-grid-ui
+browser-grid-ui: $(BUILD)/test_browser_grid
+	$(BUILD)/test_browser_grid
+$(BUILD)/test_browser_grid: $(BROWSER_GRID_UI_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(BROWSER_GRID_UI_OBJ:.o=.d)

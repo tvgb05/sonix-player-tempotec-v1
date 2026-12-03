@@ -19,6 +19,7 @@
 #include "src/gui/settings/powersettings.h"
 #include "src/gui/shell/quickpanel.h"
 #include "src/gui/settings/remap.h"
+#include "src/gui/settings/volumesteprow.h"
 #include "src/gui/settings/screensaver.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/settingsrow.h"
@@ -29,6 +30,7 @@
 #include "src/gui/shell/topbar.h"
 #include "src/gui/shell/volumereadout.h"
 #include "src/system/audio/alsa-controls.h"
+#include "src/system/addons/addons.h"
 #include "src/system/core/config.h"
 #include "src/system/audio/headset.h"
 #include "src/system/core/lang.h"
@@ -64,7 +66,8 @@ static lv_obj_t *screensettings_screen;
 static lv_obj_t *othersettings_screen;
 static lv_obj_t *brightness_slider;
 static lv_obj_t *brightness_value;
-static lv_obj_t *cc_volume_switch; // what the control centre's slider is for
+static lv_obj_t *cc_level_pills, *cc_level_pill[3]; // what the control centre's rail(s) are for
+static lv_obj_t *cc_level_note;
 static lv_obj_t *cc_both_switch;
 // The volume read as a voltage (volumereadout.h): the switch, and under it the
 // socket the figure is for.
@@ -76,18 +79,33 @@ static lv_obj_t *screen_off_value;
 static lv_obj_t *screen_off_slider;
 static lv_obj_t *doubletap_switch;
 static lv_obj_t *screensaver_switch;
+static lv_obj_t *screensaver_chevron_row, *screensaver_chevron_switch;
 static lv_obj_t *screensaver_visualizer_switch;
 static lv_obj_t *screensaver_pills;
 static lv_obj_t *screensaver_album_pill;
 static lv_obj_t *screensaver_images_pill;
+static lv_obj_t *screensaver_auto_pill;
 static lv_obj_t *screensaver_style_group; // "Album art", under the pills above
 static lv_obj_t *screensaver_fill_pill;
 static lv_obj_t *screensaver_framed_pill;
-// The visualizer's own card: the switch, and under it the two styles --
-// Neon, the segmented bars in the theme's colour, and LED, the analyzer.
-static lv_obj_t *screensaver_viz_pills;
-static lv_obj_t *screensaver_neon_pill;
-static lv_obj_t *screensaver_led_pill;
+static lv_obj_t *screensaver_viz_card, *screensaver_viz_pills, *screensaver_fullscreen_row;
+static lv_obj_t *screensaver_fullscreen_switch, *screensaver_layers_group;
+static const char *const viz_styles[] = {
+	[SCREENSAVER_VIZ_STYLE_NEON] = "screensaver_viz_neon",
+	[SCREENSAVER_VIZ_STYLE_LED] = "screensaver_viz_led",
+	[SCREENSAVER_VIZ_STYLE_FILAMENTS] = "screensaver_viz_filaments",
+};
+static lv_obj_t *screensaver_viz_style_pills[sizeof(viz_styles) / sizeof(viz_styles[0])];
+static const struct {
+	const char *label;
+	filaments_layer_t layer;
+} viz_layers[] = {
+	{"screensaver_viz_sharp", FILAMENTS_SHARP},
+	{"screensaver_viz_soft", FILAMENTS_SOFT},
+	{"screensaver_viz_sparks", FILAMENTS_SPARKS},
+	{"screensaver_viz_tunnel", FILAMENTS_TUNNEL},
+};
+static lv_obj_t *screensaver_layer_pills[sizeof(viz_layers) / sizeof(viz_layers[0])];
 static lv_obj_t *rotate_switch;
 
 static void doubletap_toggle_cb(lv_event_t *e) {
@@ -98,7 +116,7 @@ static void doubletap_toggle_cb(lv_event_t *e) {
 	power_set_double_tap_wake(on);
 }
 
-// The two pills under the switch, and which of them is lit. Hidden with the
+// The pills under the switch, and which of them is lit. Hidden with the
 // screensaver off: "album or pictures" means nothing when there is no
 // screensaver to show either. Likewise the album's Fill and Framed under them,
 // which mean nothing unless it is the album being shown.
@@ -114,26 +132,44 @@ static void screensaver_refresh(void) {
 		lv_obj_remove_state(screensaver_switch, LV_STATE_CHECKED);
 		lv_obj_set_hidden(screensaver_pills, true);
 	}
+	lv_obj_set_hidden(screensaver_chevron_row, !on);
+	if (screensaver_get_show_chevron())
+		lv_obj_add_state(screensaver_chevron_switch, LV_STATE_CHECKED);
+	else
+		lv_obj_remove_state(screensaver_chevron_switch, LV_STATE_CHECKED);
+
 	screensaver_source_t source = screensaver_source();
 	settingsrow_pill_active(screensaver_album_pill, source == SCREENSAVER_SOURCE_ALBUM);
 	settingsrow_pill_active(screensaver_images_pill, source == SCREENSAVER_SOURCE_IMAGES);
+	settingsrow_pill_active(screensaver_auto_pill, source == SCREENSAVER_SOURCE_AUTO);
 
 	// How the album is drawn, under its pill: only while the album is what
 	// the screensaver shows. A folder picture is made for the screen and is
-	// always drawn the one way.
+	// always drawn the one way, and Auto draws neither way.
 	bool viz = screensaver_get_visualizer();
 	lv_obj_set_hidden(screensaver_style_group, !on || source != SCREENSAVER_SOURCE_ALBUM || viz);
 	screensaver_style_t style = screensaver_style();
 	settingsrow_pill_active(screensaver_fill_pill, style == SCREENSAVER_STYLE_FILL);
 	settingsrow_pill_active(screensaver_framed_pill, style == SCREENSAVER_STYLE_FRAMED);
 
-	// Which spectrum the visualizer draws when it is on: Neon or LED.
-	// Hidden with the switch, and with the screensaver itself.
-	if (screensaver_viz_pills) {
-		lv_obj_set_hidden(screensaver_viz_pills, !on || !viz);
+	if (screensaver_viz_card) {
+		bool viz_source = on && (source == SCREENSAVER_SOURCE_ALBUM || source == SCREENSAVER_SOURCE_AUTO);
+		lv_obj_set_hidden(screensaver_viz_card, !viz_source);
+		lv_obj_set_hidden(screensaver_viz_pills, !viz);
+		lv_obj_set_hidden(screensaver_fullscreen_row, !viz_source || !viz);
+		if (screensaver_get_visualizer_fullscreen())
+			lv_obj_add_state(screensaver_fullscreen_switch, LV_STATE_CHECKED);
+		else
+			lv_obj_remove_state(screensaver_fullscreen_switch, LV_STATE_CHECKED);
 		screensaver_viz_style_t viz_style = screensaver_visualizer_style();
-		settingsrow_pill_active(screensaver_neon_pill, viz_style == SCREENSAVER_VIZ_STYLE_NEON);
-		settingsrow_pill_active(screensaver_led_pill, viz_style == SCREENSAVER_VIZ_STYLE_LED);
+		for (size_t i = 0; i < sizeof(viz_styles) / sizeof(viz_styles[0]); i++) {
+			settingsrow_pill_active(screensaver_viz_style_pills[i], i == (size_t)viz_style);
+		}
+		lv_obj_set_hidden(screensaver_layers_group, !viz || viz_style != SCREENSAVER_VIZ_STYLE_FILAMENTS);
+		unsigned layers = screensaver_visualizer_layers();
+		for (size_t i = 0; i < sizeof(viz_layers) / sizeof(viz_layers[0]); i++) {
+			settingsrow_pill_active(screensaver_layer_pills[i], layers & viz_layers[i].layer);
+		}
 	}
 }
 
@@ -151,6 +187,11 @@ static void screensaver_toggle_cb(lv_event_t *e) {
 	screensaver_refresh();
 }
 
+static void screensaver_chevron_cb(lv_event_t *e) {
+	lv_obj_t *toggle = lv_event_get_target_obj(e);
+	screensaver_set_show_chevron(lv_obj_has_state(toggle, LV_STATE_CHECKED));
+}
+
 static void screensaver_source_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active()) {
 		return;
@@ -159,8 +200,9 @@ static void screensaver_source_cb(lv_event_t *e) {
 
 	// Pictures is refused rather than accepted-and-blank: the folder is judged
 	// now, while the user is looking at the answer, instead of at a wake hours
-	// later with nothing to show and no way to tell why.
-	if (chosen == SCREENSAVER_SOURCE_IMAGES && !screensaver_has_images()) {
+	// later with nothing to show and no way to tell why. Auto needs the same
+	// folder for the moments nothing plays.
+	if ((chosen == SCREENSAVER_SOURCE_IMAGES || chosen == SCREENSAVER_SOURCE_AUTO) && !screensaver_has_images()) {
 		confirm_notice("settings_no_pictures_to_show", "screensaver_empty_note");
 		screensaver_set_source(SCREENSAVER_SOURCE_ALBUM);
 		screensaver_refresh();
@@ -181,13 +223,23 @@ static void screensaver_style_cb(lv_event_t *e) {
 	screensaver_refresh();
 }
 
-// Neon or LED: which of the two spectra the visualizer draws. Takes effect at
-// the next wake, like the screensaver it belongs to.
 static void screensaver_viz_style_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active()) {
 		return;
 	}
 	screensaver_set_visualizer_style((screensaver_viz_style_t)(intptr_t)lv_event_get_user_data(e));
+	screensaver_refresh();
+}
+
+static void screensaver_fullscreen_cb(lv_event_t *e) {
+	lv_obj_t *toggle = lv_event_get_target_obj(e);
+	screensaver_set_visualizer_fullscreen(lv_obj_has_state(toggle, LV_STATE_CHECKED));
+}
+
+static void screensaver_layer_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) return;
+	unsigned layer = (unsigned)(intptr_t)lv_event_get_user_data(e);
+	screensaver_set_visualizer_layers(screensaver_visualizer_layers() ^ layer);
 	screensaver_refresh();
 }
 
@@ -269,21 +321,51 @@ static void brightness_released_cb(lv_event_t *e) {
 	config_save();
 }
 
-// Which of its two jobs the slider in the control centre does. Nothing here is
-// rebuilt: quickpanel keeps the choice and applies it to the row at once, and
-// the sheet reads it again at every pull in case the row is not built yet.
-static void cc_volume_toggled_cb(lv_event_t *e) {
-	(void)e;
-	quickpanel_set_volume_slider(lv_obj_has_state(cc_volume_switch, LV_STATE_CHECKED));
+// One row of three pills serves both settings: a single rail picks one of its
+// three jobs, two rails pick which pair of those jobs to show. The labels and
+// the active pill change with the Both sliders switch, but neither choice is
+// lost when the switch flips back.
+static void cc_level_refresh(void) {
+	static const char *single_tags[3] = {
+		"settings_cc_slider_brightness", "settings_cc_slider_volume", "settings_cc_slider_soundfield"
+	};
+	static const char *pair_tags[3] = {
+		"settings_cc_pair_bright_vol", "settings_cc_pair_bright_sf", "settings_cc_pair_vol_sf"
+	};
+	bool both = quickpanel_both_sliders();
+	bool soundfield = addons_enabled("soundfield");
+	int active = both ? (int)quickpanel_level_pair() : (int)quickpanel_level_target();
+	for (int i = 0; i < 3; i++) {
+		if (!cc_level_pill[i]) continue;
+		lv_label_set_text(lv_obj_get_child(cc_level_pill[i], 0), tr(both ? pair_tags[i] : single_tags[i]));
+		settingsrow_pill_active(cc_level_pill[i], i == active);
+		// A module switched off in Plugins has no width to move, so both
+		// pairs that contain it are unavailable until it is on again.
+		bool sf_choice = both ? i > 0 : i == QP_LEVEL_SOUNDFIELD;
+		lv_obj_set_state(cc_level_pill[i], LV_STATE_DISABLED, sf_choice && !soundfield);
+	}
+	if (cc_level_note) lv_label_set_text(cc_level_note, tr(both ? "settings_cc_pair_note" : "settings_cc_slider_note"));
+}
+
+static void cc_level_pick_cb(lv_event_t *e) {
+	int choice = (int)(intptr_t)lv_event_get_user_data(e);
+	bool both = quickpanel_both_sliders();
+	bool soundfield = addons_enabled("soundfield");
+	if (!soundfield && (both ? choice > 0 : choice == QP_LEVEL_SOUNDFIELD)) {
+		return; // a module switched off in Plugins has no width to move
+	}
+	if (both) {
+		quickpanel_set_level_pair((quickpanel_level_pair_t)choice);
+	} else {
+		quickpanel_set_level_target((quickpanel_level_target_t)choice);
+	}
+	cc_level_refresh();
 }
 
 static void cc_both_toggled_cb(lv_event_t *e) {
 	(void)e;
-	bool on = lv_obj_has_state(cc_both_switch, LV_STATE_CHECKED);
-	quickpanel_set_both_sliders(on);
-	// Keep the previous single-slider choice, but make clear it only applies
-	// when the second slider is off.
-	if (cc_volume_switch) lv_obj_set_state(cc_volume_switch, LV_STATE_DISABLED, on);
+	quickpanel_set_both_sliders(lv_obj_has_state(cc_both_switch, LV_STATE_CHECKED));
+	cc_level_refresh();
 }
 
 // Volume as voltage: the switch, the two sockets under it, and which of them
@@ -410,24 +492,31 @@ static void build_screen_page(gui_config_t *cfg) {
 	lv_obj_add_event_cb(brightness_slider, brightness_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
 	lv_obj_add_event_cb(brightness_slider, brightness_released_cb, LV_EVENT_RELEASED, NULL);
 
-	// What the slider under the control centre's buttons is for: the brightness
-	// this page sets, or the output volume instead. Off keeps the brightness
-	// bar, which is what the stock firmware puts there and what this player has
-	// always had, so an update moves nobody's hand.
-	settingsrow_toggle(container, "settings_cc_volume", &cc_volume_switch, cc_volume_toggled_cb);
-	if (quickpanel_volume_slider()) {
-		lv_obj_add_state(cc_volume_switch, LV_STATE_CHECKED);
+	// What the slider(s) under the control centre's buttons are for. A single
+	// rail picks brightness (where the stock firmware puts it), volume, or
+	// Soundfield width; two rails pick any pair of those three. A player that
+	// only ever used the old volume switch sees Volume selected here, which
+	// is the answer it already gave.
+	settingsrow_pills(container, "settings_cc_slider", &cc_level_pills);
+	cc_level_pill[QP_LEVEL_BRIGHTNESS] =
+		settingsrow_pill(cc_level_pills, "settings_cc_slider_brightness", QP_LEVEL_BRIGHTNESS, cc_level_pick_cb);
+	cc_level_pill[QP_LEVEL_VOLUME] =
+		settingsrow_pill(cc_level_pills, "settings_cc_slider_volume", QP_LEVEL_VOLUME, cc_level_pick_cb);
+	cc_level_pill[QP_LEVEL_SOUNDFIELD] =
+		settingsrow_pill(cc_level_pills, "settings_cc_slider_soundfield", QP_LEVEL_SOUNDFIELD, cc_level_pick_cb);
+	if (!addons_enabled("soundfield")) {
+		lv_obj_set_state(cc_level_pill[QP_LEVEL_SOUNDFIELD], LV_STATE_DISABLED, true);
 	}
-	lv_obj_t *cc_volume_note = lv_label_create(container);
-	lv_label_set_long_mode(cc_volume_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(cc_volume_note, lv_pct(100));
-	lv_obj_add_style(cc_volume_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(cc_volume_note, &font_ui_22, 0);
-	lv_label_set_text(cc_volume_note, tr("settings_cc_volume_note"));
+	cc_level_refresh();
+	cc_level_note = lv_label_create(container);
+	lv_label_set_long_mode(cc_level_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(cc_level_note, lv_pct(100));
+	lv_obj_add_style(cc_level_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(cc_level_note, &font_ui_22, 0);
+	lv_label_set_text(cc_level_note, tr("settings_cc_slider_note"));
 
 	settingsrow_toggle(container, "settings_cc_both", &cc_both_switch, cc_both_toggled_cb);
 	lv_obj_set_state(cc_both_switch, LV_STATE_CHECKED, quickpanel_both_sliders());
-	lv_obj_set_state(cc_volume_switch, LV_STATE_DISABLED, quickpanel_both_sliders());
 	lv_obj_t *cc_both_note = lv_label_create(container);
 	lv_label_set_long_mode(cc_both_note, LV_LABEL_LONG_WRAP);
 	lv_obj_set_width(cc_both_note, lv_pct(100));
@@ -474,14 +563,17 @@ static void build_screen_page(gui_config_t *cfg) {
 
 	// The screensaver: a picture, the track and the time over everything else
 	// the moment the panel lights back up. A swipe up puts it away. The pills
-	// say where the picture comes from -- the record being played, or the
-	// card's own Screensaver folder.
+	// say where the picture comes from -- the record being played, the card's
+	// own Screensaver folder, or both at once: the visualizer while music
+	// plays and a folder picture while it does not.
 	lv_obj_t *screensaver_card = settingsrow_toggle_pills(container, "screensaver", screensaver_toggle_cb,
 														  &screensaver_switch, &screensaver_pills);
 	screensaver_album_pill =
 		settingsrow_pill(screensaver_pills, "screensaver_source_album", SCREENSAVER_SOURCE_ALBUM, screensaver_source_cb);
 	screensaver_images_pill =
 		settingsrow_pill(screensaver_pills, "screensaver_source_images", SCREENSAVER_SOURCE_IMAGES, screensaver_source_cb);
+	screensaver_auto_pill =
+		settingsrow_pill(screensaver_pills, "screensaver_source_auto", SCREENSAVER_SOURCE_AUTO, screensaver_source_cb);
 	// And how the album is drawn: filling the screen, enlarged to do it, or
 	// framed with margins at its own resolution. In the same card, since it
 	// is a detail of the Album pill above it rather than a setting of its own.
@@ -492,18 +584,25 @@ static void build_screen_page(gui_config_t *cfg) {
 	screensaver_framed_pill =
 		settingsrow_pill(style_pills, "screensaver_style_framed", SCREENSAVER_STYLE_FRAMED, screensaver_style_cb);
 
-	// The visualizer, on its own card below: the switch replaces the album
-	// with a live spectrum, and the pills under it say which -- Neon, the
-	// segmented bars in the theme's colour, or LED, the analyzer. The pills
-	// hide with the switch (see screensaver_refresh).
-	lv_obj_t *viz_pills = NULL;
-	settingsrow_toggle_pills(container, "screensaver_visualizer", screensaver_visualizer_cb,
-							 &screensaver_visualizer_switch, &viz_pills);
-	screensaver_viz_pills = viz_pills;
-	screensaver_neon_pill =
-		settingsrow_pill(viz_pills, "screensaver_viz_neon", SCREENSAVER_VIZ_STYLE_NEON, screensaver_viz_style_cb);
-	screensaver_led_pill =
-		settingsrow_pill(viz_pills, "screensaver_viz_led", SCREENSAVER_VIZ_STYLE_LED, screensaver_viz_style_cb);
+	screensaver_chevron_row = settingsrow_toggle(container, "screensaver_chevron", &screensaver_chevron_switch,
+												   screensaver_chevron_cb);
+
+	// Settings for the Album and Auto sources; plain folder pictures take
+	// precedence over the visualizer entirely.
+	screensaver_viz_card = settingsrow_toggle_pills(container, "screensaver_visualizer", screensaver_visualizer_cb,
+												  &screensaver_visualizer_switch, &screensaver_viz_pills);
+	for (size_t i = 0; i < sizeof(viz_styles) / sizeof(viz_styles[0]); i++) {
+		screensaver_viz_style_pills[i] = settingsrow_pill(screensaver_viz_pills, viz_styles[i], (int)i,
+														screensaver_viz_style_cb);
+	}
+	lv_obj_t *layer_pills = NULL;
+	screensaver_layers_group = settingsrow_pills_group(screensaver_viz_card, "screensaver_viz_layers", &layer_pills);
+	for (size_t i = 0; i < sizeof(viz_layers) / sizeof(viz_layers[0]); i++) {
+		screensaver_layer_pills[i] = settingsrow_pill(layer_pills, viz_layers[i].label, viz_layers[i].layer,
+												  screensaver_layer_cb);
+	}
+	screensaver_fullscreen_row = settingsrow_toggle(container, "screensaver_viz_fullscreen", &screensaver_fullscreen_switch,
+												  screensaver_fullscreen_cb);
 	if (screensaver_get_visualizer()) lv_obj_add_state(screensaver_visualizer_switch, LV_STATE_CHECKED);
 	screensaver_refresh();
 
@@ -555,9 +654,9 @@ static void refresh_kbtype_buttons(void) {
 			continue;
 		}
 		bool on = i == active;
-		lv_obj_set_style_bg_color(kbtype_buttons[i], on ? theme()->accent : theme()->surface_pressed, 0);
-		lv_obj_set_style_text_color(lv_obj_get_child(kbtype_buttons[i], 0),
-									on ? theme_on_accent() : theme()->text_primary, 0);
+		// Shared pill treatment: dark glass idle / accent active under Liquid
+		// Glass, solid elsewhere -- never a white blob.
+		settingsrow_pill_active(kbtype_buttons[i], on);
 	}
 }
 
@@ -603,6 +702,7 @@ static void build_other_page(gui_config_t *cfg) {
 	}
 
 	settingsrow_add(container, "remap_buttons", NULL, switch_screen_cb, remap_screen);
+	volumesteprow_build(container);
 	settingsrow_add(container, "control_centre", NULL, switch_screen_cb, ccsettings_screen);
 
 	// Which alphabets the keyboard can be laid out in, above the shape of the
@@ -679,6 +779,9 @@ static void build_other_page(gui_config_t *cfg) {
 
 void settings_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(settings_screen, cfg, "settings");
+	// The root list stays edge-free under Liquid Glass; the submenus it opens
+	// box their rows so every option tile on a page matches its neighbours.
+	settingsrow_set_flat_page(settings_screen);
 
 	build_screen_page(cfg);
 	build_other_page(cfg);

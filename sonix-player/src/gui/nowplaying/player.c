@@ -9,6 +9,7 @@
 
 #include "src/gui/library/browser.h"
 #include "src/gui/library/audiobookextras.h"
+#include "src/gui/library/explicitmark.h"
 #include "src/gui/nowplaying/chapters.h"
 #include "src/gui/nowplaying/aamlayout.h"
 #include "src/gui/nowplaying/cover.h"
@@ -27,6 +28,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/board_profile.h"
 #include "src/gui/shell/confirm.h"
+#include "src/gui/shell/glassbg.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/popover.h"
@@ -52,11 +54,12 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
+#include "src/system/library/listeningstats.h"
 #include "src/system/library/lrclib.h"
 #include "src/system/library/lyrics.h"
-#include "src/system/device/led.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/podcast.h"
+#include "src/system/streaming/podcastbookmark.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastsubs.h"
 #include "src/system/streaming/podcastplayed.h"
@@ -65,6 +68,14 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/subsonicstream.h"
 #include "src/system/streaming/qobuzsync.h"
+#include "src/gui/streaming/jellyfin_icon.h"
+#include "src/gui/streaming/jellyfinpage.h"
+#include "src/system/streaming/jellyfin.h"
+#include "src/system/streaming/jellyfincache.h"
+#include "src/gui/streaming/soundcloud_icon.h"
+#include "src/gui/streaming/soundcloudpage.h"
+#include "src/system/streaming/soundcloud.h"
+#include "src/system/streaming/soundcloudcache.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/core/utils.h"
@@ -83,6 +94,7 @@ static lv_obj_t *song_title_label;
 static lv_obj_t *song_artist_label;
 static hiresbadge_view_t hires_badge;
 static hiresbadge_style_t hires_style = HIRESBADGE_TWO_LINE;
+static player_hires_position_t hires_header_pos; // Off unless enabled and qualified; lyrics can temporarily hide it
 static lv_obj_t *format_label; // "16/44.1 FLAC", right of the artist line
 static lv_obj_t *fav_btn_obj;  // the button it sits on, hidden on a book
 static lv_obj_t *controls_row; // transport row: where the ellipsis lives, and the favourite button in Studio
@@ -112,6 +124,7 @@ static lv_color_t aam_accent(void);
 static void aam_strip_fit(void);
 static void vinyl_paint(void);
 static void vinyl_put(void);
+static void vinyl_hires_fit(void);
 static bool vinyl_take_back(void);
 static void sticker_paint(void);
 static void sticker_put(void);
@@ -120,6 +133,13 @@ static void sticker_pills_sync(void);
 static void sticker_seek_fit(void);
 static void sticker_album_sync(const device_state_t *state);
 static lv_obj_t *progress_slider;
+// The A-B loop points as ticks on the progress bar: a thin line at each
+// point, the point's letter above it. Drawing over the bar, not part of it,
+// so the bar still scrubs underneath (see update_ab_markers).
+static lv_obj_t *ab_marker_a_line;
+static lv_obj_t *ab_marker_a_label;
+static lv_obj_t *ab_marker_b_line;
+static lv_obj_t *ab_marker_b_label;
 // The compact slider leaves room for its oversized endpoint knob and shadow.
 // Zero means use the original percentage width on the HiBy panels.
 static int compact_progress_width;
@@ -281,6 +301,8 @@ static lv_obj_t *live_badge;	   // live indicator, top right over the artwork
 static lv_obj_t *qobuz_badge;	   // the Qobuz mark, in the same corner
 static lv_obj_t *tidal_badge;	   // and the Tidal one, over it: only one ever shows
 static lv_obj_t *podcast_badge;	   // and the podcast one, third in the same place
+static lv_obj_t *soundcloud_badge; // and the SoundCloud one, fourth in the same place
+static lv_obj_t *jellyfin_badge;   // and the Jellyfin one, fifth in the same place
 static bool live_mode;
 static bool live_transport_hidden; // prev/next taken away on a stream
 static bool live_custom_nav;	   // on a station from a list, where they change station
@@ -428,6 +450,7 @@ static bool layout_poster_now;	  // and for the fifth: the sleeve at the width o
 static int player_screen_height, player_status_height;
 static bool player_status_bar;
 static bool player_status_color;
+static bool player_aam_blur;
 static bool layout_aam_now;		  // and for the sixth: the sleeve over the page, the media controls traded for it
 static bool layout_sticker_now;
 static int player_content_top(void) {
@@ -718,6 +741,12 @@ static void apply_live_mode(bool live) {
 	}
 	if (podcast_badge && live) {
 		lv_obj_set_hidden(podcast_badge, true);
+	}
+	if (soundcloud_badge && live) {
+		lv_obj_set_hidden(soundcloud_badge, true);
+	}
+	if (jellyfin_badge && live) {
+		lv_obj_set_hidden(jellyfin_badge, true);
 	}
 	if (qobuz_badge && live) {
 		lv_obj_set_hidden(qobuz_badge, true);
@@ -1186,6 +1215,60 @@ static void set_progress_label(double current_secs, double total_secs) {
 	sticker_seek_fit();
 }
 
+// The A-B loop points on the progress bar, drawn over it rather than as part
+// of it: the slider is the bar and its own parts draw the track, so the two
+// ticks are separate objects placed from the slider's own rect on every
+// poll. The fraction is the same one view_value() uses, so a tick and the
+// playhead can never disagree about where a point sits -- whatever the view
+// (a chapter of a book, say) or the playback speed.
+static void update_ab_markers(void) {
+	if (!progress_slider || !ab_marker_a_line || !ab_marker_a_label ||
+		!ab_marker_b_line || !ab_marker_b_label) {
+		return;
+	}
+
+	double a = audio_ab_a();
+	double b = audio_ab_b();
+	if (a < 0.0 || b < 0.0 || view_length <= 0.0) {
+		lv_obj_set_hidden(ab_marker_a_line, true);
+		lv_obj_set_hidden(ab_marker_a_label, true);
+		lv_obj_set_hidden(ab_marker_b_line, true);
+		lv_obj_set_hidden(ab_marker_b_label, true);
+		return;
+	}
+
+	lv_area_t s;
+	lv_obj_get_coords(progress_slider, &s);
+	int bar_w = s.x2 - s.x1 + 1;
+	int bar_h = s.y2 - s.y1 + 1;
+	int label_h = (int)lv_font_get_line_height(bp_format_label_font());
+
+	for (int i = 0; i < 2; i++) {
+		lv_obj_t *line = i == 0 ? ab_marker_a_line : ab_marker_b_line;
+		lv_obj_t *label = i == 0 ? ab_marker_a_label : ab_marker_b_label;
+		double p = i == 0 ? a : b;
+
+		double frac = (p - view_start) / view_length;
+		if (frac < 0.0) {
+			frac = 0.0;
+		}
+		if (frac > 1.0) {
+			frac = 1.0;
+		}
+		int x = s.x1 + (int)(frac * (double)bar_w);
+
+		// The line stands on the bar's own track; the letter sits just above
+		// it, clear of the knob that travels along the same axis.
+		lv_obj_set_size(line, 3, bar_h);
+		lv_obj_set_pos(line, x - 1, s.y1);
+		lv_obj_set_size(label, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+		lv_obj_set_pos(label, x - 8, s.y1 - label_h - 4);
+
+		lv_obj_set_hidden(line, false);
+		lv_obj_set_hidden(label, false);
+	}
+}
+
 // True while a decode is in flight at the worker.
 static bool cover_request_outstanding;
 
@@ -1354,10 +1437,12 @@ static void set_over_cover(bool on) {
 		} else if (over) {
 			lv_obj_set_style_image_recolor(icon_objs[i], lv_color_white(), 0);
 			lv_obj_set_style_image_recolor_opa(icon_objs[i], LV_OPA_COVER, 0);
-		} else if (theme_uses_function_glyphs()) {
+		} else if (theme_uses_function_glyphs() && !theme_is_liquid_glass()) {
 			lv_obj_set_style_image_recolor(icon_objs[i], theme_semantic_color(THEME_SEMANTIC_CYAN), 0);
 			lv_obj_set_style_image_recolor_opa(icon_objs[i], LV_OPA_COVER, 0);
 		} else {
+			// Liquid Glass keeps the deck's default icon colouring: the player
+			// is left exactly as it is under the standard themes.
 			lv_obj_remove_local_style_prop(icon_objs[i], LV_STYLE_IMAGE_RECOLOR, 0);
 			lv_obj_remove_local_style_prop(icon_objs[i], LV_STYLE_IMAGE_RECOLOR_OPA, 0);
 		}
@@ -1725,8 +1810,8 @@ static bool playing_local_file(const device_state_t *state) {
 		return false;
 	}
 	const char *f = state->current_file;
-	return !subsonicstream_owns(f) && !qobuzcache_owns(f) && !tidalcache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
-		   !dlna_owns_playback();
+	return !subsonicstream_owns(f) && !qobuzcache_owns(f) && !tidalcache_owns(f) && !jellyfincache_owns(f) &&
+		   !podcastcache_is_episode(f) && !dlna_owns_path(f) && !dlna_owns_playback();
 }
 
 // Puts the progress slider over the waveform, or back where it belongs.
@@ -1841,10 +1926,12 @@ static bool backdrop_blur_wanted(void) { return !theme_is_oled(); }
 // whether album-colored icons are enabled.
 static void player_status_background_apply(void) {
 	bool visible = sheet_open && (player_status_bar || layout_aam_now);
-	bool layout_blur = visible && statusbarlayout_uses_blur(
-		layout_poster_now, layout_vinyl_now, layout_sticker_now,
-		layout_studio_now, layout_immersive_now,
-		theme_is_oled(), backdrop_is_full, backdrop_is_band);
+	bool layout_blur = visible && (layout_aam_now
+		? statusbarlayout_aam_uses_blur(player_aam_blur, backdrop_is_full)
+		: statusbarlayout_uses_blur(
+			layout_poster_now, layout_vinyl_now, layout_sticker_now,
+			layout_studio_now, layout_immersive_now,
+			theme_is_oled(), backdrop_is_full, backdrop_is_band));
 	bool use_blur = current_backdrop.pixels && layout_blur;
 	// Vinyl's page is deliberately solid black, independently of the theme;
 	// Sticker uses its deep violet-black ground; Poster and the missing-art
@@ -1866,7 +1953,9 @@ static void full_backdrop_apply(void) {
 	if (!backdrop_full || !studio_bg || layout_studio_now || lyrics_look_on) {
 		return;
 	}
-	bool have = !layout_vinyl_now && !layout_sticker_now && backdrop_blur_wanted() && current_backdrop.pixels != NULL && backdrop_is_full;
+	bool blur_wanted = layout_aam_now ? player_aam_blur : backdrop_blur_wanted();
+	bool have = !layout_vinyl_now && !layout_sticker_now && blur_wanted &&
+		current_backdrop.pixels != NULL && backdrop_is_full;
 	lv_image_set_src(studio_bg, have ? &current_backdrop.dsc : NULL);
 	lv_obj_set_hidden(studio_bg, !have);
 	if (have) {
@@ -1961,14 +2050,21 @@ static int immersive_menu_index;
 static bool lyrics_wanted;  // pulled in by a swipe
 static bool lyrics_allowed; // wanted, and a file on the card playing
 static bool lyrics_now;		// on screen: allowed, and the file has words
-static lv_obj_t *lyrics_pane; // the page: the column and the note
+static lv_obj_t *lyrics_pane; // full-player overlay: the column and the note
+static lv_obj_t *lyrics_overlay_bg;
 static lv_obj_t *lyrics_head; // the title and artist at the top while the words are up
-static lv_obj_t *lyrics_head_col;
 static lv_obj_t *lyrics_head_title;
 static lv_obj_t *lyrics_head_artist;
 static lv_obj_t *lyrics_find_btn;
 static lv_obj_t *lyrics_find_icon;
-static lv_obj_t *lyrics_find_narrowed; // the names' column, made room in
+static lv_obj_t *lyrics_size_btn;
+static lv_obj_t *lyrics_size_icon;
+static lv_obj_t *lyrics_offset_btn;
+static lv_obj_t *lyrics_offset_icon;
+static int lyrics_offset_ms; // added to playback time, like a positive LRC offset
+static int lyrics_offset_saved_ms;
+static bool lyrics_offset_editing;
+static int lyrics_text_size;
 static cover_image_t lyrics_screen_pic; // the blurred sleeve at the shape of the screen
 static unsigned lyrics_bg_generation;
 static int32_t lyrics_progress; // 0 the sleeve, LYRICS_FULL the words
@@ -1994,7 +2090,8 @@ static int lyrics_view_h;
 // Timed lines have room above the first and below the last, so either can be
 // brought to the middle; untimed ones read from the top.
 static void lyrics_pad(void) {
-	int around = lyrics_cur.synced ? lyrics_view_h / 2 - 20 : LYRICS_FADE_PX / 2;
+	int line_h = fonts_lyrics(lyrics_text_size)->line_height;
+	int around = lyrics_cur.synced ? LV_MAX(0, (lyrics_view_h - line_h) / 2) : LYRICS_FADE_PX / 2;
 	lv_obj_set_style_pad_top(lyrics_view, around, 0);
 	lv_obj_set_style_pad_bottom(lyrics_view, lyrics_cur.synced ? around : LYRICS_FADE_PX, 0);
 }
@@ -2071,13 +2168,14 @@ static void lyrics_fill(void) {
 	}
 	lyrics_note_show(NULL);
 
+	const lv_font_t *font = fonts_lyrics(lyrics_text_size);
 	for (int i = 0; i < lyrics_cur.count; i++) {
 		lv_obj_t *line = lv_label_create(lyrics_view);
 		lv_label_set_text(line, lyrics_cur.lines[i].text[0] ? lyrics_cur.lines[i].text : " ");
 		lv_label_set_long_mode(line, LV_LABEL_LONG_WRAP);
 		lv_obj_set_width(line, lv_pct(100));
 		lv_obj_set_style_text_align(line, LV_TEXT_ALIGN_CENTER, 0);
-		lv_obj_set_style_text_font(line, &font_ui_26, 0);
+		lv_obj_set_style_text_font(line, font, 0);
 		lv_obj_set_style_text_opa(line, lyrics_cur.synced ? LYRICS_DIM_OPA : LV_OPA_COVER, 0);
 		lv_obj_set_event_bubble(line, true);
 		lv_obj_set_clickable(line, false);
@@ -2089,10 +2187,11 @@ typedef struct {
 	char path[1024];
 	char title[256];
 	lyrics_t lyrics;
-	bool found;
+	int offset_ms;
 } lyrics_job_t;
 
 static void lyrics_settle(void);
+static void lyrics_header_sync(bool full);
 
 static void lyrics_arrived(void *user) {
 	lyrics_job_t *job = user;
@@ -2100,6 +2199,8 @@ static void lyrics_arrived(void *user) {
 		lyrics_free(&lyrics_cur);
 		lyrics_cur = job->lyrics; // handed over, found or empty
 		lyrics_loaded = true;
+		lyrics_offset_ms = lyrics_offset_saved_ms = job->offset_ms;
+		lyrics_header_sync(lyrics_progress == LYRICS_FULL);
 		lyrics_fill();
 		lyrics_settle();
 	} else {
@@ -2110,7 +2211,9 @@ static void lyrics_arrived(void *user) {
 
 static void *lyrics_worker(void *arg) {
 	lyrics_job_t *job = arg;
-	job->found = lyrics_load(job->path, job->title, &job->lyrics);
+	if (lyrics_load(job->path, job->title, &job->lyrics) && job->lyrics.synced) {
+		job->offset_ms = library_lyrics_offset(job->path);
+	}
 	if (!gui_post(lyrics_arrived, job)) {
 		lyrics_free(&job->lyrics);
 		free(job);
@@ -2138,14 +2241,19 @@ static bool lyrics_has_words(void) { return lyrics_loaded && lyrics_cur.count > 
 // not the interface's to wait for. Asked again only when the file changes.
 static void lyrics_request(const device_state_t *state) {
 	if (!state->current_file[0] || !playing_local_file(state)) {
+		if (lyrics_offset_editing) popover_close();
 		return;
 	}
 	if (strcmp(state->current_file, lyrics_path) == 0) {
 		return;
 	}
+	if (lyrics_offset_editing) popover_close(); // commit before replacing the path and its offset
 	snprintf(lyrics_path, sizeof(lyrics_path), "%s", state->current_file);
 	lyrics_free(&lyrics_cur);
 	lyrics_loaded = false;
+	lyrics_offset_ms = 0;
+	lyrics_tap_ms = -1;
+	lyrics_header_sync(lyrics_progress == LYRICS_FULL);
 	lyrics_generation++;
 	lyrics_fill();
 
@@ -2166,7 +2274,7 @@ static void lyrics_request(const device_state_t *state) {
 
 // Brings `label` to the middle of the column, always in the same short time
 // whatever the distance, so the words step up like a typewriter's paper.
-static void lyrics_centre(lv_obj_t *label) {
+static void lyrics_centre(lv_obj_t *label, bool animate) {
 	lv_obj_update_layout(lyrics_view);
 	lv_area_t line_area;
 	lv_area_t view_area;
@@ -2179,6 +2287,10 @@ static void lyrics_centre(lv_obj_t *label) {
 	}
 
 	lv_anim_delete(lyrics_view, lyrics_scroll_exec);
+	if (!animate) {
+		lv_obj_scroll_to_y(lyrics_view, to, LV_ANIM_OFF);
+		return;
+	}
 	if (to == from) {
 		return;
 	}
@@ -2216,7 +2328,7 @@ static void lyrics_follow(double seconds) {
 	if (!lyrics_on_screen() || !lyrics_view || !lyrics_cur.synced || lyrics_cur.count == 0) {
 		return;
 	}
-	int32_t ms = (int32_t)(seconds * 1000.0);
+	int64_t ms = (int64_t)(seconds * 1000.0 + 0.5);
 	if (lyrics_tap_ms >= 0) {
 		// Until the player reports a position near the tapped line, the one
 		// it reports is from before the jump: following it would send the
@@ -2226,7 +2338,7 @@ static void lyrics_follow(double seconds) {
 		}
 		lyrics_tap_ms = -1;
 	}
-	int line = lyrics_line_at(&lyrics_cur, ms);
+	int line = lyrics_line_at(&lyrics_cur, ms + lyrics_offset_ms);
 	if (line != lyrics_lit) {
 		lyrics_paint_line(lyrics_lit, false);
 		lyrics_lit = line;
@@ -2244,16 +2356,17 @@ static void lyrics_follow(double seconds) {
 	lyrics_user_until = 0;
 	lyrics_centred = true;
 	if (line >= 0 && line < (int)lv_obj_get_child_count(lyrics_view)) {
-		lyrics_centre(lv_obj_get_child(lyrics_view, line));
+		lyrics_centre(lv_obj_get_child(lyrics_view, line), true);
 	} else {
-		lyrics_centre(lv_obj_get_child(lyrics_view, 0));
+		lyrics_centre(lv_obj_get_child(lyrics_view, 0), true);
 	}
 }
 
 static void lyrics_scroll_cb(lv_event_t *e) {
 	(void)e;
 	// A finger, not the column following the music: that scrolls from a timer.
-	if (lv_indev_active()) {
+	lv_indev_t *indev = lv_indev_active();
+	if (indev && lv_indev_get_scroll_obj(indev) == lyrics_view) {
 		lv_anim_delete(lyrics_view, lyrics_scroll_exec);
 		lyrics_user_until = lv_tick_get() + LYRICS_USER_HOLD_MS;
 		lyrics_centred = false;
@@ -2285,73 +2398,22 @@ static void lyrics_head_sync(void) {
 	scrolltext_set(lyrics_head_artist, lv_label_get_text(song_artist_label));
 }
 
-// Studio's look for the arrangements that are not Studio: its blurred
-// sleeve behind the whole screen, and the surfaces that would cover it --
-// the sleeve's panel and the controls' own blurred block -- made clear. Put on
-// in one step when the words start to come in, not faded with the finger: a
-// screen-sized blend redrawn on every frame of the swipe is what this
-// processor cannot keep up with. Only with a picture to show; without one the
-// page keeps its own background, whole, and the words take the theme's
-// colours. (lyrics_look_on is declared with the Studio state above, where
-// full_backdrop_apply() reads it.)
-
+// Repaint the overlay without changing the layout beneath it.
 static void lyrics_look(bool on) {
-	if (layout_studio_now) {
-		on = false; // Studio is the look already
+	const lv_image_dsc_t *backdrop = on ? lyrics_backdrop() : NULL;
+	// The overlay has its own image; the player backdrop remains independent.
+	if (lyrics_overlay_bg) {
+		lv_image_set_src(lyrics_overlay_bg, backdrop);
+		lv_obj_set_hidden(lyrics_overlay_bg, backdrop == NULL);
 	}
-	const lv_image_dsc_t *backdrop = lyrics_backdrop();
-	if (on && !backdrop) {
-		on = false;
-	}
-	if (on) {
-		lv_image_set_src(studio_bg, backdrop);
-		lv_obj_set_hidden(studio_bg, false);
-		lv_obj_move_background(studio_bg);
-		lv_obj_set_style_bg_opa(cover_panel, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_bg_opa(player_menu, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_bg_image_opa(player_menu, LV_OPA_TRANSP, 0);
-	} else if (lyrics_look_on && !layout_studio_now) {
-		lv_obj_set_hidden(studio_bg, true);
-		lv_obj_remove_local_style_prop(cover_panel, LV_STYLE_BG_OPA, 0);
-		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_OPA, 0);
-		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_IMAGE_OPA, 0);
-		// What was handed back at the foot of the block is Immersive's own
-		// arrangement of it, where the picture is behind the controls rather
-		// than beside them.
-		if (layout_immersive_now) {
-			immersive_deck_clear();
-		}
-		// And Poster's: the removing above took the deck's opacity with the
-		// words' own, and Poster's ground is opaque whether the words are up
-		// or not.
-		if (layout_poster_now) {
-			lv_obj_set_style_bg_opa(player_menu, LV_OPA_COVER, 0);
-		}
-		if (layout_vinyl_now) {
-			vinyl_ground_apply(player_screen, player_menu, studio_bg);
-		}
-		if (layout_sticker_now) {
-			sticker_ground_apply(player_screen, player_menu, studio_bg);
-		}
-	}
-	lyrics_look_on = on;
-	// The V1 had the same blur up before the words came, and wants it back.
-	full_backdrop_apply();
-	// Immersive's frost likewise: down while the words' own blur is up, back
-	// at the foot of the picture when they go.
-	immersive_blur_apply();
-	// The words are white over a blurred sleeve or a layout with a fixed dark
-	// ground (Vinyl, Sticker), and in the theme's own colour over the page's
-	// own background where there is no picture.
-	bool dark_ground = lyrics_backdrop() != NULL || layout_vinyl_now || layout_sticker_now;
-	lv_color_t ink = dark_ground ? lv_color_white() : theme()->text_primary;
+	// A solid theme surface is used until the blurred cover is ready.
+	lv_obj_set_style_bg_color(lyrics_pane, backdrop ? lv_color_black() : theme()->cover_bg, 0);
+	lv_color_t ink = backdrop ? lv_color_white() : theme()->text_primary;
 	lv_obj_set_style_text_color(lyrics_view, ink, 0);
 	lv_obj_set_style_text_color(lyrics_note, ink, 0);
-	lv_obj_set_style_text_color(lyrics_head_title, ink, 0);
-	lv_obj_set_style_text_color(lyrics_head_artist, dark_ground ? lv_color_make(200, 200, 200) : theme()->text_secondary, 0);
-	if (lyrics_find_icon) {
-		lv_obj_set_style_image_recolor(lyrics_find_icon, ink, 0);
-	}
+	if (lyrics_find_icon) lv_obj_set_style_image_recolor(lyrics_find_icon, ink, 0);
+	if (lyrics_size_icon) lv_obj_set_style_image_recolor(lyrics_size_icon, ink, 0);
+	if (lyrics_offset_icon) lv_obj_set_style_image_recolor(lyrics_offset_icon, ink, 0);
 }
 
 // What travels with the sleeve: it goes out to the left as the words come in.
@@ -2366,79 +2428,74 @@ static void lyrics_shift(lv_obj_t *obj, int32_t x) {
 	}
 }
 
-// The star of the arrangement with the shape of the track, which lives in a
-// disc on the sleeve: while the words are up it moves to the head, at the
-// right of the names, and back into its disc when they go.
-static bool lyrics_star_up;
+// Lyrics header controls are visible only once the page is all the way in.
+#define LYRICS_HEADER_BTN bp_pick(COMPACT_CORNER_BTN, 56)
+#define LYRICS_HEADER_HIT_SLOP bp_pick(COMPACT_CORNER_BTN_EXT_CLICK, 10)
 
-static void lyrics_star_to_head(bool up) {
-	if (up == lyrics_star_up || !fav_btn_obj || !alt_fav_circle) {
-		return;
+// Alternative (Studio) already has an ellipsis in the right-hand slot. Move
+// it inboard of whichever mark takes that corner. Limit the names to the room
+// left between the controls without changing lyrics' own width setting.
+static void studio_hires_fit(void) {
+	if (!studio_up) return;
+	int extra_left = 0, extra_right = 0;
+	if (hires_header_pos != PLAYER_HIRES_OFF && !lv_obj_is_hidden(hires_badge.box)) {
+		lv_area_t ink = back_btn_player_ink_bounds();
+		int badge_room = ink.x1 - STUDIO_INFO_MARGIN + hiresbadge_header_width(&hires_badge, lv_area_get_height(&ink));
+		if (hires_header_pos == PLAYER_HIRES_LEFT) {
+			extra_left = LV_MAX(0, badge_room + bp_header_button_gap() - STUDIO_HEAD_SIDE_ROOM);
+			extra_right = bp_header_button_size() + COMPACT_CORNER_BTN_EXT_CLICK;
+		} else {
+			extra_right = badge_room + COMPACT_CORNER_BTN_EXT_CLICK;
+		}
 	}
-	lyrics_star_up = up;
-	if (up) {
-		lv_obj_set_parent(fav_btn_obj, lyrics_head);
-		lv_obj_align(fav_btn_obj, LV_ALIGN_RIGHT_MID, 0, 0);
-	} else {
-		lv_obj_set_parent(fav_btn_obj, alt_fav_circle);
-		lv_obj_center(fav_btn_obj);
+	int names_w = studio_box_w - 2 * (STUDIO_INFO_MARGIN + STUDIO_HEAD_SIDE_ROOM);
+	int extra = extra_left + extra_right;
+	int max_w = extra ? LV_MAX(1, names_w - extra) : LV_COORD_MAX;
+	if (lv_obj_get_style_max_width(studio_text_col, 0) != max_w) {
+		lv_obj_set_style_max_width(studio_text_col, max_w, 0);
 	}
+	lv_obj_set_x(studio_text_col, (extra_left - extra_right) / 2);
+	lv_obj_set_x(more_btn_obj, -extra_right);
 }
 
-// The button at the top right while the words are all the way in: it looks them
-// up on LRCLIB again, to pick others in their place. Beside the star or the
-// ellipsis where an arrangement keeps one up there, in the corner otherwise.
-#define LYRICS_FIND_BTN bp_pick(COMPACT_CORNER_BTN, 56)
-
-// The names at the top give up the button's width on both sides, so a long
-// title stays centred and stops short of it.
-static void lyrics_find_make_room(lv_obj_t *col) {
-	if (col == lyrics_find_narrowed) {
-		return;
-	}
-	if (lyrics_find_narrowed) {
-		int32_t w = lv_obj_get_style_width(lyrics_find_narrowed, 0);
-		lv_obj_set_width(lyrics_find_narrowed, w + 2 * LYRICS_FIND_BTN);
-	}
-	if (col) {
-		int32_t w = lv_obj_get_style_width(col, 0);
-		lv_obj_set_width(col, w - 2 * LYRICS_FIND_BTN);
-	}
-	lyrics_find_narrowed = col;
+static void hires_size_changed_cb(lv_event_t *e) {
+	(void)e;
+	if (hires_header_pos != PLAYER_HIRES_OFF) studio_hires_fit();
 }
 
-static void lyrics_find_sync(bool full) {
+static void hires_present(bool show, bool back_right) {
+	back_btn_player_right_set(back_right);
+	lv_obj_set_hidden(hires_badge.box, !show);
+	if (show) lv_obj_move_foreground(hires_badge.box);
+	studio_hires_fit();
+}
+
+static void lyrics_header_sync(bool full) {
 	if (!lyrics_find_btn) {
 		return;
 	}
 	bool show = full && lyrics_now;
+	lv_obj_set_hidden(lyrics_find_btn, !show);
+	lv_obj_set_hidden(lyrics_size_btn, !show);
+	lv_obj_set_hidden(lyrics_offset_btn, !show || !lyrics_cur.synced);
 	if (!show) {
-		lv_obj_set_hidden(lyrics_find_btn, true);
-		lyrics_find_make_room(NULL);
 		return;
 	}
-	int right = lv_obj_get_x(cover_panel) + (layout_studio_now ? studio_box_w : cover_box_w);
-	int beside = 0;
-	if (layout_studio_now && more_btn_obj) {
-		beside = lv_obj_get_width(more_btn_obj);
-	} else if (layout_alt_now && fav_btn_obj) {
-		beside = lv_obj_get_width(fav_btn_obj);
-	}
-	// Album Art Max already fills its header row (format, repeat, menu, star);
-	// park the search mark just inside the top-right corner of the lyrics box.
-	int btn_y = layout_aam_now ? lv_obj_get_y(cover_panel) + 2 : (back_btn_centre_y() - player_content_top()) - LYRICS_FIND_BTN / 2;
-	// The Sticker arrangement puts the back chevron on the right, so the
-	// search mark takes the left corner instead of sitting under it.
-	int btn_x = layout_sticker_now ? STUDIO_INFO_MARGIN : right - STUDIO_INFO_MARGIN - beside - LYRICS_FIND_BTN;
-	lv_obj_set_pos(lyrics_find_btn, btn_x, btn_y);
-	lyrics_find_make_room(layout_studio_now ? studio_text_col : layout_alt_now ? lyrics_head_col : NULL);
-	// The ink of the names beside it: white over the blurred sleeve or a fixed
-	// dark ground, the theme's own over the page's background.
-	bool dark_ground = lyrics_backdrop() != NULL || layout_vinyl_now || layout_sticker_now;
-	lv_obj_set_style_image_recolor(lyrics_find_icon, dark_ground ? lv_color_white() : theme()->text_primary, 0);
-	lv_obj_set_hidden(lyrics_find_btn, false);
-	lv_obj_move_foreground(lyrics_find_btn);
+	// The chevron is on the right in Sticker (unless a hi-res badge moved it
+	// back to the left). The search button takes the opposite corner, with
+	// the size and timing buttons inboard. Keep their hit areas disjoint.
+	bool back_right = layout_sticker_now && hires_header_pos == PLAYER_HIRES_OFF;
+	int size = LYRICS_HEADER_BTN;
+	int x = back_right ? STUDIO_INFO_MARGIN : lv_obj_get_width(player_screen) - STUDIO_INFO_MARGIN - size;
+	int y = back_btn_centre_y() - lv_obj_get_y(player_screen) - size / 2;
+	int step = (size + 2 * LYRICS_HEADER_HIT_SLOP) * (back_right ? 1 : -1);
+	lv_obj_set_pos(lyrics_find_btn, x, y);
+	lv_obj_set_pos(lyrics_size_btn, x + step, y);
+	lv_obj_set_pos(lyrics_offset_btn, x + 2 * step, y);
 }
+
+static int aam_chevron_inset(void);
+static void lyrics_overlay_geometry(void);
 
 // Everything the swipe moves, at `progress` of the way from the sleeve (0)
 // to the words (LYRICS_FULL). Only positions change from one frame to the
@@ -2454,11 +2511,25 @@ static void lyrics_progress_apply(int32_t progress) {
 	if (progress > LYRICS_FULL) {
 		progress = LYRICS_FULL;
 	}
-	lyrics_progress = progress;
-	lyrics_find_sync(progress == LYRICS_FULL);
 	bool rest = progress == 0;
-	int32_t travel = cover_box_w - lyrics_pane_x;
-
+	bool sleeve_changed = rest != (lyrics_progress == 0);
+	lyrics_progress = progress;
+	if (sleeve_changed && sheet_open) {
+		// The status bar follows the same setting on the words as on the
+		// sleeve, so opening or dismissing the overlay changes neither it
+		// nor the chevron's place under it; only the column's geometry is
+		// re-measured in case the chevron moved for another reason.
+		topbar_set_hidden(!(layout_aam_now || player_status_bar));
+		back_btn_player_top_inset(layout_aam_now ? aam_chevron_inset() : player_content_top());
+		lyrics_overlay_geometry();
+	}
+	// The header badge makes way for the lyrics' search button and star.
+	// While it is hidden, put the chevron back in the lyrics' left slot.
+	if (sleeve_changed && hires_header_pos != PLAYER_HIRES_OFF) {
+		hires_present(rest, rest && hires_header_pos == PLAYER_HIRES_LEFT);
+	}
+	lyrics_header_sync(progress == LYRICS_FULL);
+	int32_t travel = lv_obj_get_width(player_screen);
 	if (rest) {
 		lv_obj_set_hidden(lyrics_pane, true);
 	} else if (lv_obj_is_hidden(lyrics_pane)) {
@@ -2466,52 +2537,7 @@ static void lyrics_progress_apply(int32_t progress) {
 		lv_obj_move_foreground(lyrics_pane);
 	}
 	lv_obj_set_x(lyrics_pane, lyrics_pane_x + travel * (LYRICS_FULL - progress) / LYRICS_FULL);
-	if (rest || !lyrics_look_on) {
-		lyrics_look(!rest);
-	}
-
-	int32_t away = -(int32_t)cover_box_w * progress / LYRICS_FULL;
-	if (layout_studio_now) {
-		lyrics_shift(studio_cover, away);
-		lyrics_shift(studio_empty, away);
-		lyrics_shift(studio_quality, away);
-		return;
-	}
-	// The clipped group carries the sleeve, source badges, and alternative
-	// layout overlays together; the no-art placeholder remains a separate
-	// sibling at the same centre point.
-	lyrics_shift(cover_art_group, away);
-	lyrics_shift(cover_placeholder_icon, away);
-	if (layout_vinyl_now) lyrics_shift(vinyl_record.disc, away);
-	if (layout_sticker_now) {
-		lyrics_shift(sticker_view.tilted_cyan, away);
-		lyrics_shift(sticker_view.tilted_pink, away);
-		lyrics_shift(sticker_view.straight_cyan, away);
-		lyrics_shift(sticker_view.queue_pill, away);
-		lyrics_shift(sticker_view.format_pill, away);
-		lyrics_shift(sticker_view.repeat_disc, away);
-		lyrics_shift(sticker_view.fav_disc, away);
-		lyrics_shift(live_badge, away);
-	}
-	if (!layout_alt_now) {
-		return; // the names stay in their row below the sleeve
-	}
-
-	// With the shape of the track the names are pills on the sleeve, so they
-	// travel with the artwork group and the star comes up into the head once
-	// the words are all the way in.
-	bool full = progress == LYRICS_FULL;
-	lyrics_star_to_head(full);
-	if (full) {
-		lyrics_head_sync();
-		lv_obj_set_hidden(lyrics_head, false);
-		lv_obj_move_foreground(lyrics_head);
-		if (lyrics_find_btn && !lv_obj_is_hidden(lyrics_find_btn)) {
-			lv_obj_move_foreground(lyrics_find_btn);
-		}
-	} else {
-		lv_obj_set_hidden(lyrics_head, true);
-	}
+	if (sleeve_changed) lyrics_look(!rest);
 }
 
 // While the page moves, the fade at its edges is left off: it is drawn by
@@ -2552,79 +2578,35 @@ static void lyrics_slide_to(int32_t progress) {
 	lv_anim_start(&a);
 }
 
-// The head's place: Studio's, between the chevron and the right edge.
-static int lyrics_head_top(void) {
-	int head_top = (back_btn_centre_y() - player_content_top()) - STUDIO_HEAD_H / 2;
-	return head_top < 2 ? 2 : head_top;
+// The column fills the player below its header, independent of the artwork.
+static void lyrics_overlay_geometry(void) {
+	int w = lv_obj_get_width(player_screen);
+	int h = lv_obj_get_height(player_screen);
+	int top = back_btn_centre_y() - lv_obj_get_y(player_screen) + bp_header_button_size() / 2 + 4;
+	if (top < 0) top = 0;
+	if (top > h) top = h;
+	lyrics_pane_x = 0;
+	lv_obj_set_y(lyrics_pane, 0);
+	lv_obj_set_size(lyrics_pane, w, h);
+	lv_obj_set_pos(lyrics_overlay_bg, 0, 0);
+	int margin = STUDIO_MARGIN;
+	int view_w = LV_MAX(1, w - 2 * margin);
+	int view_h = h - top;
+	lv_obj_set_pos(lyrics_view, margin, top);
+	lv_obj_set_size(lyrics_view, view_w, view_h);
+	lyrics_view_h = view_h;
+	lyrics_pad();
+	lyrics_mask_build(view_w, view_h);
+	lv_obj_set_size(lyrics_note, view_w, LV_SIZE_CONTENT);
+	lv_obj_set_pos(lyrics_note, margin, top + view_h / 2 - 20);
+	lyrics_centred = false;
 }
 
-// Where the page goes in the arrangement on show: in Studio from under the
-// head to above the controls, over the sleeve; with the shape of the track
-// from under the head that takes the names; in the standard arrangement from
-// under the chevron. Outside Studio the page covers the whole square.
 static void lyrics_layout(void) {
-	if (!lyrics_pane) {
-		return;
-	}
-	int head_bottom = lyrics_head_top() + STUDIO_HEAD_H + STUDIO_BADGE_GAP;
-	int top = layout_alt_now || layout_studio_now ? head_bottom : (back_btn_centre_y() - player_content_top()) + 28;
-	if (layout_aam_now) {
-		// Album Art Max has no head to keep clear of: the words take the
-		// sleeve's whole box, which is the panel here, and the strip under it
-		// is outside the panel already. What they do keep clear of is the
-		// band, which stands over the picture's foot in this arrangement and
-		// would otherwise run across the last line of them.
-		top = 0;
-	}
-	int pane_y = 0;
-	int x = 0, w = cover_box_w, h = cover_box_h - top;
-	if (layout_aam_now) {
-		h -= AAM_BAR_H; // the band's own row, at the foot of the picture
-	} else if (layout_immersive_now) {
-		// The panel spans the screen; the words stop above the controls.
-		h -= menu_height;
-	} else if (layout_studio_now) {
-		pane_y = top;
-		int bottom = studio_box_h - STUDIO_BOTTOM;
-		if (layout_wave_now && wave_canvas) {
-			bottom -= wave_h - PROGRESS_TRACK_HEIGHT;
-		}
-		x = STUDIO_MARGIN;
-		w = studio_box_w - 2 * STUDIO_MARGIN;
-		h = bottom - top;
-	}
-	if (h < 0) {
-		h = 0;
-	}
-	lyrics_pane_x = x;
-	int view_x = layout_studio_now ? 0 : STUDIO_MARGIN;
-	int view_y = top - pane_y;
-	int view_w = w - 2 * view_x;
-
-	// Into the new arrangement with the styles of the old one handed back.
+	if (!lyrics_pane) return;
 	lv_anim_delete(lyrics_pane, lyrics_progress_exec);
 	lyrics_progress_apply(0);
-	// apply_layout() has just put the star where this arrangement keeps it,
-	// and the head belongs to the one before.
-	lyrics_star_up = false;
-	if (lyrics_head) {
-		lv_obj_set_hidden(lyrics_head, true);
-	}
-
-	lv_obj_set_y(lyrics_pane, pane_y);
-	lv_obj_set_size(lyrics_pane, w, h + view_y);
-	lv_obj_set_pos(lyrics_view, view_x, view_y);
-	lv_obj_set_size(lyrics_view, view_w, h);
-	lyrics_view_h = h;
-	lyrics_pad();
-	lyrics_mask_build(view_w, h);
-	lv_obj_set_size(lyrics_note, view_w, LV_SIZE_CONTENT);
-	lv_obj_set_pos(lyrics_note, view_x, view_y + h / 2 - 20);
-
-	if (lyrics_head) {
-		lv_obj_set_pos(lyrics_head, STUDIO_INFO_MARGIN, lyrics_head_top());
-		lv_obj_set_size(lyrics_head, cover_box_w - 2 * STUDIO_INFO_MARGIN, STUDIO_HEAD_H);
-	}
+	lyrics_overlay_geometry();
 	lyrics_progress_apply(lyrics_now ? LYRICS_FULL : 0);
 }
 
@@ -2643,6 +2625,17 @@ static void lyrics_commit(bool on) {
 	} else {
 		lyrics_slide_to(0);
 	}
+}
+
+// The shared player chevron returns to the layout before closing the player.
+bool player_lyrics_back(void) {
+	if (lyrics_offset_editing) {
+		popover_close();
+		return true;
+	}
+	if (!lyrics_now && lyrics_progress == 0) return false;
+	lyrics_commit(false);
+	return true;
 }
 
 // The words for the file playing have been read: a page wanted and up stays
@@ -2672,12 +2665,33 @@ typedef struct {
 	char artist[256];
 	char album[256];
 	int duration;
+	bool title_only;
+} lyrics_query_t;
+
+typedef struct {
+	lyrics_query_t query;
 	lrclib_result_t result;
 	lrclib_record_t *records;
 	int count;
 } lyrics_fetch_t;
 
+// The track a question or Wi-Fi wait belongs to. A worker gets its own copy;
+// a new swipe or tap starts over with the ordinary title-and-artist search.
+static lyrics_query_t lyrics_query;
 static bool lyrics_fetching; // one search at a time
+
+static bool lyrics_search_current(const lyrics_query_t *query) {
+	device_state_t state;
+	device_state_get(&state);
+	return sheet_open && strcmp(state.current_file, query->path) == 0 && playing_local_file(&state);
+}
+
+static void lyrics_download_cb(void *user);
+
+static void lyrics_offer_title_only(const char *reason) {
+	lyrics_query.title_only = true;
+	confirm_show("lyrics_search_title_only", reason, "lyrics_download", lyrics_download_cb, NULL);
+}
 
 void player_lyrics_reload(const char *path) {
 	device_state_t state;
@@ -2689,6 +2703,7 @@ void player_lyrics_reload(const char *path) {
 	// and change in place; otherwise the page is wanted, and comes in when the
 	// words arrive (lyrics_settle()).
 	bool up = lyrics_now;
+	if (lyrics_offset_editing) popover_close();
 	lyrics_path[0] = '\0';
 	lyrics_request(&state);
 	if (!up) {
@@ -2701,30 +2716,29 @@ static void lyrics_fetched(void *user) {
 	lyrics_fetching = false;
 	toast_busy_end();
 
-	switch (job->result) {
-	case LRCLIB_OK: {
-		// The list is for the track it was asked about, over the player it was
-		// asked from; with either gone it is no longer wanted.
-		device_state_t state;
-		device_state_get(&state);
-		if (sheet_open && strcmp(state.current_file, job->path) == 0) {
-			lyricsearch_open(job->path, job->records, job->count);
+	if (lyrics_search_current(&job->query)) {
+		switch (job->result) {
+		case LRCLIB_OK:
+			lyricsearch_open(job->query.path, job->records, job->count);
 			job->records = NULL;
+			break;
+		case LRCLIB_INSTRUMENTAL:
+			toast_plain("lyrics_instrumental");
+			break;
+		case LRCLIB_NOT_FOUND:
+			if (job->query.title_only) {
+				toast_plain("lyrics_not_found");
+			} else {
+				lyrics_offer_title_only("lyrics_not_found");
+			}
+			break;
+		case LRCLIB_NO_TAGS:
+			toast_error("lyrics_no_tags");
+			break;
+		default:
+			toast_error("lyrics_download_failed");
+			break;
 		}
-		break;
-	}
-	case LRCLIB_INSTRUMENTAL:
-		toast_plain("lyrics_instrumental");
-		break;
-	case LRCLIB_NOT_FOUND:
-		toast_plain("lyrics_not_found");
-		break;
-	case LRCLIB_NO_TAGS:
-		toast_error("lyrics_no_tags");
-		break;
-	default:
-		toast_error("lyrics_download_failed");
-		break;
 	}
 	lrclib_free(job->records, job->count);
 	free(job);
@@ -2732,7 +2746,12 @@ static void lyrics_fetched(void *user) {
 
 static void *lyrics_fetch_worker(void *arg) {
 	lyrics_fetch_t *job = arg;
-	job->result = lrclib_search(job->title, job->artist, job->album, job->duration, &job->records, &job->count);
+	const lyrics_query_t *q = &job->query;
+	if (q->title_only) {
+		job->result = lrclib_search_title(q->title, q->album, q->duration, &job->records, &job->count);
+	} else {
+		job->result = lrclib_search(q->title, q->artist, q->album, q->duration, &job->records, &job->count);
+	}
 	if (!gui_post(lyrics_fetched, job)) {
 		lrclib_free(job->records, job->count);
 		free(job);
@@ -2747,7 +2766,7 @@ static void lyrics_search_run(void);
 //
 // With Wi-Fi off the question offers to switch it on instead of searching; the
 // search then starts by itself once the link has an address, for the file that
-// was playing when the question was answered.
+// was playing when the lookup was requested.
 // ---------------------------------------------------------------------------
 
 #define LYRICS_WIFI_POLL_MS 500
@@ -2755,7 +2774,6 @@ static void lyrics_search_run(void);
 
 static lv_timer_t *lyrics_wifi_timer;
 static uint32_t lyrics_wifi_since;
-static char lyrics_wifi_path[1024];
 
 static bool lyrics_wifi_online(void) {
 	wifi_status_t wifi;
@@ -2772,10 +2790,8 @@ static void lyrics_wifi_wait_end(void) {
 
 static void lyrics_wifi_tick_cb(lv_timer_t *t) {
 	(void)t;
-	device_state_t state;
-	device_state_get(&state);
-	// Another track, or Wi-Fi switched off again: the search is no longer wanted.
-	if (!wifi_get_enabled() || strcmp(state.current_file, lyrics_wifi_path) != 0) {
+	// Another track, a closed player or Wi-Fi switched off again: stop waiting.
+	if (!wifi_get_enabled() || !lyrics_search_current(&lyrics_query)) {
 		lyrics_wifi_wait_end();
 		toast_busy_end();
 		return;
@@ -2795,12 +2811,9 @@ static void lyrics_wifi_tick_cb(lv_timer_t *t) {
 
 static void lyrics_enable_wifi_cb(void *user) {
 	(void)user;
-	device_state_t state;
-	device_state_get(&state);
-	if (!state.current_file[0] || !playing_local_file(&state)) {
+	if (!lyrics_search_current(&lyrics_query)) {
 		return;
 	}
-	snprintf(lyrics_wifi_path, sizeof(lyrics_wifi_path), "%s", state.current_file);
 	wifi_set_enabled(true);
 	lyrics_wifi_since = lv_tick_get();
 	if (!lyrics_wifi_timer) {
@@ -2812,10 +2825,6 @@ static void lyrics_enable_wifi_cb(void *user) {
 // Wi-Fi is off and can be switched on: the question offers that in place of
 // the search.
 static bool lyrics_offer_wifi(void) {
-	if (lyrics_wifi_timer) {
-		toast_busy_dismissable("lyrics_wifi_connecting");
-		return true;
-	}
 	if (wifi_get_enabled() || !wifi_available()) {
 		return false;
 	}
@@ -2825,41 +2834,18 @@ static bool lyrics_offer_wifi(void) {
 
 // The file playing looked up on LRCLIB, on a thread of its own; what is found
 // is listed to pick from.
-static void lyrics_search_start(void) {
-	if (!lyrics_fetching && lyrics_offer_wifi()) {
-		return;
-	}
-	lyrics_search_run();
-}
-
 static void lyrics_search_run(void) {
-	if (lyrics_fetching) {
-		toast_busy_dismissable("lyrics_downloading");
-		return;
-	}
 	wifi_status_t wifi;
 	wifi_get_status(&wifi);
 	if (wifi.state != WIFI_STATE_CONNECTED) {
 		toast_error("lyrics_no_wifi");
 		return;
 	}
-	device_state_t state;
-	device_state_get(&state);
-	if (!state.current_file[0] || !playing_local_file(&state)) {
-		return;
-	}
-
 	lyrics_fetch_t *job = calloc(1, sizeof(*job));
 	if (!job) {
 		return;
 	}
-	snprintf(job->path, sizeof(job->path), "%s", state.current_file);
-	snprintf(job->title, sizeof(job->title), "%s", state.metadata.title);
-	// The track's own performer is who LRCLIB files it under; the album's
-	// artist only when the track names none.
-	snprintf(job->artist, sizeof(job->artist), "%s", state.metadata.artist[0] ? state.metadata.artist : state.metadata.album_artist);
-	snprintf(job->album, sizeof(job->album), "%s", state.metadata.album);
-	job->duration = (int)(state.progress_total_secs + 0.5);
+	job->query = lyrics_query;
 
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, lyrics_fetch_worker, job) != 0) {
@@ -2873,31 +2859,169 @@ static void lyrics_search_run(void) {
 	toast_busy_dismissable("lyrics_downloading");
 }
 
-// The answer to the question below.
+static bool lyrics_search_busy(void) {
+	if (lyrics_fetching || lyrics_wifi_timer) {
+		toast_busy_dismissable(lyrics_fetching ? "lyrics_downloading" : "lyrics_wifi_connecting");
+		return true;
+	}
+	return false;
+}
+
+// Both confirmations (initial search and title-only retry) can be left up
+// while the track changes. Neither should start a search for a different file.
 static void lyrics_download_cb(void *user) {
 	(void)user;
-	lyrics_search_start();
+	if (lyrics_search_current(&lyrics_query) && !lyrics_search_busy() && !lyrics_offer_wifi()) {
+		lyrics_search_run();
+	}
 }
 
-// The button over the words: other words for the same file, in their place.
-static void lyrics_find_cb(lv_event_t *e) {
-	(void)e;
-	if (player_sheet_drag_active()) {
+static void lyrics_search_begin(bool ask_download) {
+	if (lyrics_search_busy()) {
 		return;
 	}
-	lyrics_search_start();
-}
+	device_state_t state;
+	device_state_get(&state);
+	if (!sheet_open || !playing_local_file(&state)) {
+		return;
+	}
+	snprintf(lyrics_query.path, sizeof(lyrics_query.path), "%s", state.current_file);
+	snprintf(lyrics_query.title, sizeof(lyrics_query.title), "%s", state.metadata.title);
+	// Prefer the track's performer over a compilation's album artist.
+	snprintf(lyrics_query.artist, sizeof(lyrics_query.artist), "%s",
+			 state.metadata.artist[0] ? state.metadata.artist : state.metadata.album_artist);
+	snprintf(lyrics_query.album, sizeof(lyrics_query.album), "%s", state.metadata.album);
+	lyrics_query.duration = (int)(state.progress_total_secs + 0.5);
+	lyrics_query.title_only = false;
 
-// A swipe to the words of a file that has none.
-static void lyrics_offer_download(void) {
-	if (lyrics_fetching) {
-		toast_busy_dismissable("lyrics_downloading");
+	if (!lyrics_query.title[0]) {
+		toast_error("lyrics_no_tags");
+		return;
+	}
+	if (!lyrics_query.artist[0]) {
+		lyrics_offer_title_only("trackmenu_no_artist");
 		return;
 	}
 	if (lyrics_offer_wifi()) {
 		return;
 	}
-	confirm_show("lyrics_download_title", "lyrics_download_note", "lyrics_download", lyrics_download_cb, NULL);
+	if (ask_download) {
+		confirm_show("lyrics_download_title", "lyrics_download_note", "lyrics_download", lyrics_download_cb, NULL);
+	} else {
+		lyrics_search_run();
+	}
+}
+
+// The button over the words: other words for the same file, in their place.
+static void lyrics_find_cb(lv_event_t *e) {
+	(void)e;
+	if (!player_sheet_drag_active()) {
+		lyrics_search_begin(false);
+	}
+}
+
+static void lyrics_offset_closed(void) {
+	lyrics_offset_editing = false;
+	if (lyrics_offset_ms == lyrics_offset_saved_ms) return;
+	if (library_set_lyrics_offset(lyrics_path, lyrics_offset_ms)) {
+		lyrics_offset_saved_ms = lyrics_offset_ms;
+	} else {
+		toast_error(tr("addon_save_failed")); // still usable for this playback
+	}
+}
+
+static void lyrics_offset_label(void) {
+	char reset[128];
+	snprintf(reset, sizeof(reset), "%s (%+.1f s)", tr("reset"), lyrics_offset_ms / 1000.0);
+	popover_set_item_text(2, reset);
+}
+
+static void lyrics_offset_pick(void *user) {
+	device_state_t state;
+	device_state_get(&state);
+	if (!lyrics_now || !lyrics_cur.synced || strcmp(state.current_file, lyrics_path) != 0) {
+		popover_close(); // playback has moved on; finish the old track's edit
+		return;
+	}
+
+	int step = (int)(intptr_t)user;
+	int64_t ms = step ? (int64_t)lyrics_offset_ms + step : 0;
+	if (ms < INT32_MIN || ms > INT32_MAX) return;
+	lyrics_offset_ms = (int)ms;
+	lyrics_tap_ms = -1;
+	lyrics_follow(state.progress_current_secs);
+	if (step) lyrics_offset_label();
+	else popover_close(); // Reset ends the edit
+}
+
+static void lyrics_offset_cb(lv_event_t *e) {
+	(void)e;
+	if (player_sheet_drag_active() || !lyrics_cur.synced || lyrics_offset_editing) return;
+	popover_item_t items[] = {
+		{.label = "-0.1s", .verbatim = true, .action = lyrics_offset_pick, .user = (void *)(intptr_t)-100},
+		{.label = "+0.1s", .verbatim = true, .action = lyrics_offset_pick, .user = (void *)(intptr_t)100},
+		{.label = "reset", .action = lyrics_offset_pick},
+	};
+	popover_show_editor(lyrics_offset_btn, items, 3, lyrics_offset_closed);
+	lyrics_offset_editing = true;
+	lyrics_offset_label();
+}
+
+// Reflow the labels in place: the highlight, timestamps and any manual
+// scroll hold belong to the same lines before and after the change.
+static void lyrics_size_pick(void *user) {
+	int size = (int)(intptr_t)user;
+	if (size == lyrics_text_size) {
+		return;
+	}
+	lyrics_text_size = size;
+	config_set_int("ui", "lyrics_text_size", size);
+	config_save();
+
+	lv_anim_delete(lyrics_view, lyrics_scroll_exec);
+	lv_obj_update_layout(lyrics_view);
+	uint32_t count = lv_obj_get_child_count(lyrics_view);
+	bool following = lyrics_cur.synced && !lyrics_user_until;
+	lv_obj_t *anchor = NULL;
+	lv_area_t view_area, line_area;
+	int32_t anchor_y = 0;
+	const lv_font_t *font = fonts_lyrics(size);
+	lv_obj_get_coords(lyrics_view, &view_area);
+	for (uint32_t i = 0; i < count; i++) {
+		lv_obj_t *line = lv_obj_get_child(lyrics_view, i);
+		if (!following && !anchor) {
+			lv_obj_get_coords(line, &line_area);
+			if (line_area.y2 >= view_area.y1) {
+				anchor = line;
+				anchor_y = line_area.y1;
+			}
+		}
+		lv_obj_set_style_text_font(line, font, 0);
+	}
+	lyrics_pad();
+	lv_obj_update_layout(lyrics_view);
+	if (following && count > 0) {
+		lyrics_centre(lv_obj_get_child(lyrics_view, LV_MAX(0, lyrics_lit)), false);
+	} else if (anchor) {
+		lv_obj_get_coords(anchor, &line_area);
+		int32_t scroll_y = lv_obj_get_scroll_y(lyrics_view) + line_area.y1 - anchor_y;
+		lv_obj_scroll_to_y(lyrics_view, scroll_y, LV_ANIM_OFF);
+	}
+}
+
+static void lyrics_size_cb(lv_event_t *e) {
+	if (player_sheet_drag_active()) {
+		return;
+	}
+	popover_item_t items[] = {
+		{.label = "appearance_text_small", .action = lyrics_size_pick,
+		 .user = (void *)(intptr_t)FONTS_TEXT_SMALL, .checked = lyrics_text_size == FONTS_TEXT_SMALL},
+		{.label = "appearance_text_normal", .action = lyrics_size_pick,
+		 .user = (void *)(intptr_t)FONTS_TEXT_NORMAL, .checked = lyrics_text_size == FONTS_TEXT_NORMAL},
+		{.label = "appearance_text_large", .action = lyrics_size_pick,
+		 .user = (void *)(intptr_t)FONTS_TEXT_LARGE, .checked = lyrics_text_size == FONTS_TEXT_LARGE},
+	};
+	popover_show(lv_event_get_current_target(e), items, sizeof(items) / sizeof(items[0]));
 }
 
 // The swipe that pulls the page in (on the sleeve, right to left) or pushes it
@@ -2989,7 +3113,7 @@ static void lyrics_drag_cb(lv_event_t *e) {
 		bool far = LV_ABS(dx) > cover_box_w / LYRICS_COMMIT_FRACTION;
 		if (asking) {
 			if (far) {
-				lyrics_offer_download();
+				lyrics_search_begin(true);
 			}
 		} else {
 			lyrics_commit(opening ? far : !far);
@@ -2997,6 +3121,11 @@ static void lyrics_drag_cb(lv_event_t *e) {
 		// Cleared after this gesture's CLICKED has been seen, as for the sheet.
 		lv_async_call(lyrics_swiped_clear_cb, NULL);
 	}
+}
+
+static int32_t lyrics_seek_ms(int32_t line_ms) {
+	int64_t target = (int64_t)line_ms - lyrics_offset_ms;
+	return (int32_t)LV_CLAMP(0, target, INT32_MAX);
 }
 
 // A tap on a timed line plays from where it is sung.
@@ -3017,10 +3146,8 @@ static void lyrics_tap_cb(lv_event_t *e) {
 		lv_obj_get_coords(lv_obj_get_child(lyrics_view, i), &area);
 		// The gap between two lines belongs to the one above it.
 		if (p.y >= area.y1 && p.y <= area.y2 + LYRICS_LINE_GAP) {
-			int32_t ms = lyrics_cur.lines[i].ms;
-			if (ms < 0) {
-				return;
-			}
+			int32_t ms = lyrics_seek_ms(lyrics_cur.lines[i].ms);
+			lyrics_tap_ms = -1;
 			device_state_seek((double)ms / 1000.0);
 			// Back to following at once: the finger chose this line.
 			lyrics_user_until = 0;
@@ -3033,14 +3160,43 @@ static void lyrics_tap_cb(lv_event_t *e) {
 	}
 }
 
+static lv_obj_t *lyrics_header_button(const lv_image_dsc_t *src, int scale, lv_event_cb_t cb, lv_obj_t **icon) {
+	lv_obj_t *btn = lv_btn_create(lyrics_pane);
+	lv_obj_set_size(btn, LYRICS_HEADER_BTN, LYRICS_HEADER_BTN);
+	lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_set_ext_click_area(btn, LYRICS_HEADER_HIT_SLOP);
+	lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_set_hidden(btn, true);
+	*icon = lv_image_create(btn);
+	lv_image_set_src(*icon, src);
+	lv_image_set_scale(*icon, scale);
+	lv_obj_add_style(*icon, &theme_style_icon, 0);
+	lv_obj_set_style_image_recolor_opa(*icon, LV_OPA_COVER, 0);
+	lv_obj_center(*icon);
+	return btn;
+}
+
+static void lyrics_size_load(void) {
+	long size = config_get_int("ui", "lyrics_text_size", FONTS_TEXT_NORMAL);
+	lyrics_text_size = size >= 0 && size < FONTS_TEXT_COUNT ? (int)size : FONTS_TEXT_NORMAL;
+}
+
 static void lyrics_build(void) {
-	lyrics_pane = lv_obj_create(cover_panel);
+	lyrics_size_load();
+	lyrics_pane = lv_obj_create(player_screen);
 	lv_obj_remove_style_all(lyrics_pane);
 	lv_obj_set_ignore_layout(lyrics_pane, true);
 	lv_obj_set_scrollable(lyrics_pane, false);
-	// Presses on the page outside the column go to the sleeve under it.
-	lv_obj_set_clickable(lyrics_pane, false);
+	// Block taps from reaching the covered player controls.
+	lv_obj_set_clickable(lyrics_pane, true);
+	lv_obj_set_style_bg_opa(lyrics_pane, LV_OPA_COVER, 0);
 	lv_obj_set_hidden(lyrics_pane, true);
+
+	lyrics_overlay_bg = lv_image_create(lyrics_pane);
+	lv_obj_set_clickable(lyrics_overlay_bg, false);
+	lv_obj_set_hidden(lyrics_overlay_bg, true);
 
 	lyrics_view = lv_obj_create(lyrics_pane);
 	lv_obj_remove_style_all(lyrics_view);
@@ -3078,7 +3234,6 @@ static void lyrics_build(void) {
 	lv_obj_set_hidden(lyrics_head, true);
 
 	lv_obj_t *col = lv_obj_create(lyrics_head);
-	lyrics_head_col = col;
 	lv_obj_remove_style_all(col);
 	lv_obj_set_size(col, cover_box_w - 2 * STUDIO_INFO_MARGIN - 2 * STUDIO_HEAD_SIDE_ROOM, LV_SIZE_CONTENT);
 	lv_obj_align(col, LV_ALIGN_CENTER, 0, 0);
@@ -3102,21 +3257,9 @@ static void lyrics_build(void) {
 	lv_obj_set_style_text_color(lyrics_head_artist, lv_color_make(200, 200, 200), 0);
 	scrolltext_apply(lyrics_head_artist);
 
-	lyrics_find_btn = lv_btn_create(player_screen);
-	lv_obj_set_ignore_layout(lyrics_find_btn, true);
-	lv_obj_set_size(lyrics_find_btn, LYRICS_FIND_BTN, LYRICS_FIND_BTN);
-	lv_obj_set_style_bg_opa(lyrics_find_btn, LV_OPA_TRANSP, 0);
-	lv_obj_set_style_shadow_width(lyrics_find_btn, 0, 0);
-	lv_obj_set_style_border_width(lyrics_find_btn, 0, 0);
-	lv_obj_set_ext_click_area(lyrics_find_btn, bp_pick(COMPACT_CORNER_BTN_EXT_CLICK, CORNER_BTN_EXT_CLICK));
-	lv_obj_add_event_cb(lyrics_find_btn, lyrics_find_cb, LV_EVENT_CLICKED, NULL);
-	lv_obj_set_hidden(lyrics_find_btn, true);
-	lyrics_find_icon = lv_image_create(lyrics_find_btn);
-	lv_image_set_src(lyrics_find_icon, &icon_lyrics_search);
-	lv_image_set_scale(lyrics_find_icon, bp_pick(192, 256));
-	lv_obj_add_style(lyrics_find_icon, &theme_style_icon, 0);
-	lv_obj_set_style_image_recolor_opa(lyrics_find_icon, LV_OPA_COVER, 0);
-	lv_obj_center(lyrics_find_icon);
+	lyrics_find_btn = lyrics_header_button(&icon_lyrics_search, bp_pick(192, 256), lyrics_find_cb, &lyrics_find_icon);
+	lyrics_size_btn = lyrics_header_button(&icon_ebook_font, bp_pick(140, 186), lyrics_size_cb, &lyrics_size_icon);
+	lyrics_offset_btn = lyrics_header_button(&icon_radio_recent, bp_pick(180, 240), lyrics_offset_cb, &lyrics_offset_icon);
 
 	// The sleeve is where the page is pulled in from.
 	lv_obj_add_event_cb(cover_panel, lyrics_drag_cb, LV_EVENT_PRESSED, (void *)(uintptr_t) true);
@@ -3166,9 +3309,11 @@ static void *lyrics_bg_worker(void *arg) {
 // with it while the words are up.
 static void lyrics_bg_forget(void) {
 	lyrics_bg_generation++;
-	if (lyrics_look_on && !layout_studio_now) {
-		lyrics_look(false);
+	if (lyrics_overlay_bg) {
+		lv_image_set_src(lyrics_overlay_bg, NULL);
+		lv_obj_set_hidden(lyrics_overlay_bg, true);
 	}
+	if (lyrics_pane) lyrics_look(false);
 	if (!layout_studio_now && studio_bg && lv_image_get_src(studio_bg) == &lyrics_screen_pic.dsc) {
 		lv_image_set_src(studio_bg, NULL);
 	}
@@ -3200,6 +3345,81 @@ static void lyrics_bg_prepare(void) {
 
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, lyrics_bg_worker, job) == 0) {
+		pthread_detach(thread);
+	} else {
+		cover_free(&job->src);
+		free(job);
+	}
+}
+
+// The Liquid Glass background option: the menus and lists sit on the playing
+// track's cover, blurred to the panel, instead of the wallpaper. Built off the
+// interface thread from a copy of the sleeve on hand, exactly like the words'
+// background above, and handed to glassbg -- which owns the choice, the dim and
+// the fallback to the wallpaper when no track or no cover is up.
+typedef struct {
+	unsigned generation;
+	int w, h; // the panel
+	cover_image_t src;
+	cover_image_t out;
+} glass_artwork_job_t;
+
+static unsigned glass_artwork_generation;
+static int glass_artwork_last_mode = -1;
+static int glass_artwork_last_glass = -1;
+
+static void glass_artwork_arrived(void *user) {
+	glass_artwork_job_t *job = user;
+	if (job->generation == glass_artwork_generation && job->out.pixels &&
+		glassbg_artwork_enabled() && theme_is_liquid_glass()) {
+		// Ownership of the buffer moves to glassbg; the descriptor it builds
+		// points at the same pixels, so nothing here is freed.
+		glassbg_install_artwork(job->out.pixels, job->w, job->h);
+		job->out.pixels = NULL;
+	}
+	cover_free(&job->out);
+	free(job);
+}
+
+static void *glass_artwork_worker(void *arg) {
+	glass_artwork_job_t *job = arg;
+	cover_blur_glass(&job->src, job->w, job->h, &job->out);
+	cover_free(&job->src);
+	if (!gui_post(glass_artwork_arrived, job)) {
+		cover_free(&job->out);
+		free(job);
+	}
+	return NULL;
+}
+
+// Rebuild the background for the cover on hand now, or drop it back to the
+// wallpaper. Called when a cover lands or goes away, and when the option or the
+// theme changes -- not on a dim drag, which leaves the picture itself alone.
+static void glass_artwork_rebuild(void) {
+	glass_artwork_generation++;
+	if (!glassbg_artwork_enabled() || !theme_is_liquid_glass() || !current_cover.pixels) {
+		glassbg_clear_artwork();
+		return;
+	}
+	glass_artwork_job_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return;
+	}
+	size_t size = current_cover.dsc.data_size;
+	job->src = current_cover;
+	job->src.pixels = malloc(size);
+	if (!job->src.pixels) {
+		free(job);
+		return;
+	}
+	memcpy(job->src.pixels, current_cover.pixels, size);
+	job->src.dsc.data = job->src.pixels;
+	job->generation = glass_artwork_generation;
+	job->w = (int)lv_obj_get_width(player_screen);
+	job->h = (int)lv_obj_get_height(player_screen);
+
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, glass_artwork_worker, job) == 0) {
 		pthread_detach(thread);
 	} else {
 		cover_free(&job->src);
@@ -3288,7 +3508,7 @@ static int studio_cover_geometry(int *top_out) {
 // `parent` of NULL leaves them where they are and only re-places them, which
 // is what studio_place() wants on a relayout.
 static void studio_badges_move(lv_obj_t *parent, int y) {
-	lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge};
+	lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge, soundcloud_badge, jellyfin_badge};
 	for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
 		if (!marks[i]) {
 			continue;
@@ -3472,7 +3692,7 @@ static void studio_take_back(void) {
 		}
 		// The marks go back to the corner of the artwork they share with every
 		// other arrangement.
-		lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge};
+		lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge, soundcloud_badge, jellyfin_badge};
 		for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
 			if (marks[i]) {
 				lv_obj_set_parent(marks[i], cover_art_group);
@@ -4679,8 +4899,10 @@ static void apply_layout(void) {
 
 	// Album Art Max keeps the shell's status bar, and the chevron belongs under
 	// it rather than in it; every other arrangement hides the bar so artwork
-	// can reach the top edge. Only while the sheet is actually up: the setting
-	// can be changed from a page the player is not on.
+	// can reach the top edge, unless the user asked for it above the player.
+	// The words follow the same setting, so the overlay changes nothing here.
+	// Only while the sheet is actually up: the setting can be changed from a
+	// page the player is not on.
 	if (sheet_open) {
 		topbar_set_hidden(!(layout_aam_now || player_status_bar));
 		player_status_background_apply();
@@ -4692,6 +4914,7 @@ static void apply_layout(void) {
 		// the star's own stroke keeps from the edge, and the way back mirrors it.
 		back_btn_player_ink_inset(layout_aam_now ? AAM_HEAD_END_PAD : 0);
 		back_btn_player_mode(true);
+		if (lyrics_progress > 0) { lyrics_overlay_geometry(); lyrics_header_sync(lyrics_progress == LYRICS_FULL); }
 	}
 }
 
@@ -5219,6 +5442,10 @@ static void apply_cover_result(void) {
 	}
 	// No artwork: the placeholder is already showing.
 
+	// The glass background follows the sleeve that just landed (or goes back to
+	// the wallpaper when there is none), whether or not the player is up.
+	glass_artwork_rebuild();
+
 	prefetch_next_cover();
 }
 
@@ -5263,14 +5490,41 @@ static void update_repeat_button(void);
 // but its default focus outline or shadow can still show as a grey one-pixel
 // seam along the bottom in Amber on Black.
 static void player_clear_footer_edge(void) {
-	if (!player_menu) {
+	if (player_menu) {
+		lv_obj_set_style_border_width(player_menu, 0, 0);
+		lv_obj_set_style_border_opa(player_menu, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_outline_width(player_menu, 0, 0);
+		lv_obj_set_style_outline_opa(player_menu, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_shadow_width(player_menu, 0, 0);
+		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_GRAD_DIR, 0);
+		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_GRAD_COLOR, 0);
+	}
+	// The deck and the sleeve box must not wear the Liquid Glass specular rim
+	// or gradient: the player keeps its own look, never the menu's glass edge.
+	if (cover_panel) {
+		lv_obj_set_style_outline_width(cover_panel, 0, 0);
+		lv_obj_set_style_outline_opa(cover_panel, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(cover_panel, 0, 0);
+		lv_obj_set_style_shadow_width(cover_panel, 0, 0);
+	}
+}
+
+// Liquid Glass makes the shared screen style transparent so menus read as
+// glass over the wallpaper. The Now Playing deck must NOT be see-through (it
+// is a sheet over the live page), so keep its ground opaque exactly as the
+// default theme's is. This only restores opacity -- it changes no layout,
+// colour scheme or artwork treatment; the player is otherwise untouched.
+static void player_glass_ground_apply(void) {
+	if (!player_screen) {
 		return;
 	}
-	lv_obj_set_style_border_width(player_menu, 0, 0);
-	lv_obj_set_style_border_opa(player_menu, LV_OPA_TRANSP, 0);
-	lv_obj_set_style_outline_width(player_menu, 0, 0);
-	lv_obj_set_style_outline_opa(player_menu, LV_OPA_TRANSP, 0);
-	lv_obj_set_style_shadow_width(player_menu, 0, 0);
+	if (theme_is_liquid_glass()) {
+		lv_obj_set_style_bg_opa(player_screen, LV_OPA_COVER, 0);
+		lv_obj_set_style_bg_color(player_screen, theme()->screen_bg, 0);
+	} else {
+		lv_obj_remove_local_style_prop(player_screen, LV_STYLE_BG_OPA, 0);
+		lv_obj_remove_local_style_prop(player_screen, LV_STYLE_BG_COLOR, 0);
+	}
 }
 
 // Repaints the bits that are coloured by hand, and rebuilds the blurred
@@ -5280,8 +5534,22 @@ static void player_refresh_theme(void) {
 	if (!cover_panel)
 		return;
 
+	player_glass_ground_apply();
+
+	// The blurred-artwork background follows the option and the theme, not the
+	// dim slider: rebuild only when one of those two has actually moved, so a
+	// dim drag never costs a blur.
+	int ga_mode = glassbg_artwork_enabled() ? 1 : 0;
+	int ga_glass = theme_is_liquid_glass() ? 1 : 0;
+	if (ga_mode != glass_artwork_last_mode || ga_glass != glass_artwork_last_glass) {
+		glass_artwork_last_mode = ga_mode;
+		glass_artwork_last_glass = ga_glass;
+		glass_artwork_rebuild();
+	}
 	bool mono = theme_is_monochrome();
-	if (mono) {
+	// Liquid Glass leaves the player's own layout alone: strip the menu's glass
+	// rim/gradient from the deck so no white edge lines appear over the artwork.
+	if (mono || theme_is_liquid_glass()) {
 		player_clear_footer_edge();
 	}
 	lv_color_t progress_rest = lv_color_make(255, 255, 255);
@@ -5329,7 +5597,7 @@ static void player_refresh_theme(void) {
 	full_backdrop_apply();
 	player_status_background_apply();
 	if (lyrics_pane) {
-		lyrics_look(lyrics_look_on); // the words in the new theme's colours
+		lyrics_look(lyrics_progress > 0); // the words in the new theme's colours
 	}
 }
 
@@ -5372,7 +5640,9 @@ static void refresh_now_playing(void) {
 	if (state.live) {
 		// The station on top, what it says is on air underneath -- the same
 		// two lines as a track, carrying the two things a radio knows.
-		scrolltext_set(song_title_label, state.metadata.title);
+		char shown[sizeof(state.metadata.title) + sizeof(EXPLICIT_MARK)];
+		explicit_decorate(shown, sizeof(shown), state.metadata.title, state.metadata.is_explicit);
+		scrolltext_set(song_title_label, shown);
 		scrolltext_set(song_artist_label, state.metadata.artist);
 		sticker_album_sync(&state);
 		lyrics_head_sync();
@@ -5389,7 +5659,10 @@ static void refresh_now_playing(void) {
 
 	const char *file = state.current_file;
 	const char *slash = strrchr(file, '/');
-	scrolltext_set(song_title_label, state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : file));
+	const char *base_title = state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : file);
+	char shown[sizeof(state.metadata.title) + sizeof(EXPLICIT_MARK)];
+	explicit_decorate(shown, sizeof(shown), base_title, state.metadata.is_explicit);
+	scrolltext_set(song_title_label, shown);
 	aam_strip_fit(); // the strip shares its row by what the two names now say
 
 	// Whose name goes under the title: a podcast episode names its show's
@@ -5445,7 +5718,9 @@ static void refresh_now_playing(void) {
 // refresh_now_playing(): that throws the decoded cover away and asks for it
 // again, which for a station whose icon has not changed is work for nothing.
 static void refresh_live_texts(const device_state_t *state) {
-	scrolltext_set(song_title_label, state->metadata.title);
+	char shown[sizeof(state->metadata.title) + sizeof(EXPLICIT_MARK)];
+	explicit_decorate(shown, sizeof(shown), state->metadata.title, state->metadata.is_explicit);
+	scrolltext_set(song_title_label, shown);
 	scrolltext_set(song_artist_label, state->metadata.artist);
 	sticker_album_sync(state);
 	lyrics_head_sync();
@@ -5535,6 +5810,18 @@ static long current_tidal_track(void) {
 	return state.current_file[0] ? tidalcache_track_id(state.current_file) : 0;
 }
 
+static long long current_soundcloud_track(void) {
+	device_state_t state;
+	device_state_get(&state);
+	return state.current_file[0] ? soundcloudcache_track_id_of(state.current_file) : 0;
+}
+
+static bool current_jellyfin_track(char *out, size_t out_size) {
+	device_state_t state;
+	device_state_get(&state);
+	return state.current_file[0] && jellyfincache_item_id_of(state.current_file, out, out_size);
+}
+
 // The Qobuz mark, top right, when what is playing comes from there. Same place
 // and same purpose as the live badge for radio: say where the music comes from
 // without taking space from anything else.
@@ -5549,6 +5836,11 @@ static void update_qobuz_badge(void) {
 	bool from_qobuz = !live_mode && current_qobuz_track() != 0;
 	bool from_tidal = !live_mode && !from_qobuz && current_tidal_track() != 0;
 	bool from_podcast = !live_mode && !from_qobuz && !from_tidal && current_podcast_episode();
+	bool from_soundcloud = !live_mode && !from_qobuz && !from_tidal && !from_podcast && current_soundcloud_track() > 0;
+	char jf_id[JELLYFIN_ID_MAX];
+	bool from_jellyfin =
+		!live_mode && !from_qobuz && !from_tidal && !from_podcast && !from_soundcloud &&
+		current_jellyfin_track(jf_id, sizeof(jf_id));
 
 	if (qobuz_badge) {
 		if (from_qobuz) {
@@ -5574,6 +5866,22 @@ static void update_qobuz_badge(void) {
 			lv_obj_set_hidden(podcast_badge, true);
 		}
 	}
+	if (soundcloud_badge) {
+		if (from_soundcloud) {
+			lv_obj_set_hidden(soundcloud_badge, false);
+			lv_obj_move_foreground(soundcloud_badge);
+		} else {
+			lv_obj_set_hidden(soundcloud_badge, true);
+		}
+	}
+	if (jellyfin_badge) {
+		if (from_jellyfin) {
+			lv_obj_set_hidden(jellyfin_badge, false);
+			lv_obj_move_foreground(jellyfin_badge);
+		} else {
+			lv_obj_set_hidden(jellyfin_badge, true);
+		}
+	}
 }
 
 // Repaints the favourite marker: filled when the loaded track is a favourite,
@@ -5591,6 +5899,7 @@ static void update_fav_button(void) {
 	bool starred = false;
 	long qobuz_id = 0;
 	long tidal_id = 0;
+	long long sc_id = 0;
 	long long feed_id = 0;
 	if (radio_current_station(&station)) {
 		starred = radio_fav_contains_station(&station);
@@ -5609,14 +5918,21 @@ static void update_fav_button(void) {
 	} else if ((tidal_id = current_tidal_track()) > 0) {
 		starred = tidalsync_is_favorite(tidal_id);
 		tidalsync_favorites_refresh(tidal_favorites_changed);
+	} else if ((sc_id = current_soundcloud_track()) > 0) {
+		starred = soundcloud_is_liked(sc_id);
 	} else {
-		// device_state, not audio_get_current_file(): the star is drawn from
-		// one source and toggled from another, and when the two disagreed the
-		// star never filled in -- the tap wrote the right track to the
-		// database while the drawing looked up a different one.
-		device_state_t state;
-		device_state_get(&state);
-		starred = state.current_file[0] && library_fav_contains(state.current_file);
+		char jf_id[JELLYFIN_ID_MAX];
+		if (current_jellyfin_track(jf_id, sizeof(jf_id))) {
+			starred = jellyfin_is_favorite(jf_id);
+		} else {
+			// device_state, not audio_get_current_file(): the star is drawn from
+			// one source and toggled from another, and when the two disagreed the
+			// star never filled in -- the tap wrote the right track to the
+			// database while the drawing looked up a different one.
+			device_state_t state;
+			device_state_get(&state);
+			starred = state.current_file[0] && library_fav_contains(state.current_file);
+		}
 	}
 
 	// The favorite marker's colour is decided here and nowhere else. This
@@ -5703,6 +6019,20 @@ static void tidal_fav_done(bool ok, const char *error, void *user) {
 	gui_post(fav_error_async, NULL);
 }
 
+static void soundcloud_fav_done(bool ok, const char *error, void *user) {
+	(void)user;
+	snprintf(fav_error, sizeof(fav_error), "%s",
+			 ok ? "" : (error && error[0] ? error : tr("soundcloud_connection_failed")));
+	gui_post(fav_error_async, NULL);
+}
+
+static void jellyfin_fav_done(bool ok, const char *error, void *user) {
+	(void)user;
+	snprintf(fav_error, sizeof(fav_error), "%s",
+			 ok ? "" : (error && error[0] ? error : tr("jellyfin_connection_failed")));
+	gui_post(fav_error_async, NULL);
+}
+
 static void fav_btn_event_cb(lv_event_t *e) {
 	(void)e;
 
@@ -5756,6 +6086,20 @@ static void fav_btn_event_cb(lv_event_t *e) {
 		return;
 	}
 
+	long long sc_id = soundcloudcache_track_id_of(state.current_file);
+	if (sc_id > 0) {
+		soundcloudpage_toggle_favorite_async(sc_id, soundcloud_fav_done, NULL);
+		update_fav_button();
+		return;
+	}
+
+	char jf_id[JELLYFIN_ID_MAX];
+	if (jellyfincache_item_id_of(state.current_file, jf_id, sizeof(jf_id))) {
+		jellyfinpage_toggle_favorite_async(jf_id, jellyfin_fav_done, NULL);
+		update_fav_button();
+		return;
+	}
+
 	const char *title = state.metadata.title[0] ? state.metadata.title : strrchr(state.current_file, '/') + 1;
 	// No notification popup: the star filling in is the whole feedback.
 	library_fav_toggle(state.current_file, title, state.metadata.artist);
@@ -5793,45 +6137,42 @@ static void update_hires_badge(const device_state_t *state) {
 	}
 	bool source = state->live || current_qobuz_track() != 0 || current_tidal_track() != 0;
 	// The source mark can push a visible right-hand badge into the left corner.
-	bool back_right = layout_sticker_now ||
-		hiresbadge_back_right(layout == PLAYER_LAYOUT_IMMERSIVE || layout == PLAYER_LAYOUT_POSTER,
-			hi, pos == PLAYER_HIRES_LEFT, pos == PLAYER_HIRES_RIGHT, source);
-	back_btn_player_right_set(back_right);
-	// The source marks normally occupy the right corner too. Move them below
-	// the button while it is there on an edge-to-edge sleeve, and restore them
-	// when it returns left; Sticker's inset square sits clear of the chevron.
+	bool edge_back_right = hiresbadge_back_right(layout == PLAYER_LAYOUT_IMMERSIVE || layout == PLAYER_LAYOUT_POSTER,
+		hi, pos == PLAYER_HIRES_LEFT, pos == PLAYER_HIRES_RIGHT, source);
+	bool back_right = layout_sticker_now || edge_back_right;
+	// Move source marks below the right-hand chevron on edge-to-edge sleeves.
+	// On inset sleeves they stay on the art when the header badge swaps sides.
 	if (!layout_studio_now) {
-		lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge};
-		int y = (back_right && !layout_sticker_now)
-			? (back_btn_centre_y() - player_content_top()) + bp_header_button_size() / 2 + 4
+		lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge, soundcloud_badge, jellyfin_badge};
+		int y = edge_back_right ? (back_btn_centre_y() - player_content_top()) + bp_header_button_size() / 2 + 4
 			: BADGE_INSET;
 		for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
 			if (marks[i] && lv_obj_get_parent(marks[i]) == cover_art_group)
 				lv_obj_align(marks[i], LV_ALIGN_TOP_RIGHT, -BADGE_INSET, y);
 		}
 	}
-	if (!hi || pos == PLAYER_HIRES_OFF || layout == PLAYER_LAYOUT_ALBUM_ART_MAX || layout == PLAYER_LAYOUT_STICKER) {
-		lv_obj_set_hidden(hires_badge.box, true);
-		return;
+	bool show = hi && pos != PLAYER_HIRES_OFF && layout != PLAYER_LAYOUT_ALBUM_ART_MAX && layout != PLAYER_LAYOUT_STICKER;
+	// Vinyl art uses the saved corner in the header instead of on the sleeve.
+	bool use_header = show && art_shape == PLAYER_ART_VINYL &&
+		(layout == PLAYER_LAYOUT_STANDARD || layout == PLAYER_LAYOUT_ALTERNATIVE ||
+		 layout == PLAYER_LAYOUT_STUDIO || layout == PLAYER_LAYOUT_VINYL);
+	hires_header_pos = use_header ? pos : PLAYER_HIRES_OFF;
+	if (use_header) {
+		lv_area_t ink = back_btn_player_ink_bounds();
+		int height = lv_area_get_height(&ink);
+		int centre_y = ink.y1 + height / 2 - player_content_top();
+		bool left = pos == PLAYER_HIRES_LEFT;
+		hiresbadge_place_in_header(&hires_badge, player_screen, left, ink.x1, centre_y, height);
+		show = lyrics_progress == 0;
+		back_right = show && left;
+	} else if (show) {
+		// Studio draws a separate sleeve. On artwork, a source mark takes
+		// precedence in the right corner; use the left rather than stacking.
+		lv_obj_t *parent = layout_studio_now
+			? (lv_obj_is_hidden(studio_cover) ? studio_empty : studio_cover) : cover_art_group;
+		hiresbadge_place_on_art(&hires_badge, parent, pos == PLAYER_HIRES_LEFT || source, BADGE_INSET);
 	}
-
-	// Studio draws a separate sleeve; everywhere else the badge travels with
-	// the clipped artwork. Leave room for the source mark in the right corner.
-	lv_obj_t *parent = layout_studio_now
-		? (lv_obj_is_hidden(studio_cover) ? studio_empty : studio_cover) : cover_art_group;
-	if (lv_obj_get_parent(hires_badge.box) != parent) lv_obj_set_parent(hires_badge.box, parent);
-	int inset = BADGE_INSET;
-	if ((layout_alt_now || layout_studio_now || layout == PLAYER_LAYOUT_STANDARD) && art_shape == PLAYER_ART_VINYL) {
-		int circular_inset = (layout_studio_now ? studio_cover_size : cover_art_w) / 5;
-		if (circular_inset > inset) inset = circular_inset;
-	}
-	// Keep both marks out of the same corner. Moving down can collide with
-	// Waveform's star or title on a small sleeve, so use the other corner.
-	if (pos == PLAYER_HIRES_RIGHT && source) pos = PLAYER_HIRES_LEFT;
-	lv_obj_align(hires_badge.box, pos == PLAYER_HIRES_LEFT ? LV_ALIGN_TOP_LEFT : LV_ALIGN_TOP_RIGHT,
-		pos == PLAYER_HIRES_LEFT ? inset : -inset, inset);
-	lv_obj_set_hidden(hires_badge.box, false);
-	lv_obj_move_foreground(hires_badge.box);
+	hires_present(show, back_right);
 }
 
 // The format line, the way the stock player writes it: "16/44.1 FLAC".
@@ -5940,7 +6281,8 @@ static void update_format_label(const device_state_t *state) {
 		// finished, for the reason just given.
 		struct stat st;
 		if (kbps <= 0 && !qobuzcache_owns(state->current_file) && !tidalcache_owns(state->current_file) &&
-			state->progress_total_secs > 0.5 && stat(state->current_file, &st) == 0 && st.st_size > 0) {
+			!jellyfincache_owns(state->current_file) && state->progress_total_secs > 0.5 &&
+			stat(state->current_file, &st) == 0 && st.st_size > 0) {
 			kbps = (int)((double)st.st_size * 8.0 / state->progress_total_secs / 1000.0 + 0.5);
 		}
 
@@ -6118,6 +6460,10 @@ static void handle_track_finished(void) {
 	if (podcastcache_is_episode(path)) {
 		long long episode = podcastcache_episode_id(path);
 		podcastplayed_set(episode, true);
+		// The episode is over, so there is no place in it to come back to.
+		// Cleared here as well as by the position checkpoint, because the
+		// last few seconds of a file can run out between two checkpoints.
+		podcastbookmark_clear(path);
 		// The lists that carry the mark are behind this sheet, not unloaded:
 		// closing it reloads no screen, so the rows are told now. Each does
 		// nothing unless it is the list on screen, and only rebinds the row
@@ -6155,17 +6501,31 @@ static void track_end_async(void *user) {
 	}
 }
 
+static void xfade_handoff_async(void *user) {
+	(void)user;
+	if (device_state_take_crossfade_handoff()) {
+		refresh_now_playing();
+	}
+}
+
 // Playback thread.
 static void track_end_hook(void) { gui_post(track_end_async, NULL); }
+static void xfade_handoff_hook_cb(void) { gui_post(xfade_handoff_async, NULL); }
 
 // Reads the current device state and reconciles the UI against it. This is the
 // single point that keeps the play/pause button and the progress bar from
 // going stale once a track finishes on its own.
 static void update_progress(void) {
+	if (device_state_take_crossfade_handoff()) {
+		refresh_now_playing();
+	}
+
 	// Auto-advance or loop the folder when the track has played through.
 	if (device_state_take_completion()) {
 		handle_track_finished();
 	}
+
+	device_state_sync_crossfade();
 
 	device_state_t state;
 	device_state_get(&state);
@@ -6225,6 +6585,7 @@ static void update_progress(void) {
 	}
 
 	set_progress_label(state.progress_current_secs, current_total_length);
+	update_ab_markers();
 	// Album Art Max: the two clocks are not on the page, and come up over the
 	// dimmed picture while a scrub is running. This poll can only see half of
 	// that -- a held skip key, which the playback side reports -- because a
@@ -6246,13 +6607,6 @@ static void update_progress(void) {
 	apply_audiobook_mode(!state.live && audiobook_is_playing(),
 						 !state.live && podcastcache_is_episode(state.current_file));
 	update_format_label(&state); // the rate/bits settle shortly after the start
-
-	// The status LED follows playback promptly from here (the battery poll
-	// only comes round once a minute). Its PCM colour follows the sample-rate
-	// band; podcasts and DSD retain their dedicated colours.
-	led_update_playback(state.status == AUDIO_STATUS_PLAYING, state.stream_sample_rate,
-						!state.live && podcastcache_is_episode(state.current_file),
-						!state.live && audio_get_dsd_multiple() > 0);
 
 	// Where the book got to. Not the same thing as "remember track" below and
 	// not subject to its switch: that setting is about which track comes back
@@ -6278,7 +6632,30 @@ static void update_progress(void) {
 	// "Remember track". The decision, and the writing, live in device_state.c:
 	// the power menu and the automatic shutdown have to do the same thing on
 	// their way out, and neither of them comes through here.
-	device_state_remember_note();
+	device_state_poll();
+
+	// The Stats page's own clock. Handed the position from this poll rather
+	// than one of its own: how far the track moved between two polls is the
+	// listening, and this is the only place that already asks for it. The
+	// poll runs twice a second while something plays, so the module works
+	// from the distance and not the call count. Only files: a station, a
+	// podcast episode or a streamed cache file has no card record to file a
+	// day against, and this is the same test the rest of the page uses for
+	// "is what plays a file in the library".
+	if (playing_local_file(&state)) {
+		stats_note_playback(state.current_file, state.progress_current_secs, state.progress_total_secs,
+							lv_tick_get());
+	} else {
+		// Nothing local playing: told so the module forgets the position it was
+		// comparing against. A pause of ten minutes must not come back as ten
+		// minutes of listening when the track resumes, and a seek made while
+		// paused must not read as one when it does. This holds whether the
+		// stream has stopped or is still going: a podcast episode or a radio
+		// station that is playing is not a library file, and leaving the last
+		// file's position behind would turn the next local track's first poll
+		// into a jump of however long the station had been on.
+		stats_note_idle();
+	}
 }
 
 static void play_btn_event_cb(lv_event_t *e) {
@@ -6439,6 +6816,200 @@ static void aam_sleeve_tap_cb(lv_event_t *e) {
 	}
 }
 
+// --- a held sleeve opens the queue (issue #379) ---
+//
+// The queue is behind the ellipsis: the menu, then the row. A finger already
+// resting on the artwork is a better way in, so a press held still on the
+// sleeve for HOLD_SLEEVE_MS opens the queue directly and the lift that ends it
+// does nothing more -- no tap on a row, no drag, no seek.
+//
+// It is a hold of our own rather than LV_EVENT_LONG_PRESSED. That event needs
+// the object it lands on to be the pressed one at the moment it comes due, and
+// the sleeve frame is deliberately not clickable: it is part of the panel the
+// sheet is dragged by, and the lyric swipe and the Album Art Max double tap
+// both start there too. So the press is watched where it lands (on the panel,
+// as every gesture on the artwork already is), and the sleeve's own rectangle
+// is asked whether it was on the picture. Movement past HOLD_SLOP_PX drops it:
+// a finger that wanders is a drag, and every sideways drag that starts here
+// belongs to the lyric swipe or to pushing the player away.
+//
+// Nothing follows the press sideways -- there is no preview and no animation
+// while the finger is down -- so the only thing this can take away from those
+// gestures is a press held still for most of a second, which none of them use.
+#define HOLD_SLEEVE_MS 500
+#define HOLD_SLOP_PX 12
+
+static lv_timer_t *sleeve_hold_timer;
+static lv_point_t sleeve_hold_from;
+
+// The device the finger went down on. A timer callback runs outside LVGL's
+// input processing, where lv_indev_active() is NULL, so the device that has to
+// be told the gesture is over is remembered here instead.
+static lv_indev_t *sleeve_hold_indev;
+
+// Set while a held sleeve is taking the sheet down to open the queue. The
+// panel's drag handler listens to the same press, and the end of that press
+// reads to it as a finished swipe, which puts the player straight back over the
+// queue that has just opened. It stands down while this is set, and is the one
+// that clears it: an end of press is exactly what it is waiting for.
+static bool sheet_leaving_for_queue;
+
+// Whether the queue is worth opening at all. It is the ellipsis's own question
+// asked a step earlier: a row the menu does not carry is a page the hold must
+// not open either. A book has chapters instead of a queue, a phone casting to
+// the player keeps the queue on the phone, and a queue of one is the track
+// playing and nothing after it. What is left -- a podcast's episodes, a
+// station's list, anything a library list lined up -- is a real queue.
+static bool sleeve_hold_queue_there(void) {
+	if (audiobook_mode || dlna_owns_playback()) {
+		return false;
+	}
+	if (live_mode) {
+		return live_custom_nav;
+	}
+	return playlist_count() > 1;
+}
+
+static bool point_in_box(lv_obj_t *obj, const lv_point_t *at) {
+	lv_area_t box;
+	lv_obj_get_coords(obj, &box);
+	return at->x >= box.x1 && at->x <= box.x2 && at->y >= box.y1 && at->y <= box.y2;
+}
+
+// Is the finger on the picture, in whichever arrangement is up?
+//
+// The frame's own rectangle answers for most of them. Studio draws a square of
+// its own instead, and Poster's picture reaches past the foot of the panel,
+// where a press belongs to the scrub bar and not to the sleeve: what can be
+// seen of that one is the part the deck is not standing in front of, which is
+// the panel.
+//
+// The rounded corners are not subtracted: a press that lands in one of the four
+// little arcs over the sleeve is on the picture as far as this gesture is
+// concerned.
+static bool sleeve_hold_on_art(const lv_point_t *at) {
+	if (layout_studio_now) {
+		lv_obj_t *shown = studio_cover && !lv_obj_is_hidden(studio_cover) ? studio_cover : studio_empty;
+		return shown && point_in_box(shown, at);
+	}
+	if (layout_poster_now) {
+		return cover_panel && point_in_box(cover_panel, at);
+	}
+	return cover_art_group && point_in_box(cover_art_group, at);
+}
+
+static void sleeve_hold_done(void) {
+	if (sleeve_hold_timer) {
+		lv_timer_delete(sleeve_hold_timer); // a timer may delete itself here
+		sleeve_hold_timer = NULL;
+	}
+	sleeve_hold_indev = NULL;
+}
+
+// The hold fired: the gesture is over, and the finger is still down.
+//
+// Left alone, that finger is two problems. LVGL looks for a pressed object
+// again on every frame a finger is held, so the lift would land on one of the
+// queue's own rows -- the single tap the hold was there to replace. And the
+// panel's drag handler has been listening to this same press all along, so the
+// end of it reads as a finished swipe, which is the gesture that puts the
+// player away: the queue opens and the player slides straight back over it.
+//
+// lv_indev_active() is no help here: a timer callback runs outside the input
+// processing, where it is NULL, so the device is the one remembered at press
+// time. Telling it to wait for a release drops the rest of this gesture on the
+// spot -- and it is what ends the press for the drag handler too, which is told
+// in so many words not to read that end as a swipe (see sheet_drag_cb).
+static void sleeve_hold_fire_cb(lv_timer_t *timer) {
+	(void)timer;
+	sleeve_hold_done(); // one shot: held once is asked once
+	sheet_leaving_for_queue = true;
+	if (sleeve_hold_indev) {
+		lv_indev_wait_release(sleeve_hold_indev);
+	}
+	trackmenu_open_queue();
+}
+
+static void sleeve_hold_end(void) {
+	if (!sleeve_hold_timer) {
+		return;
+	}
+	sleeve_hold_done();
+}
+
+// LV_EVENT_PRESSED, PRESSING, RELEASED and PRESS_LOST, on the panel.
+static void sleeve_hold_cb(lv_event_t *e) {
+	lv_event_code_t code = lv_event_get_code(e);
+
+	if (code == LV_EVENT_PRESSED) {
+		sheet_leaving_for_queue = false; // a new gesture, whatever the last one did
+		sleeve_hold_done(); // a gesture that never reported its end
+		lv_indev_t *indev = lv_indev_active();
+		if (!indev || !sheet_open || lyrics_progress > 0 || layout_aam_now || !sleeve_hold_queue_there()) {
+			return;
+		}
+		lv_indev_get_point(indev, &sleeve_hold_from);
+		if (!sleeve_hold_on_art(&sleeve_hold_from)) {
+			return;
+		}
+		sleeve_hold_indev = indev;
+		sleeve_hold_timer = lv_timer_create(sleeve_hold_fire_cb, HOLD_SLEEVE_MS, NULL);
+		if (sleeve_hold_timer) {
+			lv_timer_set_repeat_count(sleeve_hold_timer, 1);
+		}
+		return;
+	}
+
+	if (!sleeve_hold_timer) {
+		return;
+	}
+
+	if (code == LV_EVENT_PRESSING) {
+		lv_indev_t *indev = lv_indev_active();
+		if (!indev) {
+			return;
+		}
+		lv_point_t at;
+		lv_indev_get_point(indev, &at);
+		int dx = at.x - sleeve_hold_from.x;
+		int dy = at.y - sleeve_hold_from.y;
+		// Sideways is a swipe, and so is a scroll the panel handed to
+		// something else: either way the finger is doing something that is not
+		// holding still.
+		if (LV_ABS(dx) >= HOLD_SLOP_PX || LV_ABS(dy) >= HOLD_SLOP_PX ||
+			lv_indev_get_scroll_obj(indev) || player_sheet_drag_active()) {
+			sleeve_hold_done();
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+		sleeve_hold_end();
+	}
+}
+
+// A press that is never reported as over leaves the timer armed, and one that
+// fires then is a hold nobody made: after the player was put away, after the
+// words were pulled up, after the screen went dark. The indev says so with
+// LV_EVENT_INDEV_RESET, which is where every other gesture on this page is told
+// the same thing.
+static void sleeve_hold_forget_cb(lv_event_t *e) {
+	(void)e;
+	sleeve_hold_done();
+}
+
+// Puts the gesture on the panel the artwork is dragged by.
+static void sleeve_hold_attach(lv_obj_t *panel) {
+	if (!panel) {
+		return;
+	}
+	lv_obj_add_event_cb(panel, sleeve_hold_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(panel, sleeve_hold_cb, LV_EVENT_PRESSING, NULL);
+	lv_obj_add_event_cb(panel, sleeve_hold_cb, LV_EVENT_RELEASED, NULL);
+	lv_obj_add_event_cb(panel, sleeve_hold_cb, LV_EVENT_PRESS_LOST, NULL);
+	lv_obj_add_event_cb(panel, sleeve_hold_forget_cb, LV_EVENT_INDEV_RESET, NULL);
+}
+
 // --- hardware transport keys ---
 //
 // They do exactly what the on-screen buttons do, whichever page is showing:
@@ -6548,11 +7119,13 @@ static void more_btn_event_cb(lv_event_t *e) {
 	if (audiobook_mode) {
 		static const popover_item_t BOOK_ITEMS[] = {
 			{"chapters", book_chapters_action, NULL},
+			{"ab_loop", trackmenu_ab_loop_open, NULL},
 			{"audiobook_add_bookmark", book_add_bookmark_action, NULL},
 			{"bookmarks", book_bookmarks_action, NULL},
 			{"audiobook_summary", book_summary_action, NULL},
 		};
-		popover_show(lv_event_get_current_target(e), BOOK_ITEMS, (int)(sizeof(BOOK_ITEMS) / sizeof(BOOK_ITEMS[0])));
+		trackmenu_show_items(lv_event_get_current_target(e), BOOK_ITEMS,
+						  (int)(sizeof(BOOK_ITEMS) / sizeof(BOOK_ITEMS[0])));
 		return;
 	}
 	// A podcast has no chapters: it has episodes, and the episodes are already
@@ -6569,6 +7142,7 @@ static void more_btn_event_cb(lv_event_t *e) {
 static void repeat_btn_event_cb(lv_event_t *e) {
 	(void)e;
 	playlist_cycle_mode();
+	device_state_refresh_normalization();
 	update_repeat_button();
 }
 
@@ -6719,6 +7293,7 @@ void player_hires_position_set(player_layout_t layout, player_hires_position_t p
 	snprintf(key, sizeof(key), "player_hires_%d", (int)layout);
 	config_set_int("screen", key, position);
 	config_save();
+	if (layout == PLAYER_LAYOUT_VINYL) vinyl_hires_fit();
 	device_state_t state;
 	device_state_get(&state);
 	update_hires_badge(&state);
@@ -6734,6 +7309,7 @@ void player_hires_style_set(hiresbadge_style_t style) {
 	config_save();
 	hires_style = style;
 	if (hires_badge.box) hiresbadge_apply(&hires_badge, style);
+	vinyl_hires_fit();
 	device_state_t state;
 	device_state_get(&state);
 	update_hires_badge(&state);
@@ -6747,6 +7323,17 @@ void player_status_color_set(bool enabled) {
 	config_set_bool("screen", "player_status_color", enabled);
 	config_save();
 	player_status_color_apply();
+}
+
+bool player_aam_blur_get(void) { return player_aam_blur; }
+
+void player_aam_blur_set(bool enabled) {
+	if (!bp_is_tempotec_v1() || player_aam_blur == enabled) return;
+	player_aam_blur = enabled;
+	config_set_bool("screen", "player_aam_blur", enabled);
+	config_save();
+	full_backdrop_apply();
+	player_status_background_apply();
 }
 
 bool player_status_bar_get(void) { return player_status_bar; }
@@ -6789,7 +7376,11 @@ void player_art_shape_set(player_art_shape_t shape) {
 	art_shape = shape;
 	config_set_int("screen", "player_art_shape", (int)shape);
 	config_save();
-	apply_art_shape();
+	if (layout_vinyl_now) vinyl_hires_fit();
+	else apply_art_shape();
+	device_state_t state;
+	device_state_get(&state);
+	update_hires_badge(&state);
 }
 
 bool player_recording_year_get(void) { return show_recording_year; }
@@ -6979,6 +7570,7 @@ static bool dragging;
 // does not also select it.
 static bool drag_committed;
 
+
 static void sheet_anim_x_cb(void *obj, int32_t value) {
 	lv_obj_set_x((lv_obj_t *)obj, (int)value);
 	// The chevron belongs to the sheet while it moves: ride its edge, and
@@ -7053,13 +7645,15 @@ void player_sheet_open(bool animate) {
 	// traded for the sleeve, the bar's play/pause mark is the only thing
 	// saying which way the hardware key will go, and its row is where the
 	// chevron and the format line are aligned from. The chevron moves under
-	// it for the same reason (see apply_layout).
+	// it for the same reason (see apply_layout). The words follow the same
+	// setting as the sleeve, so they change nothing here either.
 	topbar_set_hidden(!(layout_aam_now || player_status_bar));
 	player_status_background_apply();
 	player_status_color_apply();
 	back_btn_player_top_inset(layout_aam_now ? aam_chevron_inset() : player_content_top());
 	back_btn_player_ink_inset(layout_aam_now ? AAM_HEAD_END_PAD : 0);
 	back_btn_player_mode(true);
+	if (lyrics_progress > 0) { lyrics_overlay_geometry(); lyrics_header_sync(lyrics_progress == LYRICS_FULL); }
 
 	sheet_move_to(0, animate);
 }
@@ -7076,6 +7670,7 @@ static void sheet_hidden_anim_ready_cb(lv_anim_t *a) {
 }
 
 void player_sheet_close(bool animate) {
+	if (lyrics_offset_editing) popover_close();
 	bool was_open = sheet_open;
 	sheet_open = false;
 	player_status_background_apply();
@@ -7135,6 +7730,8 @@ static void sheet_drag_cb(lv_event_t *e) {
 	}
 
 	if (code == LV_EVENT_PRESSED) {
+		// A new press: whatever the last one turned into, it is over.
+		sheet_leaving_for_queue = false;
 		if (opening == sheet_open) {
 			return; // dragging the wrong way for the current state
 		}
@@ -7189,6 +7786,16 @@ static void sheet_drag_cb(lv_event_t *e) {
 
 	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
 		dragging = false;
+		if (sheet_leaving_for_queue) {
+			// This press was a held sleeve, and the queue is what it opened. The
+			// end of it is not a swipe: the player stays down and the page the
+			// hold asked for stays up. The flag goes with the gesture, and the
+			// drag flag must not outlive it either -- the queue's rows are what
+			// the finger is over now, not the artwork.
+			sheet_leaving_for_queue = false;
+			lv_async_call(drag_committed_clear_cb, NULL);
+			return;
+		}
 
 		int travelled = opening ? -dx : dx;
 		bool commit = travelled > (sheet_width / SHEET_COMMIT_FRACTION);
@@ -7305,8 +7912,17 @@ static vinyl_box_t vinyl_box(void) {
 	int artist_h = lv_font_get_line_height(bp_artist_font());
 	int format_h = lv_font_get_line_height(bp_format_label_font());
 	int info_h = LV_MAX(title_h + artist_h, COMPACT_FAV_BTN_H + format_h);
+	// Unlike the other layouts' circular art, Vinyl keeps its rounded sleeve.
+	// Keep the frame clear of wider header badges without resizing it from
+	// track to track: reserve room from the settings, not stream quality.
+	int side_margin = VINYL_SIDE_MARGIN;
+	if (art_shape == PLAYER_ART_VINYL && hires_badge.box &&
+		player_hires_position_get(PLAYER_LAYOUT_VINYL) != PLAYER_HIRES_OFF) {
+		lv_area_t ink = back_btn_player_ink_bounds();
+		side_margin = ink.x1 + hiresbadge_header_width(&hires_badge, lv_area_get_height(&ink)) + bp_header_button_gap();
+	}
 	return vinyl_layout_box((int)lv_obj_get_width(player_screen),
-						 (int)lv_obj_get_height(player_screen), vinyl_deck_height(info_h));
+						 (int)lv_obj_get_height(player_screen), vinyl_deck_height(info_h), side_margin);
 }
 
 static void vinyl_paint(void) {
@@ -7341,6 +7957,14 @@ static void vinyl_put(void) {
 	vinyl_paint();
 	placeholder_rescale();
 	placeholder_place();
+}
+
+// Only re-request the artwork when a badge preference or font actually changes
+// how wide the sleeve can be. Its shape and position above the deck stay fixed.
+static void vinyl_hires_fit(void) {
+	if (!layout_vinyl_now || vinyl_box().art_side == cover_art_w) return;
+	vinyl_put();
+	if (cover_shown_path[0]) reload_cover(cover_shown_path);
 }
 
 static bool vinyl_take_back(void) {
@@ -7419,7 +8043,14 @@ static void sticker_album_sync(const device_state_t *state) {
 	if (state->live && (!album || !album[0])) {
 		album = state->metadata.genre;
 	}
-	lv_label_set_text(sticker_view.album_label, album ? album : "");
+	char shown[sizeof(state->metadata.album) + sizeof(EXPLICIT_MARK)];
+	// An album value is its name and its key: 300 bytes in the public API.
+	char value[300];
+	if (!library_track_album_value(state->current_file, value, sizeof(value))) {
+		snprintf(value, sizeof(value), "%s", album ? album : "");
+	}
+	explicit_decorate(shown, sizeof(shown), album, library_album_explicit(value));
+	lv_label_set_text(sticker_view.album_label, shown);
 	sticker_pills_sync();
 }
 
@@ -7565,8 +8196,8 @@ static void sticker_put(void) {
 	}
 	// On a stream the repeat disc in the bottom-left corner is gone, while the
 	// top-right corner belongs to the tilted format sticker and the centre to
-	// the spindle and radio mark. Park the red LIVE pill in that free corner
-	// over the sleeve rather than clipped inside it.
+	// the radio mark. Park the red LIVE pill in that free corner over the
+	// sleeve rather than clipped inside it.
 	if (live_badge && cover_panel) {
 		lv_obj_set_parent(live_badge, cover_panel);
 		lv_obj_set_style_pad_hor(live_badge, 8, 0);
@@ -7961,6 +8592,7 @@ void player_init(gui_config_t *cfg) {
 	coverloader_start();
 
 	lv_obj_add_style(player_screen, &theme_style_screen, 0);
+	player_glass_ground_apply();
 
 	// The player is a panel parked just off the right edge (see player.h).
 	sheet_width = (int)cfg->screen_width;
@@ -7977,6 +8609,9 @@ void player_init(gui_config_t *cfg) {
 	player_status_height = cfg->top_bar_height;
 	player_status_bar = bp_is_tempotec_v1() && config_get_bool("screen", "player_status_bar", false);
 	player_status_color = bp_is_tempotec_v1() && config_get_bool("screen", "player_status_color", false);
+	// Match the existing theme default until the user chooses an explicit value.
+	player_aam_blur = bp_is_tempotec_v1() &&
+		config_get_bool("screen", "player_aam_blur", !theme_is_oled());
 
 	// Geometry first, because everything else hangs off it. The V1 gets a
 	// deck exactly as tall as its four rows need (compact_deck_height()), a
@@ -8056,7 +8691,7 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_flex_flow(player_menu, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_flex_align(player_menu, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_border_width(player_menu, 0, 0);
-	if (theme_is_monochrome()) {
+	if (theme_is_monochrome() || theme_is_liquid_glass()) {
 		player_clear_footer_edge();
 	}
 	lv_obj_set_style_radius(player_menu, 0, 0);
@@ -8234,6 +8869,46 @@ void player_init(gui_config_t *cfg) {
 
 	lv_obj_add_event_cb(progress_slider, progress_slider_event_cb, LV_EVENT_ALL, NULL);
 
+	// The A-B loop points on the bar. Neither half is clickable and neither
+	// has an event, so a finger over a tick still reaches the slider under
+	// it; update_ab_markers() positions them from the slider's own rect.
+	for (int i = 0; i < 2; i++) {
+		// Pointers to the statics, so *line/​*label are lv_obj_t *: the
+		// LVGL setters take the object pointer, and lv_obj_t itself is
+		// only forward-declared here, so an object value could not be
+		// passed or assigned through.
+		lv_obj_t **line = i == 0 ? &ab_marker_a_line : &ab_marker_b_line;
+		lv_obj_t **label = i == 0 ? &ab_marker_a_label : &ab_marker_b_label;
+		const char *letter = i == 0 ? "A" : "B";
+
+		*line = lv_obj_create(player_menu);
+		lv_obj_remove_style_all(*line);
+		// Ignore the parent's flex flow: these are drawn over the bar at
+		// absolute positions (update_ab_markers), not laid out as rows.
+		// Without this, un-hiding a marker when a point is marked would
+		// add two rows to the column and push the controls off the panel.
+		lv_obj_set_ignore_layout(*line, true);
+		lv_obj_set_size(*line, 3, 1);
+		lv_obj_set_style_bg_color(*line, chrome_accent(), 0);
+		lv_obj_set_style_bg_opa(*line, LV_OPA_COVER, 0);
+		lv_obj_set_style_radius(*line, LV_RADIUS_CIRCLE, 0);
+		lv_obj_set_style_border_width(*line, 0, 0);
+		lv_obj_set_style_shadow_width(*line, 0, 0);
+		lv_obj_set_style_pad_all(*line, 0, 0);
+		lv_obj_set_clickable(*line, false);
+		lv_obj_set_scrollable(*line, false);
+		lv_obj_set_hidden(*line, true);
+
+		*label = lv_label_create(player_menu);
+		lv_obj_set_ignore_layout(*label, true);
+		lv_label_set_text(*label, letter);
+		lv_obj_add_style(*label, &theme_style_text, 0);
+		lv_obj_set_style_text_font(*label, bp_format_label_font(), 0);
+		lv_obj_set_style_text_color(*label, chrome_accent(), 0);
+		lv_obj_set_clickable(*label, false);
+		lv_obj_set_hidden(*label, true);
+	}
+
 	// Polls playback to keep the slider, the clock and the play/pause icon in
 	// sync. It runs from here on, slowing down rather than stopping when
 	// nothing is playing (see apply_playback_status).
@@ -8243,6 +8918,7 @@ void player_init(gui_config_t *cfg) {
 	cover_poll_timer = NULL;
 	progress_slider_timer = lv_timer_create(progress_slider_timer_cb, POLL_PERIOD_IDLE_MS, NULL);
 	audio_set_completion_hook(track_end_hook);
+	audio_set_crossfade_handoff_hook(xfade_handoff_hook_cb);
 	// Slowed in standby, never stopped: this timer does more than paint --
 	// update_progress() calls device_state_take_completion(), the engine that
 	// advances the queue when a track ends on its own. Stopping it when the
@@ -8446,6 +9122,9 @@ void player_init(gui_config_t *cfg) {
 	// presses; the callback decides for itself whether the pair landed on the
 	// picture.
 	lv_obj_add_event_cb(cover_panel, aam_sleeve_tap_cb, LV_EVENT_DOUBLE_CLICKED, NULL);
+	// A press held still on the picture opens the queue (issue #379), on the
+	// panel for the same reason and with the same question asked of the sleeve.
+	sleeve_hold_attach(cover_panel);
 	// Studio stretches the panel down over the top of the controls, where the
 	// taller shape of the track can reach: presses there go to the slider.
 	lv_obj_set_adv_hittest(cover_panel, true);
@@ -8530,6 +9209,16 @@ void player_init(gui_config_t *cfg) {
 	lv_image_set_src(podcast_badge, &icon_podcast_badge);
 	lv_obj_align(podcast_badge, LV_ALIGN_TOP_RIGHT, -BADGE_INSET, BADGE_INSET);
 	lv_obj_set_hidden(podcast_badge, true);
+
+	soundcloud_badge = lv_image_create(cover_art_group);
+	lv_image_set_src(soundcloud_badge, &icon_soundcloud_badge);
+	lv_obj_align(soundcloud_badge, LV_ALIGN_TOP_RIGHT, -BADGE_INSET, BADGE_INSET);
+	lv_obj_set_hidden(soundcloud_badge, true);
+
+	jellyfin_badge = lv_image_create(cover_art_group);
+	lv_image_set_src(jellyfin_badge, &icon_jellyfin_badge);
+	lv_obj_align(jellyfin_badge, LV_ALIGN_TOP_RIGHT, -BADGE_INSET, BADGE_INSET);
+	lv_obj_set_hidden(jellyfin_badge, true);
 
 	// Shown while there is no artwork for the current track. The mark is drawn
 	// at 128x128 natively, which overflows a V1 sleeve, so it is scaled to a
@@ -8746,6 +9435,7 @@ void player_init(gui_config_t *cfg) {
 	studio_quality_icon = lv_image_create(studio_quality);
 
 	hiresbadge_build(&hires_badge, cover_art_group);
+	lv_obj_add_event_cb(hires_badge.box, hires_size_changed_cb, LV_EVENT_SIZE_CHANGED, NULL);
 	hires_style = player_hires_style_get();
 	hiresbadge_apply(&hires_badge, hires_style);
 
@@ -8758,7 +9448,7 @@ void player_init(gui_config_t *cfg) {
 	// apply_layout(), so they have to exist before it can run.
 	aam_status_h = compact ? cfg->top_bar_height : 0;
 	aam_build();
-	sticker_view_build(&sticker_view, player_screen, cover_panel, cover_art_group, play_btn);
+	sticker_view_build(&sticker_view, player_screen, cover_panel, play_btn);
 
 	// Last, so it is above the artwork: an invisible strip exactly where the
 	// status bar would be, owning the pull-down that brings the sheet in.
@@ -8812,6 +9502,7 @@ void player_init(gui_config_t *cfg) {
 	layout_sticker_now = false;
 	apply_layout();
 
+	fonts_register_change(vinyl_hires_fit);
 	theme_register_refresh(player_refresh_theme);
 }
 

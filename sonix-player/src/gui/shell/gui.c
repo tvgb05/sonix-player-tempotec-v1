@@ -16,11 +16,16 @@
 #include "src/gui/wireless/airplay.h"
 #include "src/gui/bluetooth/airpodspage.h"
 #include "src/gui/settings/appearance.h"
+#include "src/gui/settings/iconsetpage.h"
+#include "src/gui/settings/themefilepage.h"
 #include "src/gui/bluetooth/btaudio.h"
 #include "src/gui/settings/bootpicpage.h"
+#include "src/gui/settings/glassbgpage.h"
 #include "src/gui/bluetooth/btsettings.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/shell/corners.h"
+#include "src/gui/shell/glass.h"
+#include "src/gui/shell/glassbg.h"
 #include "src/gui/settings/kblayoutpage.h"
 #include "src/gui/settings/screensaver.h"
 #include "src/gui/library/audiobookextras.h"
@@ -44,14 +49,17 @@
 #include "src/gui/gearboy/gearboyplay.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/library/medialist.h"
+#include "src/gui/library/stats.h"
 #include "src/gui/library/filespage.h"
 #include "src/gui/library/pictureview.h"
 #include "src/gui/library/textview.h"
+#include "src/gui/video/videoplayer_ui.h"
 #include "src/gui/calculator/calculator.h"
 #include "src/gui/pet/petpage.h"
 #include "src/gui/notes/noteeditor.h"
-#include "src/gui/metronome/metronome.h"
+#include "src/gui/tapedeck/tapedeck.h"
 #include "src/gui/notes/notes.h"
+#include "src/gui/vault/vaultpage.h"
 #include "src/gui/tagmanager/tagmanager.h"
 #include "src/gui/shell/morepage.h"
 #include "src/gui/shell/popover.h"
@@ -84,6 +92,7 @@
 #include "src/gui/settings/timeset.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
+#include "src/gui/shell/iconset.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
@@ -663,9 +672,21 @@ void gui_init(gui_config_t *cfg) {
 	// which main.c has done by now. See fonts_set_card_root().
 	fonts_set_card_root(cfg->sd_root_path);
 	theme_set_card_root(cfg->sd_root_path);
+	iconset_set_card_root(cfg->sd_root_path);
 
 	// Colours first: every screen below styles itself from the active palette.
 	theme_init();
+	// Then the saved icon set, if any: it publishes its glyph mode to the
+	// theme before any screen below asks what mode it draws in.
+	iconset_init();
+
+	// The Liquid Glass backdrop owns the bottom layer the clear pages show
+	// through. Built before any screen so it is already there when the first
+	// one is drawn; it follows the palette and the playing sleeve from here on.
+	// The saved background choice is read first, so the first frame already
+	// wears the user's picture when one was chosen.
+	glassbg_init();
+	glass_init();
 
 	// The player sheet is parked off the right edge of the top layer, which
 	// makes that layer scrollable unless told otherwise -- and then a sideways
@@ -688,8 +709,12 @@ void gui_init(gui_config_t *cfg) {
 	powersettings_screen = lv_obj_create(NULL);
 	appearance_screen = lv_obj_create(NULL);
 	bootpicpage_screen = lv_obj_create(NULL); // the page the boot screen's Custom pill opens
+	glassbgpage_screen = lv_obj_create(NULL); // the page the glass Background row opens
+	iconsetpage_screen = lv_obj_create(NULL);
+	themefilepage_screen = lv_obj_create(NULL);
 	language_screen = lv_obj_create(NULL);
 	medialist_screen = lv_obj_create(NULL);
+	stats_screen = lv_obj_create(NULL);
 	medialist_tracks_screen = lv_obj_create(NULL);
 	medialist_albums_screen = lv_obj_create(NULL);
 	audiobooks_screen = lv_obj_create(NULL);
@@ -719,13 +744,14 @@ void gui_init(gui_config_t *cfg) {
 	filespage_screen = lv_obj_create(NULL);
 	textview_screen = lv_obj_create(NULL);
 	pictureview_screen = lv_obj_create(NULL);
+	videoplayer_screen = lv_obj_create(NULL);
 	gearboypage_screen = lv_obj_create(NULL);
 	gearboyplay_screen = lv_obj_create(NULL);
 	flappybird_screen = lv_obj_create(NULL);
 	calculator_screen = lv_obj_create(NULL);
 	petpage_screen = lv_obj_create(NULL);
 	notes_screen = lv_obj_create(NULL);
-	metronome_screen = lv_obj_create(NULL);
+	vault_screen = lv_obj_create(NULL);
 	noteeditor_screen = lv_obj_create(NULL);
 
 	// Persistent topbar that stays above every screen.
@@ -817,15 +843,19 @@ void gui_init(gui_config_t *cfg) {
 		noteeditor_init(cfg); // before notes: a row of the shelf opens it
 		notes_init(cfg);
 	}
+	if (addons_enabled("vault")) {
+		vaultpage_init(cfg);
+	}
 	if (addons_enabled("tagmanager")) {
 		tagmanager_init(cfg);
 	}
-	if (addons_enabled("metronome")) {
-		metronome_init(cfg); // before morepage: its tile opens it
+	if (addons_enabled("tapedeck")) {
+		tapedeck_init(cfg);
 	}
 	morepage_init(cfg);
 	textview_init(cfg); // before filespage: a text file tapped there opens here
 	pictureview_init(cfg); // likewise, for JPEG and PNG pictures
+	videoplayer_ui_init(cfg);
 	filespage_init(cfg);
 	streaming_init(cfg);
 
@@ -847,6 +877,9 @@ void gui_init(gui_config_t *cfg) {
 	systempage_init(cfg);
 	appearance_init(cfg);
 	bootpicpage_init(cfg); // after appearance: its Custom pill opens this page
+	glassbgpage_init(cfg); // after appearance: its glass Background row opens this page
+	iconsetpage_init(cfg);
+	themefilepage_init(cfg);
 	language_init(cfg);
 	libraryscan_init(cfg);
 	if (addons_enabled("mseb")) {
@@ -864,6 +897,7 @@ void gui_init(gui_config_t *cfg) {
 	musicsettings_init(cfg);
 	search_init(cfg);
 	medialist_init(cfg);
+	stats_init(cfg);
 	playlistpage_init(cfg);
 	audiobookextras_init(cfg); // the bookmarks and summary pages
 	audiobooks_init(cfg);
@@ -898,8 +932,9 @@ void gui_init(gui_config_t *cfg) {
 	lv_obj_t *const back_swipe_screens[] = {
 		main_menu_screen, music_screen,			browser_screen,	  settings_screen,
 		devoptions_screen, processespage_screen, musicsettings_screen, powersettings_screen, appearance_screen,
-		bootpicpage_screen, language_screen,
+		bootpicpage_screen, glassbgpage_screen, language_screen,
 		medialist_screen,  medialist_tracks_screen, medialist_albums_screen, audiobooks_screen, audiobooksettings_screen,
+		stats_screen, stats_artists_screen, stats_albums_screen,
 		queue_screen,	  chapters_screen,		 details_screen,   audiobookcontrols_screen,
 		lyricsearch_screen,
 		wireless_screen,

@@ -22,13 +22,24 @@ Two kinds of icon come out of this:
 import os
 import sys
 
-try:
-    import cairosvg
-    from PIL import Image
-except ImportError:
-    sys.exit("needs cairosvg and pillow: pip install cairosvg pillow")
-
 import io
+
+# Rendering is only needed when bitmaps are actually produced. The registry
+# pass (--registry-only) must run without cairosvg installed, so the imports
+# live behind this accessor.
+_render_deps = None
+
+
+def _deps():
+    global _render_deps
+    if _render_deps is None:
+        try:
+            import cairosvg
+            from PIL import Image
+        except ImportError:
+            sys.exit("needs cairosvg and pillow: pip install cairosvg pillow")
+        _render_deps = (cairosvg, Image)
+    return _render_deps
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_DIR = os.path.join(REPO_ROOT, "assets", "icons")
@@ -408,9 +419,6 @@ ICONS = [
     ("pencil.svg", "tag_manager", 36),
     ("calculator.svg", "calculator", 32),
     ("notes.svg", "notes", 32),
-    # The metronome, beside them in the More list: the page header's glyph, at
-    # the same 32 px.
-    ("metronome.svg", "metronome", 32),
     ("enter.svg", "enter", 34),
     ("year.svg", "year", 32),
     ("most-played.svg", "most_played", 32),
@@ -421,6 +429,17 @@ ICONS = [
     # outlines, so every appearance tints them with its own semantic colour.
     ("settings-plugins.svg", "settings_plugins", 30),
     ("settings-more.svg", "settings_more", 30),
+    # Listening statistics: the corner button on the Music page that opens the
+    # page, and the capital each of its summary cards is drawn with. The two
+    # layout glyphs are the Albums list's 2x2 grid and its one-column list,
+    # the corner button that switches between them.
+    ("chart-column.svg", "chart_column", 34),
+    ("chart-column.svg", "stats_play", 28),
+    ("music.svg", "stats_tracks", 28),
+    ("artist.svg", "stats_artists", 28),
+    ("album.svg", "stats_albums", 28),
+    ("layout-grid.svg", "layout_grid", 34),
+    ("layout-list.svg", "layout_list", 34),
 ]
 
 # Main menu and section tiles, which keep their own colours and are therefore
@@ -429,6 +448,13 @@ ICONS = [
 # weight in the binary and nothing else.
 MAIN_MENU_ICON_SIZE = 128
 SECTION_ICON_SIZE = 112
+# The SoundCloud, Subsonic, Radio and Qobuz home cards are the same size and
+# draw their picture at this size, so both their artwork and the flat themes'
+# glyphs are rendered at it rather than scaled at run time. The glyphs are a
+# little smaller than the artwork: a white line drawing of the same box reads
+# heavier than the shaded card behind it.
+HOME_TILE_SIZE = 48
+HOME_TILE_GLYPH_SIZE = 40
 
 COLOR_ICONS = [
     # The quality badges under a track's title. Here rather than above because
@@ -470,6 +496,57 @@ COLOR_ICONS = [
     ("qobuz.png", "menu_qobuz", SECTION_ICON_SIZE),
     ("radio.png", "menu_radio", SECTION_ICON_SIZE),
     ("podcast.png", "menu_podcast", SECTION_ICON_SIZE),
+    # SoundCloud joins the Streaming grid at the same size as its neighbours.
+    ("soundcloud.png", "menu_soundcloud", SECTION_ICON_SIZE),
+    # The same four glyphs the SoundCloud home cards draw, rendered at the size
+    # those cards use so the flat themes show them unscaled instead of blowing
+    # a 32 px icon up by half again.
+    ("heart.svg", "sc_likes_glyph", HOME_TILE_GLYPH_SIZE),
+    ("repeat.svg", "sc_reposts_glyph", HOME_TILE_GLYPH_SIZE),
+    ("files-playlist.svg", "sc_playlists_glyph", HOME_TILE_GLYPH_SIZE),
+    ("music-settings.svg", "sc_account_glyph", HOME_TILE_GLYPH_SIZE),
+    # The same four Subsonic tiles in the flat themes, whose cards put the
+    # glyph on its own rather than inside an illustration.
+    ("music-settings.svg", "sub_server_glyph", HOME_TILE_GLYPH_SIZE),
+    ("wifi-high.svg", "sub_test_glyph", HOME_TILE_GLYPH_SIZE),
+    ("folder.svg", "sub_folders_glyph", HOME_TILE_GLYPH_SIZE),
+    ("artist.svg", "sub_artists_glyph", HOME_TILE_GLYPH_SIZE),
+    # The Radio home page's four tiles, same treatment: the flat themes draw the
+    # glyph itself, at the size the card gives it.
+    ("globe.svg", "radio_language_glyph", HOME_TILE_GLYPH_SIZE),
+    ("flag.svg", "radio_country_glyph", HOME_TILE_GLYPH_SIZE),
+    ("music-note.svg", "radio_genre_glyph", HOME_TILE_GLYPH_SIZE),
+    ("heart-outline.svg", "radio_flylo_glyph", HOME_TILE_GLYPH_SIZE),
+    # The Qobuz home page's four cards: the same treatment the pages above
+    # give theirs, one glyph per destination.
+    ("heart-outline.svg", "qobuz_favourites_glyph", HOME_TILE_GLYPH_SIZE),
+    ("album.svg", "qobuz_albums_glyph", HOME_TILE_GLYPH_SIZE),
+    ("files-playlist.svg", "qobuz_playlists_glyph", HOME_TILE_GLYPH_SIZE),
+    ("music-note.svg", "qobuz_genres_glyph", HOME_TILE_GLYPH_SIZE),
+    # The four tiles on the SoundCloud home page. Emitted at the size those
+    # cards draw them, so the player never has to resample the artwork.
+    ("sc-likes.png", "menu_sc_likes", HOME_TILE_SIZE),
+    ("sc-reposts.png", "menu_sc_reposts", HOME_TILE_SIZE),
+    ("sc-playlists.png", "menu_sc_playlists", HOME_TILE_SIZE),
+    ("sc-account.png", "menu_sc_account", HOME_TILE_SIZE),
+    # The four tiles on the Subsonic home page, drawn by the same card recipe
+    # and rendered at the size those cards draw them.
+    ("sub-server.png", "menu_sub_server", HOME_TILE_SIZE),
+    ("sub-test.png", "menu_sub_test", HOME_TILE_SIZE),
+    ("sub-folders.png", "menu_sub_folders", HOME_TILE_SIZE),
+    ("sub-artists.png", "menu_sub_artists", HOME_TILE_SIZE),
+    # The four tiles on the Radio home page: Language, Country, Genre and
+    # Flylo's favs, drawn by the same card recipe.
+    ("radio-language.png", "menu_radio_language", HOME_TILE_SIZE),
+    ("radio-country.png", "menu_radio_country", HOME_TILE_SIZE),
+    ("radio-genre.png", "menu_radio_genre", HOME_TILE_SIZE),
+    ("radio-flylo.png", "menu_radio_flylo", HOME_TILE_SIZE),
+    # The four tiles on the Qobuz home page: the favourites, the account's own
+    # playlists, and the genre picker that leads to the new releases.
+    ("qobuz-favourites.png", "menu_qobuz_favourites", HOME_TILE_SIZE),
+    ("qobuz-albums.png", "menu_qobuz_albums", HOME_TILE_SIZE),
+    ("qobuz-playlists.png", "menu_qobuz_playlists", HOME_TILE_SIZE),
+    ("qobuz-genres.png", "menu_qobuz_genres", HOME_TILE_SIZE),
     ("audiobooks.png", "menu_audiobooks", MAIN_MENU_ICON_SIZE),
     ("audiobook-library.png", "menu_audiobook_library", SECTION_ICON_SIZE),
     ("audiobook-series.png", "menu_audiobook_series", SECTION_ICON_SIZE),
@@ -488,7 +565,7 @@ COLOR_ICONS = [
     ("file-explorer.png", "menu_file_explorer", SECTION_ICON_SIZE),
     ("calculator.png", "menu_calculator", SECTION_ICON_SIZE),
     ("notes.png", "menu_notes", SECTION_ICON_SIZE),
-    ("metronome.png", "menu_metronome", SECTION_ICON_SIZE),
+    ("vault.png", "menu_vault", SECTION_ICON_SIZE),
     # The two newest More destinations: their own full-colour art in Dark and
     # Light. The tag editor no longer borrows the File Manager's folder, and
     # the pet no longer arrives as a bare white silhouette.
@@ -518,6 +595,7 @@ def render(svg_path, size):
     (width, height) for the AirPods artwork, which is not square.
     """
     width, height = size if isinstance(size, tuple) else (size, size)
+    cairosvg, Image = _deps()
     png = cairosvg.svg2png(url=svg_path, output_width=width, output_height=height)
     img = Image.open(io.BytesIO(png)).convert("RGBA")
 
@@ -533,13 +611,17 @@ def render_color(path, size):
     """PNG or SVG -> BGRA bytes with the original colours kept.
 
     A side gives a square; an explicit (width, height) also supports artwork
-    whose proportions are not square.
+    whose proportions are not square. A PNG needs neither cairosvg nor its
+    native cairo library, which is what lets --only add menu artwork on a
+    machine that has only Pillow.
     """
     target = size if isinstance(size, tuple) else (size, size)
     if path.lower().endswith(".svg"):
+        cairosvg, Image = _deps()
         png = cairosvg.svg2png(url=path, output_width=target[0], output_height=target[1])
         img = Image.open(io.BytesIO(png)).convert("RGBA")
     else:
+        from PIL import Image
         img = Image.open(path).convert("RGBA")
     if img.size != target:
         img = img.resize(target, Image.LANCZOS)
@@ -560,7 +642,169 @@ def c_array(data, per_line=12):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# The SD icon-set registry (src/gui/shell/iconset.c).
+#
+# Every SVG-sourced descriptor can have its pixels replaced in place by an SD
+# icon set file named <id>.png; the PNG illustrations (menu tiles, cover art,
+# the HiFi badge) keep their own colours and are not part of a set. The block
+# is marked so --registry-only can refresh it without re-rendering bitmaps.
+# ---------------------------------------------------------------------------
+
+REGISTRY_MARK_START = "/* ICONSET-REGISTRY-START"
+REGISTRY_MARK_END = "ICONSET-REGISTRY-END */"
+
+
+def registry_idents():
+    """Identifiers of every icon an SD set may swap (SVG sources only)."""
+    idents = [name for _f, name, _s in ICONS if _f.endswith(".svg")]
+    idents += [name for _f, name, _s in COLOR_ICONS if _f.endswith(".svg")]
+    return idents
+
+
+def registry_c():
+    lines = [
+        REGISTRY_MARK_START,
+        " * SD icon sets (src/gui/shell/iconset.c) replace the pixels behind these",
+        " * descriptors in place: the id is the set folder's <id>.png. SVG artwork",
+        " * only - the PNG illustrations keep their own colours for tiles and covers.",
+        " */",
+        "const iconset_entry_t iconset_entries[] = {",
+    ]
+    for ident in registry_idents():
+        lines.append('    {"%s", &icon_%s},' % (ident, ident))
+    lines += [
+        "};",
+        "",
+        "const int iconset_entry_count = (int)(sizeof(iconset_entries) / "
+        "sizeof(iconset_entries[0]));",
+        "/* " + REGISTRY_MARK_END,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def registry_h():
+    return (
+        REGISTRY_MARK_START
+        + "\n"
+        + " * An SD icon set swaps the pixels behind a built-in descriptor in place;\n"
+        + " * the id is the set file's name (<id>.png in Icons/<set>/).\n"
+        + " */\n"
+        + "typedef struct {\n"
+        + "    const char *id;\n"
+        + "    lv_image_dsc_t *dsc;\n"
+        + "} iconset_entry_t;\n"
+        + "\n"
+        + "extern const iconset_entry_t iconset_entries[];\n"
+        + "extern const int iconset_entry_count;\n"
+        + "/* "
+        + REGISTRY_MARK_END
+        + "\n"
+    )
+
+
+def _rewrite_registry(path, block):
+    text = open(path).read()
+    i = text.find(REGISTRY_MARK_START)
+    if i >= 0:
+        j = text.find(REGISTRY_MARK_END, i)
+        if j < 0:
+            sys.exit("%s: registry END marker without START" % path)
+        j += len(REGISTRY_MARK_END)
+        if text[j:j + 1] == "\n":
+            j += 1
+        text = text[:i] + block + text[j:]
+    else:
+        text = text.rstrip("\n") + "\n\n" + block
+    open(path, "w").write(text)
+
+
+def registry_only():
+    """Refresh only the marked registry blocks; the bitmaps stay as they are."""
+    _rewrite_registry(OUT_C, registry_c())
+    _rewrite_registry(OUT_H, registry_h())
+    print("registry updated in %s and %s (%d entries)"
+          % (OUT_C, OUT_H, len(registry_idents())))
+
+
+def descriptor_c(filename, name, data, w, h):
+    """One icon's C descriptor, in the exact shape a full run emits."""
+    return (
+        "// %s, %dx%d\n"
+        "static const uint8_t icon_%s_data[] = {\n%s\n};\n\n"
+        "lv_image_dsc_t icon_%s = {\n"
+        "\t.header = {\n"
+        "\t\t.magic = LV_IMAGE_HEADER_MAGIC,\n"
+        "\t\t.cf = LV_COLOR_FORMAT_ARGB8888,\n"
+        "\t\t.w = %d,\n"
+        "\t\t.h = %d,\n"
+        "\t\t.stride = %d,\n"
+        "\t},\n"
+        "\t.data_size = sizeof(icon_%s_data),\n"
+        "\t.data = icon_%s_data,\n"
+        "};\n"
+        % (filename, w, h, name, c_array(data), name, w, h, w * 4, name, name)
+    )
+
+
+def insert_only(names):
+    """Adds the named icons to the generated files without rerendering the rest.
+
+    A full run is the right thing when the artwork as a whole changes, but it
+    needs cairosvg and a native cairo for every SVG in the tree. Adding one
+    PNG menu illustration should not depend on that, and rerendering three
+    hundred existing icons with a different rasteriser would bury the one new
+    bitmap in noise. This writes just the new descriptors, ahead of the registry
+    block, and refuses to add a name the header already has.
+    """
+    chosen = [(f, n, sz, True) for f, n, sz in COLOR_ICONS if n in names]
+    chosen += [(f, n, s, False) for f, n, s in ICONS if n in names]
+    if len(chosen) != len(names):
+        missing = sorted(set(names) - {n for _f, n, _s, _c in chosen})
+        sys.exit("no such icon: %s" % ", ".join(missing))
+
+    c_text = open(OUT_C).read()
+    h_text = open(OUT_H).read()
+    for filename, name, size, keep_colour in chosen:
+        if ("icon_%s_data" % name) in c_text or ("icon_%s;" % name) in h_text:
+            sys.exit("icon_%s is already in %s / %s" % (name, OUT_C, OUT_H))
+
+    parts_c = []
+    parts_h = []
+    for filename, name, size, keep_colour in chosen:
+        path = os.path.join(ICON_DIR, filename)
+        if not os.path.exists(path):
+            sys.exit("missing icon: %s" % path)
+        data, w, h = render_color(path, size) if keep_colour else render(path, size)
+        parts_c.append(descriptor_c(filename, name, data, w, h))
+        parts_h.append("extern lv_image_dsc_t icon_%s;" % name)
+
+    mark = "/* ICONSET-REGISTRY-START"
+    at = c_text.find(mark)
+    if at < 0:
+        sys.exit("%s: registry marker not found" % OUT_C)
+    c_text = c_text[:at] + "\n".join(parts_c) + "\n\n" + c_text[at:]
+    at = h_text.find(mark)
+    if at < 0:
+        sys.exit("%s: registry marker not found" % OUT_H)
+    h_text = h_text[:at] + "\n".join(parts_h) + "\n\n" + h_text[at:]
+
+    open(OUT_C, "w").write(c_text)
+    open(OUT_H, "w").write(h_text)
+    print("added %s to %s and %s" % (", ".join(names), OUT_C, OUT_H))
+
+
 def main():
+    if "--registry-only" in sys.argv:
+        registry_only()
+        return
+    if "--only" in sys.argv:
+        at = sys.argv.index("--only")
+        if at + 1 >= len(sys.argv):
+            sys.exit("--only needs a comma-separated list of icon names")
+        insert_only([name for name in sys.argv[at + 1].split(",") if name])
+        return
+
     parts_c = []
     parts_h = []
 
@@ -577,7 +821,7 @@ def main():
         parts_c.append(
             "// %s, %dx%d\n"
             "static const uint8_t icon_%s_data[] = {\n%s\n};\n\n"
-            "const lv_image_dsc_t icon_%s = {\n"
+            "lv_image_dsc_t icon_%s = {\n"
             "\t.header = {\n"
             "\t\t.magic = LV_IMAGE_HEADER_MAGIC,\n"
             "\t\t.cf = LV_COLOR_FORMAT_ARGB8888,\n"
@@ -590,7 +834,7 @@ def main():
             "};\n"
             % (filename, w, h, name, c_array(data), name, w, h, w * 4, name, name)
         )
-        parts_h.append("extern const lv_image_dsc_t icon_%s;" % name)
+        parts_h.append("extern lv_image_dsc_t icon_%s;" % name)
 
     header = (
         "/*\n"
@@ -605,13 +849,17 @@ def main():
         f.write(header)
         f.write('#include "icons.h"\n\n#include <stdint.h>\n\n')
         f.write("\n".join(parts_c))
+        f.write("\n\n")
+        f.write(registry_c())
 
     with open(OUT_H, "w") as f:
         f.write(header)
         f.write("#ifndef ICONS_H\n#define ICONS_H\n\n")
         f.write('#include "lvgl/lvgl.h"\n\n')
         f.write("\n".join(parts_h))
-        f.write("\n\n#endif // ICONS_H\n")
+        f.write("\n\n")
+        f.write(registry_h())
+        f.write("\n#endif // ICONS_H\n")
 
     print("wrote %s and %s" % (OUT_C, OUT_H))
 

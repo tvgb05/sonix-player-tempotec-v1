@@ -8,6 +8,7 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/bluetooth/btaudio.h"
+#include "src/gui/bluetooth/btreceiversession.h"
 #include "src/gui/bluetooth/btreceiverpage.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/gui.h"
@@ -331,22 +332,22 @@ static void show_device_menu(lv_obj_t *anchor, bool connected, bool audio_connec
 	int count = 0;
 
 	if (audio_connected) {
-		items[count++] = (popover_item_t){"disconnect", disconnect_action, NULL, false};
+		items[count++] = (popover_item_t){"disconnect", disconnect_action, NULL, false, false};
 	} else if (connected) {
 		// The ACL link can remain up after A2DP has gone. Let the user request
 		// the audio profile again without cycling the whole Bluetooth radio.
-		items[count++] = (popover_item_t){"connect", connect_action, NULL, false};
-		items[count++] = (popover_item_t){"disconnect", disconnect_action, NULL, false};
+		items[count++] = (popover_item_t){"connect", connect_action, NULL, false, false};
+		items[count++] = (popover_item_t){"disconnect", disconnect_action, NULL, false, false};
 	} else {
-		items[count++] = (popover_item_t){"connect", connect_action, NULL, false};
+		items[count++] = (popover_item_t){"connect", connect_action, NULL, false, false};
 	}
 
-	items[count++] = (popover_item_t){"bt_rename_device", rename_action, NULL, false};
+	items[count++] = (popover_item_t){"bt_rename_device", rename_action, NULL, false, false};
 	char alias[BT_NAME_MAX];
 	if (bluetooth_get_device_alias(menu_mac, alias, sizeof(alias))) {
-		items[count++] = (popover_item_t){"bt_restore_device_name", restore_name_action, NULL, false};
+		items[count++] = (popover_item_t){"bt_restore_device_name", restore_name_action, NULL, false, false};
 	}
-	items[count++] = (popover_item_t){"bt_forget", forget_action, NULL, false};
+	items[count++] = (popover_item_t){"bt_forget", forget_action, NULL, false, false};
 	popover_show(anchor, items, count);
 }
 
@@ -623,6 +624,15 @@ static void switch_changed_cb(lv_event_t *e) {
 	if (on && !bluetooth_available()) {
 		lv_obj_remove_state(bt_switch, LV_STATE_CHECKED);
 		gui_notify_popup("bt_bluetooth_not_available");
+		return;
+	}
+	// A background receiver keeps the sink up even though its page is not on
+	// screen. Turning the radio off here would cut a stream the user cannot see
+	// from this page; stop it from the receiver's card first, as the control
+	// centre already requires.
+	if (!on && btreceiversession_in_use()) {
+		lv_obj_remove_state(bt_switch, LV_STATE_CHECKED);
+		gui_notify_popup("btreceiver_radios_held");
 		return;
 	}
 

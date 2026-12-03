@@ -9,10 +9,13 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/pet/peticon.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/glassicons.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/streaming/jellyfin_icon.h"
+#include "src/gui/streaming/soundcloud_icon.h"
 #include "src/system/core/lang.h"
 
 #define GRID_GAP 14
@@ -30,7 +33,7 @@ static int grid_gap(void) { return compact_grid() ? 6 : GRID_GAP; }
 // and translation key that are needed to restore Dark/Light or apply Tokyo
 // Night later. V1 has six tiles per page; the extra slots cover optional
 // builds without allocating per-tile theme objects.
-#define GRIDPAGE_THEME_PAGE_MAX 12
+#define GRIDPAGE_THEME_PAGE_MAX 16
 #define GRIDPAGE_THEME_TILE_MAX 16
 typedef struct {
 	lv_obj_t *grid;
@@ -127,6 +130,26 @@ void gridpage_set_tile_icon_style(lv_obj_t *grid, int index, const lv_image_dsc_
 		return;
 	}
 
+	// A selected SD image has its own pixels and colours, not a tintable mask.
+	// Draw it directly, including under Liquid Glass, instead of baking a badge.
+	if (theme_icon_has_art(source)) {
+		recolor = false;
+	}
+
+	// Liquid Glass dresses every tinted menu glyph as an iOS-style app badge:
+	// a coloured squircle with the white glyph baked in. The badge is a single
+	// ARGB8888 picture, so it needs no recolour and no decorative halo, and it
+	// drops into the same image object without touching the tile's layout.
+	if (recolor && theme_is_liquid_glass()) {
+		int badge_size = icon_size > 0 ? icon_size : LV_MAX((int)source->header.w, (int)source->header.h);
+		const lv_image_dsc_t *badge = glass_icon_badge(source, badge_size, color);
+		if (badge && badge != source) {
+			source = badge;
+			recolor = false;
+			glow = false;
+		}
+	}
+
 	lv_obj_t *halo = NULL;
 	if (tile_has_icon_halo(tile)) {
 		halo = lv_obj_get_child(tile, 0);
@@ -205,6 +228,47 @@ void gridpage_set_tile_icon_style(lv_obj_t *grid, int index, const lv_image_dsc_
 	lv_obj_align_to(halo, icon, LV_ALIGN_CENTER, 0, 0);
 }
 
+// Rescales a tile's picture without touching what the picture is or how it is
+// tinted. A page whose tiles are taller than a menu row's uses this to give the
+// larger card a larger illustration than the compact default.
+void gridpage_set_tile_icon_size(lv_obj_t *grid, int index, int icon_size) {
+	if (!grid || icon_size <= 0 || index < 0 || index >= (int)lv_obj_get_child_count(grid)) {
+		return;
+	}
+	lv_obj_t *tile = lv_obj_get_child(grid, index);
+	lv_obj_t *icon = tile ? tile_icon_object(tile) : NULL;
+	if (!icon) {
+		return;
+	}
+	const lv_image_dsc_t *source = lv_image_get_src(icon);
+	if (!source) {
+		return;
+	}
+	// A Liquid Glass app badge is re-rendered at the requested size rather than
+	// upscaled, so a SoundCloud/Jellyfin card's larger picture stays crisp.
+	if (theme_is_liquid_glass()) {
+		const lv_image_dsc_t *bigger = glass_icon_badge_resized(source, icon_size);
+		if (bigger) {
+			source = bigger;
+			lv_image_set_src(icon, bigger);
+		}
+	}
+	int source_w = (int)source->header.w;
+	int source_h = (int)source->header.h;
+	int max_side = LV_MAX(source_w, source_h);
+	if (max_side <= 0) {
+		return;
+	}
+	lv_obj_set_size(icon, LV_MAX(1, source_w * icon_size / max_side), LV_MAX(1, source_h * icon_size / max_side));
+	lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CENTER);
+	lv_image_set_scale(icon, (uint32_t)(LV_SCALE_NONE * icon_size / max_side));
+
+	lv_obj_update_layout(tile);
+	if (tile_has_icon_halo(tile)) {
+		lv_obj_align_to(lv_obj_get_child(tile, 0), icon, LV_ALIGN_CENTER, 0, 0);
+	}
+}
+
 static bool gridpage_tokyo_icon(const char *label, const lv_image_dsc_t **icon, theme_semantic_t *tone) {
 	// Function-matched monochrome icons: the bitmap menu illustrations remain
 	// untouched in Dark/Light, while Tokyo Night uses the existing compact
@@ -238,7 +302,23 @@ static bool gridpage_tokyo_icon(const char *label, const lv_image_dsc_t **icon, 
 		{"dlna", &icon_dlna_quick, THEME_SEMANTIC_BLUE},
 		{"tidal", &icon_tidal_mark, THEME_SEMANTIC_CYAN},
 		{"qobuz", &icon_qobuz_mark, THEME_SEMANTIC_PURPLE},
+		{"soundcloud", &icon_soundcloud_mark, THEME_SEMANTIC_AMBER},
+		// The SoundCloud home cards draw these at 64 px, so they use the 64 px
+		// renderings rather than the 32 px menu-row ones scaled up.
+		{"soundcloud_likes", &icon_sc_likes_glyph, THEME_SEMANTIC_RED},
+		{"soundcloud_reposts", &icon_sc_reposts_glyph, THEME_SEMANTIC_GREEN},
+		{"soundcloud_playlists", &icon_sc_playlists_glyph, THEME_SEMANTIC_PURPLE},
+		{"soundcloud_account_settings", &icon_sc_account_glyph, THEME_SEMANTIC_BLUE},
 		{"subsonic", &icon_music_note, THEME_SEMANTIC_BLUE},
+		{"jellyfin", &icon_jellyfin_mark, THEME_SEMANTIC_PURPLE},
+		{"jellyfin_folders", &icon_sub_folders_glyph, THEME_SEMANTIC_CYAN},
+		{"jellyfin_playlists", &icon_qobuz_playlists_glyph, THEME_SEMANTIC_PURPLE},
+		{"jellyfin_artists", &icon_sub_artists_glyph, THEME_SEMANTIC_GREEN},
+		{"jellyfin_albums", &icon_qobuz_albums_glyph, THEME_SEMANTIC_BLUE},
+		{"jellyfin_genres", &icon_qobuz_genres_glyph, THEME_SEMANTIC_AMBER},
+		{"jellyfin_favorites", &icon_qobuz_favourites_glyph, THEME_SEMANTIC_RED},
+		{"jellyfin_saved", &icon_podcast_downloaded, THEME_SEMANTIC_GREEN},
+		{"jellyfin_server_settings", &icon_sub_server_glyph, THEME_SEMANTIC_BLUE},
 		{"radio", &icon_radio_player, THEME_SEMANTIC_PURPLE},
 		{"podcasts", &icon_podcast_list, THEME_SEMANTIC_CYAN},
 		{"audiobook_library", &icon_book_headphones, THEME_SEMANTIC_AMBER},
@@ -256,6 +336,7 @@ static bool gridpage_tokyo_icon(const char *label, const lv_image_dsc_t **icon, 
 		{"dino", &icon_game_dino, THEME_SEMANTIC_AMBER},
 		{"calculator", &icon_calculator, THEME_SEMANTIC_CYAN},
 		{"notes", &icon_notes, THEME_SEMANTIC_PURPLE},
+		{"vault", &icon_keylock_quick, THEME_SEMANTIC_AMBER},
 		{"pet", &icon_pet, THEME_SEMANTIC_PURPLE},
 	};
 
@@ -272,31 +353,54 @@ static bool gridpage_tokyo_icon(const char *label, const lv_image_dsc_t **icon, 
 	return false;
 }
 
+// Dark and Light give Jellyfin the same stacked-card artwork its Streaming
+// and home-grid siblings wear. Custom in its default layout keeps flat icons.
+static void gridpage_classic_icon(const char *label, const lv_image_dsc_t **icon) {
+	theme_kind_t kind = theme_get_kind();
+	if (kind != THEME_KIND_DARK && kind != THEME_KIND_LIGHT) {
+		return;
+	}
+	if (!label || !icon) {
+		return;
+	}
+	if (strcmp(label, "jellyfin") == 0) {
+		*icon = &icon_jellyfin_menu_card;
+	} else if (strcmp(label, "jellyfin_saved") == 0) {
+		*icon = &icon_jellyfin_saved_card;
+	}
+}
+
 static void gridpage_apply_theme_page(gridpage_theme_page_t *page) {
 	if (!page || !page->grid) {
 		return;
 	}
 
-	bool tokyo = theme_uses_function_glyphs();
+	bool glyphs = theme_uses_function_glyphs();
+	bool tokyo = theme_uses_compact_layout();
 	bool horizontal = tokyo && compact_grid();
 	for (int i = 0; i < page->count; i++) {
 		const lv_image_dsc_t *icon = page->normal_icons[i];
 		theme_semantic_t tone = THEME_SEMANTIC_BLUE;
-		if (tokyo) {
+		if (glyphs) {
 			gridpage_tokyo_icon(page->labels[i], &icon, &tone);
+		} else {
+			gridpage_classic_icon(page->labels[i], &icon);
 		}
-		gridpage_set_tile_icon_style(page->grid, i, icon, tokyo ? (compact_grid() ? 22 : 42) :
-							 compact_grid() ? COMPACT_TILE_ICON_MAX : 0,
-							 tokyo, theme_semantic_color(tone), false);
+		int icon_size = tokyo ? (compact_grid() ? 22 : 42) : (compact_grid() ? COMPACT_TILE_ICON_MAX : 0);
+		// Liquid Glass turns the tinted glyph into an iOS-style app badge inside
+		// gridpage_set_tile_icon_style, so every page gets the same treatment.
+		gridpage_set_tile_icon_style(page->grid, i, icon, icon_size, glyphs, theme_semantic_color(tone), false);
 		gridpage_set_tile_orientation(page->grid, i, horizontal);
 
 		lv_obj_t *tile = lv_obj_get_child(page->grid, i);
 		if (tile) {
 			// Tokyo Night tiles are separated by gaps and fill, not keylines.
 			// Clear both border and focus-outline styles; a zero-opacity line
-			// still reads as a card edge on the V1's small panel.
+			// still reads as a card edge on the V1's small panel. Liquid Glass
+			// keeps its rim through the shared card style's outline, which the
+			// branch below leaves in place.
 			lv_obj_set_style_border_width(tile, 0, 0);
-			if (tokyo) {
+			if (tokyo && !theme_is_liquid_glass()) {
 				lv_obj_set_style_outline_width(tile, 0, 0);
 			} else {
 				lv_obj_remove_local_style_prop(tile, LV_STYLE_OUTLINE_WIDTH, 0);
@@ -308,6 +412,12 @@ static void gridpage_apply_theme_page(gridpage_theme_page_t *page) {
 static void gridpage_refresh_theme(void) {
 	for (int i = 0; i < theme_page_count; i++) {
 		gridpage_apply_theme_page(&theme_pages[i]);
+	}
+	// Every page has just been handed its plain glyphs back when the theme is
+	// no longer Liquid Glass, so the cached app badges are no longer drawn and
+	// can be freed together. While glass is active they stay cached.
+	if (!theme_is_liquid_glass()) {
+		glass_icons_clear();
 	}
 }
 
@@ -381,6 +491,19 @@ void gridpage_set_tile_orientation(lv_obj_t *grid, int index, bool horizontal) {
 	lv_obj_update_layout(tile);
 	if (tile_has_icon_halo(tile)) {
 		lv_obj_align_to(lv_obj_get_child(tile, 0), icon, LV_ALIGN_CENTER, 0, 0);
+	}
+}
+
+// A caption that is not a tag: an account name, say. The tile keeps the label
+// it was built with for the theme mapping, so a Tokyo Night refresh still finds
+// the right glyph after the text was replaced.
+void gridpage_set_tile_caption(lv_obj_t *grid, int index, const char *text) {
+	if (!grid || !text || index < 0 || index >= (int)lv_obj_get_child_count(grid)) {
+		return;
+	}
+	lv_obj_t *label = tile_label_object(lv_obj_get_child(grid, index));
+	if (label) {
+		lv_label_set_text(label, tr(text));
 	}
 }
 

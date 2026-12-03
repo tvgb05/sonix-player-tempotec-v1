@@ -35,6 +35,9 @@ typedef enum {
 
 usb_mode_t usb_get_mode(void);
 void usb_set_mode(usb_mode_t mode);
+void usb_apply_boot_mode(void);
+bool usb_mode_switching(void);
+unsigned usb_mode_serial(void);
 
 // Manual trigger for mass storage export and restore
 bool usb_storage_export_manual(void);

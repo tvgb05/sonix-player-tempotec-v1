@@ -38,9 +38,12 @@ bool bluetooth_receiver_track(bt_track_t *out) {
 // The receiver's session, as the control centre sees it: whether the user is in
 // it, which page it was asked to wait behind, and how often it was ended.
 static bool session_in_use;
+static bool background_on;
 static lv_obj_t *session_held_for;
 static int session_ends;
+lv_obj_t *btreceiverpage_screen;
 bool btreceiversession_in_use(void) { return session_in_use; }
+bool btreceiversession_background(void) { return background_on; }
 void btreceiversession_hold_for(lv_obj_t *screen) { session_held_for = screen; }
 void btreceiversession_end(void) {
 	session_ends++;
@@ -70,6 +73,17 @@ static void (*confirm_ok)(void *);
 static void *confirm_ok_user;
 static void (*confirm_cancel)(void *);
 static void *confirm_cancel_user;
+void confirm_show(const char *title, const char *message, const char *ok_label, void (*on_ok)(void *user),
+				  void *user) {
+	(void)message;
+	(void)ok_label;
+	confirm_calls++;
+	confirm_title_seen = title;
+	confirm_ok = on_ok;
+	confirm_ok_user = user;
+	confirm_cancel = NULL;
+	confirm_cancel_user = NULL;
+}
 void confirm_show_with_cancel(const char *title, const char *message, const char *ok_label, void (*on_ok)(void *user),
 							  void *user, const char *cancel_label, void (*on_cancel)(void *user), void *cancel_user) {
 	(void)message;
@@ -123,13 +137,46 @@ lv_style_t theme_style_icon;
 static const uint8_t icon_pixels[32 * 32 * 4];
 #define TEST_ICON { .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888, \
 	.w = 32, .h = 32, .stride = 32 * 4 }, .data_size = sizeof(icon_pixels), .data = icon_pixels }
-const lv_image_dsc_t icon_sun = TEST_ICON;
-const lv_image_dsc_t icon_volume_mute = TEST_ICON;
-const lv_image_dsc_t icon_volume_low = TEST_ICON;
-const lv_image_dsc_t icon_volume_high = TEST_ICON;
+lv_image_dsc_t icon_sun = TEST_ICON;
+lv_image_dsc_t icon_volume_mute = TEST_ICON;
+lv_image_dsc_t icon_volume_low = TEST_ICON;
+lv_image_dsc_t icon_volume_high = TEST_ICON;
+static const uint8_t profile_icon_pixels[46 * 46 * 4];
+static const lv_image_dsc_t profile_test_icon = {
+	.header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888,
+				.w = 46, .h = 46, .stride = 46 * 4 },
+	.data_size = sizeof(profile_icon_pixels), .data = profile_icon_pixels
+};
 
 // LVGL's configured default font; no widgets are created in this suite.
 lv_font_t font_ui_14;
+
+// Soundfield's width rail uses the real page's arithmetic bounds, with the
+// module state kept here instead of in the audio chain.
+static int test_sf_width = SOUNDFIELD_WIDTH_DEFAULT;
+static bool test_sf_enabled = true;
+static int sf_writes, sf_enable_writes;
+bool soundfield_get_enabled(void) { return test_sf_enabled; }
+void soundfield_set_enabled(bool on) {
+	test_sf_enabled = on;
+	sf_enable_writes++;
+}
+int soundfield_get_width(void) { return test_sf_width; }
+void soundfield_set_width(int hundredths) {
+	if (hundredths < SOUNDFIELD_WIDTH_MIN) hundredths = SOUNDFIELD_WIDTH_MIN;
+	if (hundredths > SOUNDFIELD_WIDTH_MAX) hundredths = SOUNDFIELD_WIDTH_MAX;
+	test_sf_width = (hundredths / SOUNDFIELD_WIDTH_STEP) * SOUNDFIELD_WIDTH_STEP;
+	sf_writes++;
+}
+// Production's Soundfield glyph is drawn at 46 px while the sun and speaker
+// are 30 px; the test keeps that difference so a wider cell or a larger drawn
+// glyph cannot pass silently.
+static const uint8_t sf_icon_pixels[46 * 46 * 4];
+lv_image_dsc_t icon_soundfield_quick = {
+	.header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888,
+				.w = 46, .h = 46, .stride = 46 * 4 },
+	.data_size = sizeof(sf_icon_pixels), .data = sf_icon_pixels
+};
 
 static void reset_layout(void) {
 	order_loaded = false;
@@ -142,6 +189,15 @@ static bool contains(const uint8_t *list, int n, quickpanel_button_t button) {
 		if (list[i] == button) { return true; }
 	}
 	return false;
+}
+// How wide the glyph actually draws, not just the size of its source bitmap.
+static int rail_drawn_width(lv_obj_t *icon) {
+	return (int)((long)lv_image_get_scale(icon) * lv_image_get_src_width(icon) / LV_SCALE_NONE);
+}
+static void check_rail_icon_pair(lv_obj_t *a, lv_obj_t *b) {
+	assert(lv_obj_get_width(a) == lv_obj_get_width(b));
+	assert(lv_obj_get_height(a) == lv_obj_get_height(b));
+	assert(abs(rail_drawn_width(a) - rail_drawn_width(b)) <= 1);
 }
 static void check_partition(void) {
 	bool seen[QP_BTN_COUNT] = {false};
@@ -235,6 +291,12 @@ static void test_level_rows(const char *path) {
 	assert(lv_obj_get_height(level_row) == 40 && lv_obj_get_height(volume_row) == 40);
 	assert(lv_obj_get_height(pages_view) >= 2 * circle_button_size + circle_button_gap);
 	assert(lv_obj_get_height(np_card) >= 44 + 2 * card_padding && lv_obj_get_height(np_transport) == 44);
+	// The sun's rays start closer to the edge of their bitmap than the
+	// speaker does, so paired rails inset it to keep the same gap to each
+	// slider. The volume glyph is left where it has always been.
+	assert(lv_image_get_offset_x(level_icon) == 0 && lv_image_get_offset_y(level_icon) == 1);
+	assert(lv_image_get_offset_x(volume_icon) == 0 && lv_image_get_offset_y(volume_icon) == 0);
+	check_rail_icon_pair(level_icon, volume_icon);
 	lv_area_t a, b, card, np;
 	lv_obj_get_coords(level_row, &a); lv_obj_get_coords(volume_row, &b);
 	lv_obj_get_coords(controls_card, &card); lv_obj_get_coords(np_card, &np);
@@ -292,9 +354,111 @@ static void test_level_rows(const char *path) {
 	lv_obj_update_layout(screen);
 	assert(level_is_volume && lv_obj_is_hidden(volume_row));
 	assert(!lv_obj_is_hidden(np_title) && !lv_obj_is_hidden(np_artist));
+	// The paired-only inset is removed when the second rail goes away.
+	assert(lv_image_get_offset_x(level_icon) == 0 && lv_image_get_offset_y(level_icon) == 0);
 	assert(lv_obj_get_height(pages_view) == normal_page_h);
 	assert(lv_obj_get_height(np_card) == np_card_h_rest - dots_room);
 	assert(lv_obj_get_height(np_transport) == 52);
+	// The single rail can also drive Soundfield width, on the full page's
+	// 0.05 steps. Its glyph follows the choice, the first use switches the
+	// module on, and no brightness/volume write leaks out of the rail.
+	config_set("quickpanel", "level_target", ""); // old players: the volume switch answers
+	assert(quickpanel_level_target() == QP_LEVEL_VOLUME);
+	quickpanel_set_level_target(QP_LEVEL_SOUNDFIELD);
+	level_sync();
+	assert(level_mode() == QP_LEVEL_SOUNDFIELD && !level_is_volume);
+	assert(lv_slider_get_min_value(level_slider) == 0 && lv_slider_get_max_value(level_slider) == 40);
+	assert(lv_slider_get_value(level_slider) == SOUNDFIELD_WIDTH_DEFAULT / SOUNDFIELD_WIDTH_STEP);
+	assert(lv_image_get_src(level_icon) == &icon_soundfield_quick);
+	check_rail_icon_pair(level_icon, volume_icon);
+	test_sf_enabled = false;
+	int writes_before = brightness_writes + volume_writes;
+	lv_slider_set_value(level_slider, 33, LV_ANIM_OFF);
+	lv_obj_send_event(level_slider, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(test_sf_width == 165 && test_sf_enabled && sf_writes == 1 && sf_enable_writes == 1);
+	assert(brightness_writes + volume_writes == writes_before);
+	lv_obj_send_event(level_slider, LV_EVENT_RELEASED, NULL);
+	assert(brightness_writes + volume_writes == writes_before);
+	test_sf_width = 100; level_follow();
+	assert(lv_slider_get_value(level_slider) == 20);
+	// Both rails, or a plugin switched off, put the first rail back on
+	// brightness without losing the saved Soundfield choice.
+	quickpanel_set_both_sliders(true);
+	assert(level_mode() == QP_LEVEL_BRIGHTNESS);
+	assert(lv_image_get_offset_x(level_icon) == 0 && lv_image_get_offset_y(level_icon) == 1);
+	quickpanel_set_both_sliders(false);
+	assert(level_mode() == QP_LEVEL_SOUNDFIELD);
+	config_set_bool("addons", "soundfield", false);
+	level_sync(); assert(level_mode() == QP_LEVEL_BRIGHTNESS);
+	config_set_bool("addons", "soundfield", true);
+	level_sync(); assert(level_mode() == QP_LEVEL_SOUNDFIELD);
+	assert(strcmp(config_get("quickpanel", "level_target", ""), "soundfield") == 0);
+	quickpanel_set_level_target(QP_LEVEL_BRIGHTNESS);
+
+	// Two rails need not be brightness + volume. The same three pills choose
+	// any pair, the saved single-rail choice waits untouched, and each rail
+	// drives and follows its own target rather than a fixed second job.
+	quickpanel_set_both_sliders(true);
+	assert(quickpanel_level_pair() == QP_LEVEL_PAIR_BRIGHTNESS_VOLUME);
+	assert(level_mode() == QP_LEVEL_BRIGHTNESS && level_mode_second() == QP_LEVEL_VOLUME);
+	quickpanel_set_level_pair(QP_LEVEL_PAIR_BRIGHTNESS_SOUNDFIELD);
+	assert(level_mode() == QP_LEVEL_BRIGHTNESS && level_mode_second() == QP_LEVEL_SOUNDFIELD);
+	assert(lv_image_get_src(level_icon) == &icon_sun);
+	assert(lv_image_get_src(volume_icon) == &icon_soundfield_quick);
+	check_rail_icon_pair(level_icon, volume_icon);
+	// A wider source bitmap must not push this rail's slider out of line.
+	lv_area_t sf_rail, other_rail;
+	lv_obj_get_coords(volume_slider, &sf_rail);
+	lv_obj_get_coords(level_slider, &other_rail);
+	assert(sf_rail.x1 == other_rail.x1);
+	assert(lv_slider_get_min_value(volume_slider) == 0 && lv_slider_get_max_value(volume_slider) == 40);
+	int before_brightness = brightness_writes, before_volume = volume_writes;
+	sf_writes = 0;
+	lv_slider_set_value(volume_slider, 33, LV_ANIM_OFF);
+	lv_obj_send_event(volume_slider, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(test_sf_width == 165 && sf_writes == 1);
+	assert(brightness_writes == before_brightness && volume_writes == before_volume);
+	lv_obj_send_event(volume_slider, LV_EVENT_RELEASED, NULL);
+	assert(brightness_writes == before_brightness && volume_writes == before_volume);
+	test_sf_width = 100; level_follow();
+	assert(lv_slider_get_value(volume_slider) == 20);
+
+	quickpanel_set_level_pair(QP_LEVEL_PAIR_VOLUME_SOUNDFIELD);
+	assert(level_mode() == QP_LEVEL_VOLUME && level_mode_second() == QP_LEVEL_SOUNDFIELD);
+	assert(lv_slider_get_min_value(level_slider) == 0 && lv_slider_get_max_value(level_slider) == 100);
+	before_volume = volume_writes;
+	lv_slider_set_value(level_slider, 70, LV_ANIM_OFF);
+	lv_obj_send_event(level_slider, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(test_volume == 70 && volume_writes == before_volume + 1);
+	test_volume = 40; level_follow();
+	assert(lv_slider_get_value(level_slider) == 40);
+
+	// A plugin switched off puts each Soundfield pair on the other control in
+	// that slot, and putting it back restores the saved pair.
+	config_set_bool("addons", "soundfield", false);
+	level_sync();
+	assert(level_mode() == QP_LEVEL_VOLUME && level_mode_second() == QP_LEVEL_BRIGHTNESS);
+	assert(lv_image_get_src(volume_icon) == &icon_sun);
+	assert(lv_slider_get_min_value(volume_slider) == 5);
+	config_set_bool("addons", "soundfield", true);
+	level_sync();
+	assert(level_mode_second() == QP_LEVEL_SOUNDFIELD);
+	assert(quickpanel_level_pair() == QP_LEVEL_PAIR_VOLUME_SOUNDFIELD);
+	quickpanel_set_level_pair(QP_LEVEL_PAIR_BRIGHTNESS_SOUNDFIELD);
+	config_set_bool("addons", "soundfield", false);
+	level_sync();
+	assert(level_mode() == QP_LEVEL_BRIGHTNESS && level_mode_second() == QP_LEVEL_VOLUME);
+	config_set_bool("addons", "soundfield", true);
+	quickpanel_set_level_pair(QP_LEVEL_PAIR_VOLUME_SOUNDFIELD);
+
+	assert(config_save()); config_init(path);
+	assert(quickpanel_both_sliders() && quickpanel_level_pair() == QP_LEVEL_PAIR_VOLUME_SOUNDFIELD);
+	quickpanel_set_both_sliders(false);
+	assert(quickpanel_level_target() == QP_LEVEL_BRIGHTNESS);
+	quickpanel_set_both_sliders(true);
+	assert(quickpanel_level_pair() == QP_LEVEL_PAIR_VOLUME_SOUNDFIELD);
+	quickpanel_set_both_sliders(false);
+
 	// DAC mode needs its status text even when the compact transport is gone.
 	dac_active = true; quickpanel_set_both_sliders(true);
 	assert(!lv_obj_is_hidden(np_title) && !lv_obj_is_hidden(np_artist));
@@ -309,6 +473,7 @@ static void test_level_rows(const char *path) {
 	np_title = np_artist = np_transport = page_dots = NULL;
 	for (int i = 0; i < QP_PAGE_COUNT; i++) page_row[i] = NULL;
 	config_set_bool("quickpanel", "volume_slider", false);
+	config_set("quickpanel", "level_target", "");
 }
 
 
@@ -402,17 +567,18 @@ static void test_receiver_card(void) {
 	snprintf(receiver_track.title, sizeof(receiver_track.title), "Song");
 	snprintf(receiver_track.artist, sizeof(receiver_track.artist), "Artist");
 
-	// Hidden and tappable as a local card would leave them: the receiver's card
-	// has to put them right itself.
+	// Hidden and untappable as the DAC's card leaves them: the receiver's card
+	// has to put them right itself. Its two lines stay tappable -- they are the
+	// way back to the page when the receiver is running in the background.
 	lv_obj_set_hidden(np_title, true);
 	lv_obj_set_hidden(np_artist, true);
 	lv_obj_set_hidden(np_transport, false);
-	lv_obj_set_clickable(np_title, true);
-	lv_obj_set_clickable(np_artist, true);
+	lv_obj_set_clickable(np_title, false);
+	lv_obj_set_clickable(np_artist, false);
 	assert(refresh_mode_card());
 	assert(lv_obj_is_hidden(np_transport));
 	assert(!lv_obj_is_hidden(np_title) && !lv_obj_is_hidden(np_artist));
-	assert(!lv_obj_is_clickable(np_title) && !lv_obj_is_clickable(np_artist));
+	assert(lv_obj_is_clickable(np_title) && lv_obj_is_clickable(np_artist));
 	assert(!strcmp(card_title, "Song") && !strcmp(card_line, "Artist · AAC 44.1 kHz"));
 
 	// The transport's buttons are local: they do nothing while the receiver is on.
@@ -473,6 +639,7 @@ static void reset_navigation(void) {
 	session_held_for = NULL;
 	receiver_active = false;
 	session_in_use = false;
+	background_on = false;
 }
 
 // The equaliser's pages are what the sheet is allowed over the receiver for, so
@@ -643,6 +810,83 @@ static void test_leave_receiver_then(void) {
 	lv_display_delete(display);
 }
 
+// A background receiver is reached through its own page, and stopped from the
+// card: neither the long-press menu nor the page-opening paths may cut it off
+// on the way.
+static void test_background_receiver_navigation_and_stop(void) {
+	lv_display_t *display = lv_display_create(240, 320);
+	lv_obj_t *page = lv_obj_create(NULL);
+	lv_obj_t *other = lv_obj_create(NULL);
+	int by_two = 2;
+	btreceiverpage_screen = page;
+	lv_screen_load(other);
+
+	// The receiver's own page is a way back, never a reason to end the mode.
+	reset_navigation();
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	open_page(page);
+	assert(page_switches == 1 && page_switched_to == page);
+	assert(confirm_calls == 0 && session_ends == 0);
+	lv_screen_load(page);
+
+	// Every other page opens straight away: the receiver keeps playing behind it.
+	reset_navigation();
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	open_page(other);
+	assert(page_switches == 1 && page_switched_to == other);
+	assert(confirm_calls == 0 && session_ends == 0 && session_held_for == NULL);
+
+	// The same for an action that has to leave the receiver first (Wi-Fi
+	// transfer, say): the callback runs without a question or a stop.
+	reset_navigation();
+	then_runs = 0;
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	leave_receiver_then(then_cb, &by_two);
+	assert(then_runs == 2 && confirm_calls == 0 && session_ends == 0);
+
+	// Tapping the card goes back to the page. A tap that ended a long press is
+	// consumed by that press, as on the other sheet controls.
+	lv_screen_load(other);
+	reset_navigation();
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	long_press_consumed = true;
+	receiver_card_click_cb(NULL);
+	assert(!long_press_consumed && page_switches == 0);
+	receiver_card_click_cb(NULL);
+	assert(page_switches == 1 && page_switched_to == page && session_ends == 0);
+
+	// Holding the card asks before stopping, and the answer stops the mode.
+	reset_navigation();
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	receiver_card_hold_cb(NULL);
+	assert(confirm_calls == 1 && !strcmp(confirm_title_seen, "btreceiver_stop_confirm"));
+	assert(session_ends == 0 && receiver_active);
+	confirm_ok(confirm_ok_user);
+	assert(session_ends == 1 && !receiver_active && !session_in_use);
+
+	// The radios say what to do instead of offering to cut the stream.
+	reset_navigation();
+	background_on = true;
+	receiver_active = true;
+	session_in_use = true;
+	assert(radios_held_by_receiver());
+	assert(popup_seen != NULL && !strcmp(popup_seen, "btreceiver_stop_from_card"));
+
+	reset_navigation();
+	btreceiverpage_screen = NULL;
+	lv_display_delete(display);
+}
+
 // The receiver is a session for the control centre's purposes whenever the user
 // is in it, and only that makes its card, its radios and its pages what they are.
 static void test_receiver_session(void) {
@@ -668,6 +912,47 @@ static void test_receiver_session(void) {
 	peq_stub = eq_stub = mseb_stub = NULL;
 }
 
+static void test_profile_icon_fits_its_circle(void) {
+	for (int compact = 0; compact <= 1; compact++) {
+		int size = compact ? 44 : CIRCLE_BUTTON_SIZE;
+		qp_compact = compact != 0;
+		circle_button_size = size;
+
+		lv_display_t *display = lv_display_create(compact ? 240 : 480, compact ? 320 : 720);
+		lv_obj_t *screen = lv_obj_create(NULL);
+		lv_screen_load(screen);
+		lv_obj_t *button = lv_obj_create(screen);
+		lv_obj_set_size(button, size, size);
+		lv_obj_center(button);
+		lv_obj_t *icon = lv_image_create(button);
+		lv_image_set_src(icon, &profile_test_icon);
+		place_peq_profile_icon(icon);
+		lv_obj_update_layout(screen);
+
+		lv_area_t button_area, icon_area;
+		lv_obj_get_coords(button, &button_area);
+		lv_obj_get_coords(icon, &icon_area);
+		double button_cy = ((double)button_area.y1 + button_area.y2) / 2.0;
+		double icon_cy = ((double)icon_area.y1 + icon_area.y2) / 2.0;
+		int expected_offset = size / 5;
+		assert(button_cy > icon_cy);
+		assert((int)(button_cy - icon_cy + 0.5) == expected_offset);
+
+		// Check the transformed bitmap's outer corners against the circle, not
+		// just the 46 px source box: LVGL keeps that box unscaled for layout.
+		double half = 46.0 * lv_image_get_scale(icon) / (2.0 * LV_SCALE_NONE);
+		double vertical = half + button_cy - icon_cy;
+		assert(half * half + vertical * vertical <= (size * 0.5) * (size * 0.5));
+
+		lv_display_delete(display);
+	}
+	qp_compact = false;
+	circle_button_size = CIRCLE_BUTTON_SIZE;
+}
+
+// Dialog frost is a no-op here: these suites substitute the theme engine.
+void theme_glass_dialog(lv_obj_t *obj) { (void)obj; }
+
 int main(void) {
 	lv_init();
 	char dir[] = "/tmp/sonix-qp-layout-XXXXXX";
@@ -675,6 +960,7 @@ int main(void) {
 	char path[512];
 	snprintf(path, sizeof(path), "%s/config.ini", dir);
 	config_init(path);
+	test_profile_icon_fits_its_circle();
 	test_quickpanel_mode_gating();
 	test_level_rows(path);
 	test_receiver_card_text();
@@ -684,6 +970,7 @@ int main(void) {
 	test_open_equaliser_pages_over_receiver();
 	test_open_other_pages_over_receiver();
 	test_leave_receiver_then();
+	test_background_receiver_navigation_and_stop();
 
 	// A config that has never carried a layout gets the panel as it ships: the
 	// eight buttons the first page has always had, in their old order, and a

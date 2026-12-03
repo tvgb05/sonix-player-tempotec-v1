@@ -7,7 +7,10 @@
 #include "src/gui/shell/theme.h"
 #include "src/system/core/lang.h"
 
-#define POPOVER_MAX_ITEMS 8
+// The track menu carries ten rows on the delete-track variant, and the card
+// scrolls when they do not fit the panel (see popover_show); the cap only
+// stops an unbounded list from being built.
+#define POPOVER_MAX_ITEMS 12
 #define POPOVER_WIDTH 284
 #define POPOVER_ROW_HEIGHT 62
 #define POPOVER_RADIUS 16
@@ -18,12 +21,23 @@ static lv_obj_t *card;
 
 static popover_item_t items_copy[POPOVER_MAX_ITEMS];
 static int items_count;
+static void (*editor_closed)(void);
+static lv_obj_t *labels[POPOVER_MAX_ITEMS];
 
 void popover_close(void) {
 	if (veil) {
 		lv_obj_set_hidden(veil, true);
 	}
+	void (*closed)(void) = editor_closed;
+	editor_closed = NULL;
+	if (closed) closed();
 }
+
+void popover_set_item_text(int index, const char *text) {
+	if (editor_closed && index >= 0 && index < items_count) lv_label_set_text(labels[index], text);
+}
+
+bool popover_visible(void) { return veil && !lv_obj_is_hidden(veil); }
 
 static void veil_clicked_cb(lv_event_t *e) {
 	(void)e;
@@ -39,7 +53,7 @@ static void item_clicked_cb(lv_event_t *e) {
 	// Close first: the action may well open another page, and the veil must
 	// not linger over it.
 	popover_item_t item = items_copy[index];
-	popover_close();
+	if (!editor_closed) popover_close();
 
 	if (item.action) {
 		item.action(item.user);
@@ -78,9 +92,15 @@ void popover_init(void) {
 }
 
 void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
+	popover_show_editor(anchor, items, count, NULL);
+}
+
+void popover_show_editor(lv_obj_t *anchor, const popover_item_t *items, int count, void (*on_close)(void)) {
 	if (!veil || !items || count <= 0) {
 		return;
 	}
+	if (editor_closed) popover_close();
+	editor_closed = on_close;
 	if (count > POPOVER_MAX_ITEMS) {
 		count = POPOVER_MAX_ITEMS;
 	}
@@ -124,7 +144,7 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 		lv_obj_set_style_pad_hor(row, compact ? 10 : 14, 0);
 		lv_obj_add_event_cb(row, item_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
-		lv_obj_t *label = lv_label_create(row);
+		lv_obj_t *label = labels[i] = lv_label_create(row);
 		lv_label_set_text(label, items[i].verbatim ? items[i].label : tr(items[i].label));
 		lv_obj_add_style(label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(label, &font_ui_24, 0);
@@ -162,8 +182,8 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 	int card_h = lv_obj_get_height(card);
 	int max_card_h = screen_h - 2 * POPOVER_MARGIN;
 	if (card_h > max_card_h) {
-		// Seven regular rows fit on the large panels but not in 320 px. Keep
-		// every action reachable rather than drawing the last rows off-screen.
+		// The full menu does not fit on a 320 px panel. Keep every action
+		// reachable rather than drawing the last rows off-screen.
 		card_h = max_card_h;
 		lv_obj_set_height(card, card_h);
 		lv_obj_set_scrollable(card, true);
@@ -187,6 +207,7 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 
 	lv_obj_set_pos(card, x, y);
 
+	theme_glass_dialog(card); // opaque frost under Liquid Glass, never see-through
 	lv_obj_set_hidden(veil, false);
 	lv_obj_move_foreground(veil);
 }

@@ -5,24 +5,35 @@
 #include "src/system/playback/audiobook.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/decode/growfile.h"
+#include "src/system/library/cue.h"
 #include "src/system/library/library.h"
+#include "src/system/library/listeningstats.h"
 #include "src/system/library/metadata.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/playback/sleeptimer.h"
+#include "src/system/remote/dlna.h"
+#include "src/system/streaming/jellyfincache.h"
 #include "src/system/streaming/podcast.h"
+#include "src/system/streaming/podcastbookmark.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/qobuzcache.h"
+#include "src/system/streaming/soundcloudcache.h"
 #include "src/system/streaming/subsonicstream.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/device/system.h"
 
+#include <dirent.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 // Cache of the currently loaded track's metadata, refreshed whenever a new
 // file is loaded via device_state_play_file(). Only ever touched from the
@@ -140,32 +151,86 @@ static bool remember_enabled(void) { return config_get_int("player", "remember_t
 // position, and a streaming cache file will not exist at the next boot.
 static bool remember_worth_saving(const device_state_t *state) {
 	return !state->live && state->current_file[0] && !qobuzcache_owns(state->current_file) &&
-		   !tidalcache_owns(state->current_file) && !subsonicstream_owns(state->current_file);
+		   !tidalcache_owns(state->current_file) && !soundcloudcache_is_soundcloud_path(state->current_file) &&
+		   !jellyfincache_owns(state->current_file) && !subsonicstream_owns(state->current_file);
 }
 
-// True when the current track was restored paused at boot and has not yet
-// been started in this session.
-static bool restored_uncounted;
+	static void record_current_track_play(void) {
+		if (!current_metadata_file[0] || audiobook_is_playing() || podcastcache_is_episode(current_metadata_file) ||
+			qobuzcache_owns(current_metadata_file) || tidalcache_owns(current_metadata_file) ||
+			soundcloudcache_is_soundcloud_path(current_metadata_file) || jellyfincache_owns(current_metadata_file) ||
+			subsonicstream_owns(current_metadata_file)) {
+			return;
+		}
+		library_record_play(current_metadata_file, current_metadata.title, current_metadata.artist);
 
-static void record_current_track_play(void) {
-	if (!current_metadata_file[0] || audiobook_is_playing() || podcastcache_is_episode(current_metadata_file) ||
-		qobuzcache_owns(current_metadata_file) || tidalcache_owns(current_metadata_file) ||
-		subsonicstream_owns(current_metadata_file)) {
-		return;
+		// The same play for the Stats page. Two stores and not one because the
+		// two answer different questions: Most played wants a single number per
+		// file, forever, and the Stats page wants that number split across the
+		// days it was earned on. Neither can be derived from the other. This one
+		// is banked and written a minute later -- see listeningstats.c -- so a
+		// track started and skipped costs nothing on the card.
+		stats_note_play(current_metadata_file);
 	}
-	library_record_play(current_metadata_file, current_metadata.title, current_metadata.artist);
-}
 
-void device_state_remember_restored(const char *path, double position) {
-	snprintf(remember.file, sizeof(remember.file), "%s", path ? path : "");
-	remember.status = AUDIO_STATUS_PAUSED;
-	remember.pos = position;
-	remember.saved_ms = remember_now_ms();
-	remember.have = true;
-	remember.restore_pos = position;
-	remember.restore_ms = remember.saved_ms;
-	restored_uncounted = path && path[0];
-}
+	static bool current_track_counted = false;
+	static double current_track_listened_secs = 0.0;
+	static double last_poll_progress = 0.0;
+	static char current_track_counted_file[512] = "";
+
+	void device_state_poll(void) {
+		device_state_remember_note();
+
+		device_state_t state;
+		device_state_get(&state);
+
+		if (!state.current_file[0] || state.live) {
+			return;
+		}
+
+		if (strcmp(state.current_file, current_track_counted_file) != 0) {
+			snprintf(current_track_counted_file, sizeof(current_track_counted_file), "%s", state.current_file);
+			current_track_counted = false;
+			current_track_listened_secs = 0.0;
+			last_poll_progress = state.progress_current_secs;
+		}
+
+		if (state.progress_current_secs < last_poll_progress) {
+			if (state.progress_current_secs < 5.0 && current_track_counted) {
+				current_track_counted = false;
+				current_track_listened_secs = 0.0;
+			}
+		}
+
+		if (state.status == AUDIO_STATUS_PLAYING && !device_state_scrub_active(NULL)) {
+			double moved = state.progress_current_secs - last_poll_progress;
+			if (moved > 0.0 && moved < 5.0) {
+				current_track_listened_secs += moved;
+			}
+		}
+		last_poll_progress = state.progress_current_secs;
+
+		if (!current_track_counted && state.progress_total_secs > 0) {
+			double threshold = state.progress_total_secs / 2.0;
+			if (threshold > 240.0) {
+				threshold = 240.0;
+			}
+			if (current_track_listened_secs >= threshold) {
+				current_track_counted = true;
+				record_current_track_play();
+			}
+		}
+	}
+
+	void device_state_remember_restored(const char *path, double position) {
+		snprintf(remember.file, sizeof(remember.file), "%s", path ? path : "");
+		remember.status = AUDIO_STATUS_PAUSED;
+		remember.pos = position;
+		remember.saved_ms = remember_now_ms();
+		remember.have = true;
+		remember.restore_pos = position;
+		remember.restore_ms = remember.saved_ms;
+	}
 
 void device_state_remember_note(void) {
 	if (!remember_enabled()) {
@@ -179,6 +244,10 @@ void device_state_remember_note(void) {
 	if (remember_should_write(&remember, state.current_file, state.status, state.progress_current_secs,
 							  remember_now_ms())) {
 		library_playback_state_save(state.current_file, state.progress_current_secs);
+		// The same checkpoint, per episode: "remember track" keeps one track
+		// for the whole player, which is not what coming back to a podcast
+		// means. No-op outside the podcast folder and with the catcher off.
+		podcastbookmark_note(state.current_file, state.progress_current_secs, state.progress_total_secs);
 	}
 }
 
@@ -194,6 +263,13 @@ static void flush_book_position(const device_state_t *state) {
 }
 
 void device_state_remember_flush(void) {
+	// The listening history first, and outside every switch below: this is the
+	// one function the power menu and the automatic shutdown both call on
+	// their way out, and the minute of playback gathered since the last write
+	// belongs on the card whether or not "remember track" is on. Half a
+	// second of work on a connection that is already open.
+	stats_flush();
+
 	device_state_t state;
 	device_state_get(&state);
 	flush_book_position(&state);
@@ -211,6 +287,7 @@ void device_state_remember_flush(void) {
 	}
 	remember.restore_pos = -1.0;
 	library_playback_state_save(state.current_file, state.progress_current_secs);
+	podcastbookmark_note(state.current_file, state.progress_current_secs, state.progress_total_secs);
 	snprintf(remember.file, sizeof(remember.file), "%s", state.current_file);
 	remember.status = state.status;
 	remember.pos = state.progress_current_secs;
@@ -409,7 +486,8 @@ static void queue_persist(void) {
 		// empty themselves) and the next boot would restore a queue of paths
 		// that no longer exist, mixed in with the user's own tracks. The RAM
 		// bridge's source IDs are transient for the same reason.
-		if (qobuzcache_owns(path) || tidalcache_owns(path) || subsonicstream_owns(path)) {
+		if (qobuzcache_owns(path) || tidalcache_owns(path) || soundcloudcache_is_soundcloud_path(path) ||
+			jellyfincache_owns(path) || subsonicstream_owns(path)) {
 			from_stream = true;
 			break;
 		}
@@ -432,10 +510,16 @@ static void queue_persist(void) {
 	free(list);
 }
 
-void device_state_queue_changed(void) { queue_persist(); }
+static void apply_track_normalization(const char *filepath, const song_metadata_t *meta);
 
-// Four streaming preparations: Qobuz, Tidal, podcasts and Subsonic.
-#define PREPARE_CB_MAX 4
+void device_state_queue_changed(void) {
+	queue_persist();
+	apply_track_normalization(current_metadata_file, &current_metadata);
+	device_state_invalidate_crossfade();
+}
+
+// Streaming preparations: Qobuz, Tidal, podcasts, Subsonic, SoundCloud, Jellyfin.
+#define PREPARE_CB_MAX 8
 static device_state_prepare_cb prepare_cbs[PREPARE_CB_MAX];
 static int prepare_cb_count;
 
@@ -453,8 +537,9 @@ void device_state_add_prepare_cb(device_state_prepare_cb cb) {
 	prepare_cbs[prepare_cb_count++] = cb;
 }
 
-// Defined with the rest of the scrub state further down.
+// Defined further down.
 static void scrub_cancel(void);
+static void reset_xfade_plan(void);
 
 // Where playback was when the storage under it went away: the card pulled out,
 // or the card exported to a computer. Both stop the engine, and from the
@@ -471,6 +556,9 @@ void device_state_note_storage_gone(void) {
 	device_state_get(&state);
 	// The databases on the card close right after this.
 	flush_book_position(&state);
+	// And the podcast's own place: the same checkpoint the ten-second timer
+	// would have written, on the way out while the card is still there.
+	podcastbookmark_note(state.current_file, state.progress_current_secs, state.progress_total_secs);
 	// A second in is not a position worth coming back to, and a live stream has
 	// none at all.
 	if (state.live || !state.current_file[0] || state.progress_current_secs <= 1.0) {
@@ -494,6 +582,156 @@ static void apply_track_speed(void) {
 	}
 }
 
+typedef struct {
+	double power_sum;
+	float max_peak;
+	int count;
+} sc_album_acc_t;
+
+#define SC_ALBUM_TRACK_CAP 256
+
+static bool sc_album_track_cb(const char *name, const char *path, const char *artist, void *user) {
+	(void)name;
+	(void)artist;
+	sc_album_acc_t *acc = user;
+	if (!path || !path[0]) {
+		return true;
+	}
+	song_metadata_t m;
+	metadata_read(path, &m);
+	if (m.has_soundcheck) {
+		acc->power_sum += pow(10.0, -(double)m.soundcheck_gain_db / 10.0);
+		if (m.soundcheck_peak > acc->max_peak) {
+			acc->max_peak = m.soundcheck_peak;
+		}
+		acc->count++;
+	}
+	return acc->count < SC_ALBUM_TRACK_CAP;
+}
+
+static struct {
+	bool valid;
+	char key[576];
+	unsigned queue_rev;
+	bool has_gain;
+	float gain_db;
+	float peak;
+} sc_album_cache;
+
+static bool resolve_soundcheck_album_gain(const char *filepath, const song_metadata_t *meta, float *gain_out,
+										  float *peak_out) {
+	if (!filepath || !filepath[0] || !meta || !meta->has_soundcheck) {
+		return false;
+	}
+
+	char album_val[300] = "";
+	if (!library_track_album_value(filepath, album_val, sizeof(album_val))) {
+		const char *qa = playlist_album();
+		if (qa && qa[0]) {
+			char shown[256];
+			library_album_title(qa, shown, sizeof(shown));
+			if (!meta->album[0] || strcasecmp(shown, meta->album) == 0) {
+				snprintf(album_val, sizeof(album_val), "%s", qa);
+			}
+		}
+	}
+
+	char cache_key[576] = "";
+	unsigned rev = 0;
+	bool use_library = album_val[0] != '\0';
+	if (use_library) {
+		snprintf(cache_key, sizeof(cache_key), "lib:%s", album_val);
+	} else {
+		const char *slash = strrchr(filepath, '/');
+		int dir_len = slash ? (int)(slash - filepath) : 0;
+		rev = playlist_revision();
+		snprintf(cache_key, sizeof(cache_key), "q:%.*s|%s", dir_len, filepath, meta->album);
+	}
+
+	if (sc_album_cache.valid && sc_album_cache.queue_rev == rev && strcmp(sc_album_cache.key, cache_key) == 0) {
+		if (sc_album_cache.has_gain) {
+			*gain_out = sc_album_cache.gain_db;
+			*peak_out = sc_album_cache.peak;
+		}
+		return sc_album_cache.has_gain;
+	}
+
+	sc_album_acc_t acc = {0.0, 0.0f, 0};
+	if (use_library) {
+		library_for_each_ordered(LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, album_val, LIBRARY_ORDER_DEFAULT,
+								 sc_album_track_cb, &acc);
+	}
+	if (acc.count == 0 && !playlist_is_library_backed()) {
+		const char *slash = strrchr(filepath, '/');
+		size_t dir_len = slash ? (size_t)(slash - filepath) : 0;
+		int qcount = playlist_count();
+		if (qcount > SC_ALBUM_TRACK_CAP) {
+			qcount = SC_ALBUM_TRACK_CAP;
+		}
+		for (int i = 0; i < qcount; i++) {
+			char qpath[512];
+			if (!playlist_path_at(i, qpath, sizeof(qpath))) {
+				continue;
+			}
+			if (!playlist_is_custom()) {
+				const char *qslash = strrchr(qpath, '/');
+				size_t qdir_len = qslash ? (size_t)(qslash - qpath) : 0;
+				if (qdir_len != dir_len || (dir_len > 0 && strncmp(qpath, filepath, dir_len) != 0)) {
+					continue;
+				}
+			}
+			song_metadata_t m;
+			metadata_read(qpath, &m);
+			if (meta->album[0] && m.album[0] && strcasecmp(meta->album, m.album) != 0) {
+				continue;
+			}
+			if (m.has_soundcheck) {
+				acc.power_sum += pow(10.0, -(double)m.soundcheck_gain_db / 10.0);
+				if (m.soundcheck_peak > acc.max_peak) {
+					acc.max_peak = m.soundcheck_peak;
+				}
+				acc.count++;
+			}
+		}
+	}
+
+	sc_album_cache.valid = true;
+	snprintf(sc_album_cache.key, sizeof(sc_album_cache.key), "%s", cache_key);
+	sc_album_cache.queue_rev = rev;
+	if (acc.count > 0 && acc.power_sum > 0.0) {
+		double avg_power = acc.power_sum / (double)acc.count;
+		sc_album_cache.has_gain = true;
+		sc_album_cache.gain_db = (float)(-10.0 * log10(avg_power));
+		sc_album_cache.peak = acc.max_peak;
+		*gain_out = sc_album_cache.gain_db;
+		*peak_out = sc_album_cache.peak;
+		return true;
+	}
+	sc_album_cache.has_gain = false;
+	sc_album_cache.gain_db = 0.0f;
+	sc_album_cache.peak = 0.0f;
+	return false;
+}
+
+static void apply_track_normalization(const char *filepath, const song_metadata_t *meta) {
+	if (soundcheck_mode() == SOUNDCHECK_ADAPTIVE && !playlist_is_shuffled() && playlist_is_album_queue() && meta &&
+		meta->has_soundcheck) {
+		float album_db = 0.0f;
+		float album_peak = 0.0f;
+		bool ok = resolve_soundcheck_album_gain(filepath, meta, &album_db, &album_peak);
+		soundcheck_set_album_gain(ok, album_db, album_peak);
+	} else {
+		soundcheck_set_album_gain(false, 0.0f, 0.0f);
+	}
+	replaygain_load(meta);
+}
+
+void device_state_refresh_normalization(void) {
+	apply_track_normalization(current_metadata_file, &current_metadata);
+	device_state_invalidate_crossfade();
+	device_state_sync_crossfade();
+}
+
 // Loads metadata for `filepath` and starts playback, without touching the
 // folder queue. Shared by fresh selections, queue advances, and replays.
 //
@@ -504,6 +742,7 @@ static void load_and_play_at(const char *filepath, double position) {
 	// the track can change under a held button -- the queue advances on its
 	// own when the outgoing one ends.
 	scrub_cancel();
+	reset_xfade_plan();
 
 	// A file and a stream cannot both have the output. Starting a track ends
 	// the radio outright -- not merely stops it -- because from here on the
@@ -523,8 +762,8 @@ static void load_and_play_at(const char *filepath, double position) {
 	// from it. Every route by which the track can change passes through one of
 	// these calls.
 	audiobook_track_changed(current_metadata_file);
-	// The ReplayGain the tags asked for, worked out once per track.
-	replaygain_load(&current_metadata);
+	// The ReplayGain / Sound Check the tags asked for, worked out once per track.
+	apply_track_normalization(current_metadata_file, &current_metadata);
 	apply_track_speed();
 
 	// The file may not be there yet: with Qobuz and Tidal the queue holds the
@@ -547,17 +786,30 @@ static void load_and_play_at(const char *filepath, double position) {
 	if (strcmp(prepared_path, current_metadata_file) != 0) {
 		metadata_read(current_metadata_file, &current_metadata);
 		audiobook_track_changed(current_metadata_file);
-		replaygain_load(&current_metadata);
+		apply_track_normalization(current_metadata_file, &current_metadata);
 		apply_track_speed();
+	}
+
+	// Where an episode in the podcast folder was left. Below zero means "the
+	// beginning", which for an episode is wherever it was paused last time;
+	// an explicit zero means "from the start", and the old place is forgotten
+	// rather than left to catch the next open. A file that is not a podcast
+	// episode, or a player with the catcher switched off, answers false and
+	// starts where it always did.
+	if (position < 0) {
+		double bookmark = 0.0;
+		if (podcastbookmark_get(current_metadata_file, &bookmark)) {
+			position = bookmark;
+		}
+	} else if (position == 0.0) {
+		podcastbookmark_clear(current_metadata_file);
 	}
 
 	if (position > 0) {
 		audio_play_at(current_metadata_file, position);
 	} else {
 		audio_play(current_metadata_file);
-		record_current_track_play();
 	}
-	restored_uncounted = false;
 
 	// Any track load supersedes the note: it belongs to the one press that
 	// follows the storage coming back.
@@ -580,7 +832,7 @@ static void load_paused(const char *filepath) {
 	}
 	metadata_read(current_metadata_file, &current_metadata);
 	audiobook_track_changed(current_metadata_file);
-	replaygain_load(&current_metadata);
+	apply_track_normalization(current_metadata_file, &current_metadata);
 	apply_track_speed();
 
 	audio_play_paused(current_metadata_file, 0);
@@ -620,8 +872,8 @@ void device_state_restore_file(const char *filepath, double position) {
 	// from it. Every route by which the track can change passes through one of
 	// these calls.
 	audiobook_track_changed(current_metadata_file);
-	// The ReplayGain the tags asked for, worked out once per track.
-	replaygain_load(&current_metadata);
+	// The ReplayGain / Sound Check the tags asked for, worked out once per track.
+	apply_track_normalization(current_metadata_file, &current_metadata);
 	apply_track_speed();
 
 	audio_play_paused(current_metadata_file, position);
@@ -698,13 +950,13 @@ void device_state_restore_index(library_index_t *ix, int start_index, const char
 	current_metadata_file[sizeof(current_metadata_file) - 1] = '\0';
 	metadata_read(current_metadata_file, &current_metadata);
 	audiobook_track_changed(current_metadata_file);
-	replaygain_load(&current_metadata);
 	apply_track_speed();
 
 	// The queue just loaded is the saved one: do not write it straight back.
 	saved_queue_revision = playlist_revision();
 	queue_ever_saved = true;
 	restore_queue_album();
+	apply_track_normalization(current_metadata_file, &current_metadata);
 
 	audio_play_paused(current_metadata_file, position);
 	device_state_remember_restored(current_metadata_file, position);
@@ -753,14 +1005,13 @@ void device_state_restore_list(const char *const *list, int count, int start_ind
 	// from it. Every route by which the track can change passes through one of
 	// these calls.
 	audiobook_track_changed(current_metadata_file);
-	// The ReplayGain the tags asked for, worked out once per track.
-	replaygain_load(&current_metadata);
 	apply_track_speed();
 
 	// The queue just loaded is the saved one: do not write it straight back.
 	saved_queue_revision = playlist_revision();
 	queue_ever_saved = true;
 	restore_queue_album();
+	apply_track_normalization(current_metadata_file, &current_metadata);
 
 	audio_play_paused(current_metadata_file, position);
 	device_state_remember_restored(current_metadata_file, position);
@@ -794,8 +1045,8 @@ void device_state_play_file_at(const char *filepath, double position) {
 	}
 	metadata_read(current_metadata_file, &current_metadata);
 	audiobook_track_changed(current_metadata_file);
-	// The ReplayGain the tags asked for, worked out once per track.
-	replaygain_load(&current_metadata);
+	// The ReplayGain / Sound Check the tags asked for, worked out once per track.
+	apply_track_normalization(current_metadata_file, &current_metadata);
 	apply_track_speed();
 
 	audio_play_at(current_metadata_file, position);
@@ -898,6 +1149,7 @@ void device_state_set_album_chaining(bool on) {
 		config_set_int("player", "album_chaining_random", 0);
 	}
 	config_save();
+	device_state_invalidate_crossfade();
 }
 
 // Whether the record that follows is picked at random instead of being the
@@ -914,6 +1166,7 @@ bool device_state_album_chaining_random(void) { return config_get_int("player", 
 void device_state_set_album_chaining_random(bool on) {
 	config_set_int("player", "album_chaining_random", on ? 1 : 0);
 	config_save();
+	device_state_invalidate_crossfade();
 }
 
 bool device_state_folder_chaining(void) { return config_get_int("player", "folder_chaining", 0) != 0; }
@@ -921,6 +1174,7 @@ bool device_state_folder_chaining(void) { return config_get_int("player", "folde
 void device_state_set_folder_chaining(bool on) {
 	config_set_int("player", "folder_chaining", on ? 1 : 0);
 	config_save();
+	device_state_invalidate_crossfade();
 }
 
 // One pass over the records, keeping both neighbours of the current one. It
@@ -1063,13 +1317,17 @@ static bool play_album_beside(const char *album, bool forward) {
 
 	bool started = false;
 	if (tracks.count > 0) {
-		device_state_play_list((const char *const *)tracks.paths, tracks.count,
-							   forward ? 0 : tracks.count - 1);
+		playlist_load_paths((const char *const *)tracks.paths, tracks.count,
+							forward ? 0 : tracks.count - 1);
 		playlist_set_album(wanted); // so the record beyond that one can follow too
-		char shown[256];
-		library_album_title(wanted, shown, sizeof(shown));
-		fprintf(stderr, "album: %s \"%s\" (%d tracks)\n", forward ? "on to" : "back to", shown, tracks.count);
-		started = true;
+		char path[512];
+		if (playlist_current_path(path, sizeof(path))) {
+			load_and_play(path);
+			char shown[256];
+			library_album_title(wanted, shown, sizeof(shown));
+			fprintf(stderr, "album: %s \"%s\" (%d tracks)\n", forward ? "on to" : "back to", shown, tracks.count);
+			started = true;
+		}
 	}
 
 	for (int i = 0; i < tracks.count; i++) {
@@ -1310,6 +1568,511 @@ bool device_state_prev(char *out_path, size_t out_size) {
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Crossfade next-track staging & seamless handoff commit
+//
+// While Track A plays, `device_state_sync_crossfade()` non-destructively peeks
+// the track that would start on an automatic transition, resolves any cached
+// streaming container name without interrupting Track A's download, computes
+// its ReplayGain Q15 multiplier, and stages it in `audio.c`. When the playback
+// thread completes the overlap and hands off into Track B,
+// `device_state_take_crossfade_handoff()` commits the queue advance, metadata,
+// ReplayGain, speed, play-count and queue persistence on the UI thread without
+// restarting `audio_play()`.
+// ---------------------------------------------------------------------------
+
+typedef enum {
+	XFADE_CHAIN_NONE = 0,
+	XFADE_CHAIN_ALBUM = 1,
+	XFADE_CHAIN_FOLDER = 2,
+} xfade_chain_kind_t;
+
+static struct {
+	bool active;
+	char raw_path[512];
+	char resolved_path[512];
+	int rg_q15;
+	unsigned queue_rev;
+	int queue_idx;
+	playback_mode_t mode;
+	xfade_chain_kind_t chain_kind;
+	char chain_target[512]; // album name or folder path
+} xfade_plan;
+
+static void reset_xfade_plan(void) {
+	memset(&xfade_plan, 0, sizeof(xfade_plan));
+}
+
+void device_state_invalidate_crossfade(void) {
+	reset_xfade_plan();
+	audio_clear_crossfade_next();
+}
+
+// Non-destructively checks whether `raw` is playable right now and writes its
+// resolved file path to `out` (handling Tidal/Qobuz/SoundCloud/Jellyfin/Podcast
+// container differences and Subsonic's spare RAM slot). Never calls
+// `device_state_stop()` or cancels an active stream.
+static bool resolve_ready_for_crossfade(const char *raw, char *out, size_t out_size) {
+	if (!raw || !raw[0] || !out || out_size == 0) {
+		return false;
+	}
+	if (qobuzcache_owns(raw)) {
+		long id = qobuzcache_track_id(raw);
+		if (id <= 0) {
+			return false;
+		}
+		if (qobuzcache_find(id, out, out_size)) {
+			return true;
+		}
+		if (qobuzcache_downloading_id() == id && growfile_is_growing(raw) && access(raw, R_OK) == 0) {
+			snprintf(out, out_size, "%s", raw);
+			return true;
+		}
+		return false;
+	}
+	if (tidalcache_owns(raw)) {
+		long id = tidalcache_track_id(raw);
+		if (id <= 0) {
+			return false;
+		}
+		if (tidalcache_find(id, out, out_size)) {
+			return true;
+		}
+		char dl_path[512];
+		if (tidalcache_downloading_path(id, dl_path, sizeof(dl_path)) && growfile_is_growing(dl_path) &&
+			access(dl_path, R_OK) == 0) {
+			snprintf(out, out_size, "%s", dl_path);
+			return true;
+		}
+		return false;
+	}
+	if (soundcloudcache_is_soundcloud_path(raw)) {
+		long long id = soundcloudcache_track_id_of(raw);
+		if (id <= 0) {
+			return false;
+		}
+		if (soundcloudcache_find_playable(id, out, out_size)) {
+			return true;
+		}
+		if (soundcloudcache_current_id() == id && growfile_is_growing(raw) && access(raw, R_OK) == 0) {
+			snprintf(out, out_size, "%s", raw);
+			return true;
+		}
+		return false;
+	}
+	if (jellyfincache_owns(raw)) {
+		char item_id[96];
+		if (!jellyfincache_item_id_of(raw, item_id, sizeof(item_id))) {
+			return false;
+		}
+		if (jellyfincache_find_playable(item_id, out, out_size)) {
+			return true;
+		}
+		if (growfile_is_growing(raw) && access(raw, R_OK) == 0) {
+			snprintf(out, out_size, "%s", raw);
+			return true;
+		}
+		return false;
+	}
+	if (podcastcache_owns(raw)) {
+		long long ep = podcastcache_episode_id(raw);
+		if (ep <= 0) {
+			return false;
+		}
+		if (podcastcache_find(ep, out, out_size)) {
+			return true;
+		}
+		if (podcastcache_downloading_id() == ep && growfile_is_growing(raw) && access(raw, R_OK) == 0) {
+			snprintf(out, out_size, "%s", raw);
+			return true;
+		}
+		return false;
+	}
+	if (subsonicstream_owns(raw)) {
+		if (!subsonicstream_ready_for_crossfade(raw)) {
+			return false;
+		}
+		snprintf(out, out_size, "%s", raw);
+		return true;
+	}
+
+	char base[512];
+	cue_split_path(raw, base, sizeof(base));
+	if (!base[0] || access(base, R_OK) != 0) {
+		return false;
+	}
+	snprintf(out, out_size, "%s", raw);
+	return true;
+}
+
+static bool peek_chained_album(const char *album, char *album_out, size_t album_size, char *first_track_out,
+							   size_t track_size) {
+	album_walk_t walk = {album, "", "", "", "", false, false, false};
+	library_for_each(LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL, album_walk_cb, &walk);
+
+	album_random_t drawn = {album, 0, ""};
+	if (device_state_album_chaining_random()) {
+		library_for_each(LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL, album_random_cb, &drawn);
+	}
+
+	const char *wanted = NULL;
+	if (drawn.seen > 0 && drawn.name[0]) {
+		wanted = drawn.name;
+	} else if (walk.found_next) {
+		wanted = walk.next;
+	} else if (walk.first[0] && !library_album_same(walk.first, album)) {
+		wanted = walk.first;
+	}
+	if (!wanted || !wanted[0]) {
+		return false;
+	}
+
+	album_tracks_t tracks = {NULL, 0, 0};
+	library_for_each_ordered(LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, wanted, LIBRARY_ORDER_DEFAULT,
+							 album_track_cb, &tracks);
+	bool ok = false;
+	if (tracks.count > 0 && tracks.paths[0] && tracks.paths[0][0]) {
+		snprintf(album_out, album_size, "%s", wanted);
+		snprintf(first_track_out, track_size, "%s", tracks.paths[0]);
+		ok = true;
+	}
+	for (int i = 0; i < tracks.count; i++) {
+		free(tracks.paths[i]);
+	}
+	free(tracks.paths);
+	return ok;
+}
+
+static bool first_track_in_folder(const char *folder, char *track_out, size_t track_size) {
+	// Temporarily inspect the folder without touching the active playlist.
+	// Use playlist_is_playable_file / cue expansion in sorted order by asking a
+	// directory listing, matching playlist_load_folder()'s first entry.
+	DIR *dir = opendir(folder);
+	if (!dir) {
+		return false;
+	}
+	char best[512] = "";
+	bool found = false;
+
+	cue_sheet_t *sheet = malloc(sizeof(*sheet));
+	char (*claimed)[512] = calloc(64, sizeof(*claimed));
+	size_t claims = 0;
+	struct dirent *de;
+	if (sheet && claimed) {
+		while ((de = readdir(dir)) != NULL) {
+			if (de->d_name[0] == '.' || !cue_is_sheet(de->d_name)) {
+				continue;
+			}
+			char sheet_path[512];
+			int sn = snprintf(sheet_path, sizeof(sheet_path), "%s/%s", folder, de->d_name);
+			if (sn < 0 || sn >= (int)sizeof(sheet_path)) {
+				continue;
+			}
+			if (!cue_parse(sheet_path, sheet) || sheet->track_count <= 0) {
+				continue;
+			}
+			for (int t = 0; t < sheet->track_count; t++) {
+				if (claims < 64 && sheet->tracks[t].audio_path[0]) {
+					snprintf(claimed[claims++], sizeof(claimed[0]), "%s", sheet->tracks[t].audio_path);
+				}
+				char virt[512];
+				cue_virtual_path(sheet_path, sheet->tracks[t].number, virt, sizeof(virt));
+				int by_track = 0;
+				bool earlier = !found || (cue_order_tracks(virt, best, &by_track) ? by_track < 0 : strcasecmp(virt, best) < 0);
+				if (earlier) {
+					snprintf(best, sizeof(best), "%s", virt);
+					found = true;
+				}
+			}
+		}
+		rewinddir(dir);
+	}
+
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.' || !playlist_is_playable_file(de->d_name)) {
+			continue;
+		}
+		char full[512];
+		int fn = snprintf(full, sizeof(full), "%s/%s", folder, de->d_name);
+		if (fn < 0 || fn >= (int)sizeof(full)) {
+			continue;
+		}
+		bool skip = false;
+		for (size_t c = 0; c < claims; c++) {
+			if (strcmp(claimed[c], full) == 0) {
+				skip = true;
+				break;
+			}
+		}
+		if (skip) {
+			continue;
+		}
+		if (sheet && cue_wav_has_markers(full) && cue_parse(full, sheet) && sheet->track_count > 0) {
+			char virt[512];
+			cue_virtual_path(full, sheet->tracks[0].number, virt, sizeof(virt));
+			if (!found || strcasecmp(virt, best) < 0) {
+				snprintf(best, sizeof(best), "%s", virt);
+				found = true;
+			}
+			continue;
+		}
+		if (!found || strcasecmp(full, best) < 0) {
+			snprintf(best, sizeof(best), "%s", full);
+			found = true;
+		}
+	}
+	free(claimed);
+	free(sheet);
+	closedir(dir);
+
+	if (found) {
+		snprintf(track_out, track_size, "%s", best);
+	}
+	return found;
+}
+
+static bool peek_chained_folder(const char *file, char *folder_out, size_t folder_size, char *first_track_out,
+								size_t track_size) {
+	const char *root = playlist_card_root();
+	if (!root || !root[0] || !file || !file[0]) {
+		return false;
+	}
+	char folder[512];
+	snprintf(folder, sizeof(folder), "%s", file);
+	char *slash = strrchr(folder, '/');
+	if (!slash) {
+		return false;
+	}
+	*slash = '\0';
+
+	char wanted[512];
+	if (!playlist_next_folder(root, folder, wanted, sizeof(wanted))) {
+		return false;
+	}
+	if (!first_track_in_folder(wanted, first_track_out, track_size)) {
+		return false;
+	}
+	snprintf(folder_out, folder_size, "%s", wanted);
+	return true;
+}
+
+void device_state_sync_crossfade(void) {
+	if (!audio_crossfade_active() || radio_is_active() || dlna_owns_playback() || audiobook_is_playing() ||
+		audio_get_status() != AUDIO_STATUS_PLAYING || !current_metadata_file[0]) {
+		if (xfade_plan.active) {
+			device_state_invalidate_crossfade();
+		}
+		return;
+	}
+	if (podcastcache_is_episode(current_metadata_file)) {
+		// Podcasts use episode skips, optional speed != 1.0, and stop-at-episode-end.
+		if (xfade_plan.active) {
+			device_state_invalidate_crossfade();
+		}
+		return;
+	}
+
+	double cur_secs = 0.0, tot_secs = 0.0;
+	audio_get_progress(&cur_secs, &tot_secs);
+	double lead_window = (double)audio_fade_seconds() + 4.0;
+	if (tot_secs <= 0.0 || (tot_secs - cur_secs) > lead_window) {
+		// Wait until we are within a few seconds of the crossfade window before
+		// resolving streaming slots or reading upcoming metadata.
+		return;
+	}
+
+	playlist_resync_to_current();
+	unsigned rev = playlist_revision();
+	int idx = playlist_current_index();
+	playback_mode_t mode = playlist_get_mode();
+
+	if (xfade_plan.active && xfade_plan.queue_rev == rev && xfade_plan.queue_idx == idx && xfade_plan.mode == mode) {
+		// Keep staging in case a transient open failure cleared audio.c's copy and
+		// a streaming download has since finished, or simply keep it fresh.
+		if (resolve_ready_for_crossfade(xfade_plan.raw_path, xfade_plan.resolved_path,
+										sizeof(xfade_plan.resolved_path))) {
+			audio_stage_crossfade_next(xfade_plan.resolved_path, xfade_plan.rg_q15);
+		}
+		return;
+	}
+
+	char raw_next[512] = "";
+	xfade_chain_kind_t chain_kind = XFADE_CHAIN_NONE;
+	char chain_target[512] = "";
+
+	if (playlist_at_end() && mode != PLAYBACK_MODE_REPEAT_ONE) {
+		const char *album = playlist_album();
+		if (album && album[0] && device_state_album_chaining() &&
+			peek_chained_album(album, chain_target, sizeof(chain_target), raw_next, sizeof(raw_next))) {
+			chain_kind = XFADE_CHAIN_ALBUM;
+		} else if (device_state_folder_chaining() && !playlist_is_custom() &&
+				   peek_chained_folder(current_metadata_file, chain_target, sizeof(chain_target), raw_next,
+									   sizeof(raw_next))) {
+			chain_kind = XFADE_CHAIN_FOLDER;
+		}
+	}
+
+	if (!raw_next[0] && !playlist_peek_crossfade(raw_next, sizeof(raw_next))) {
+		device_state_invalidate_crossfade();
+		return;
+	}
+
+	char resolved[512] = "";
+	if (!resolve_ready_for_crossfade(raw_next, resolved, sizeof(resolved))) {
+		device_state_invalidate_crossfade();
+		return;
+	}
+
+	song_metadata_t next_meta;
+	memset(&next_meta, 0, sizeof(next_meta));
+	metadata_read(resolved, &next_meta);
+	int rg_q15;
+	if (soundcheck_mode() == SOUNDCHECK_ADAPTIVE && !playlist_is_shuffled()) {
+		bool next_is_album = (chain_kind == XFADE_CHAIN_ALBUM || chain_kind == XFADE_CHAIN_FOLDER) ||
+							 playlist_is_album_queue();
+		float next_album_db = 0.0f;
+		float next_album_peak = 0.0f;
+		bool next_has_album = false;
+		if (next_is_album && next_meta.has_soundcheck) {
+			if (chain_kind == XFADE_CHAIN_ALBUM && chain_target[0]) {
+				sc_album_acc_t acc = {0.0, 0.0f, 0};
+				library_for_each_ordered(LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, chain_target, LIBRARY_ORDER_DEFAULT,
+										 sc_album_track_cb, &acc);
+				if (acc.count > 0 && acc.power_sum > 0.0) {
+					next_has_album = true;
+					next_album_db = (float)(-10.0 * log10(acc.power_sum / (double)acc.count));
+					next_album_peak = acc.max_peak;
+				}
+			} else if (chain_kind == XFADE_CHAIN_FOLDER && chain_target[0]) {
+				DIR *dir = opendir(chain_target);
+				if (dir) {
+					sc_album_acc_t acc = {0.0, 0.0f, 0};
+					struct dirent *de;
+					while ((de = readdir(dir)) != NULL && acc.count < SC_ALBUM_TRACK_CAP) {
+						if (!playlist_is_playable_file(de->d_name)) {
+							continue;
+						}
+						char fpath[768];
+						snprintf(fpath, sizeof(fpath), "%s/%s", chain_target, de->d_name);
+						song_metadata_t fm;
+						metadata_read(fpath, &fm);
+						if (next_meta.album[0] && fm.album[0] && strcasecmp(next_meta.album, fm.album) != 0) {
+							continue;
+						}
+						if (fm.has_soundcheck) {
+							acc.power_sum += pow(10.0, -(double)fm.soundcheck_gain_db / 10.0);
+							if (fm.soundcheck_peak > acc.max_peak) {
+								acc.max_peak = fm.soundcheck_peak;
+							}
+							acc.count++;
+						}
+					}
+					closedir(dir);
+					if (acc.count > 0 && acc.power_sum > 0.0) {
+						next_has_album = true;
+						next_album_db = (float)(-10.0 * log10(acc.power_sum / (double)acc.count));
+						next_album_peak = acc.max_peak;
+					}
+				}
+			} else {
+				next_has_album = resolve_soundcheck_album_gain(resolved, &next_meta, &next_album_db, &next_album_peak);
+			}
+		}
+		rg_q15 = soundcheck_compute_q15_with_album(&next_meta, next_is_album, next_has_album, next_album_db,
+												   next_album_peak);
+	} else {
+		rg_q15 = replaygain_compute_q15(&next_meta);
+	}
+
+	xfade_plan.active = true;
+	snprintf(xfade_plan.raw_path, sizeof(xfade_plan.raw_path), "%s", raw_next);
+	snprintf(xfade_plan.resolved_path, sizeof(xfade_plan.resolved_path), "%s", resolved);
+	xfade_plan.rg_q15 = rg_q15;
+	xfade_plan.queue_rev = rev;
+	xfade_plan.queue_idx = idx;
+	xfade_plan.mode = mode;
+	xfade_plan.chain_kind = chain_kind;
+	snprintf(xfade_plan.chain_target, sizeof(xfade_plan.chain_target), "%s", chain_target);
+
+	audio_stage_crossfade_next(resolved, rg_q15);
+}
+
+static bool commit_chained_album(const char *wanted_album) {
+	if (!wanted_album || !wanted_album[0]) {
+		return false;
+	}
+	album_tracks_t tracks = {NULL, 0, 0};
+	library_for_each_ordered(LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, wanted_album, LIBRARY_ORDER_DEFAULT,
+							 album_track_cb, &tracks);
+	bool ok = false;
+	if (tracks.count > 0) {
+		playlist_load_paths((const char *const *)tracks.paths, tracks.count, 0);
+		playlist_set_album(wanted_album);
+		ok = true;
+	}
+	for (int i = 0; i < tracks.count; i++) {
+		free(tracks.paths[i]);
+	}
+	free(tracks.paths);
+	return ok;
+}
+
+static void scrub_cancel(void);
+
+bool device_state_take_crossfade_handoff(void) {
+	char handed_path[512];
+	if (!audio_take_crossfade_handoff(handed_path, sizeof(handed_path))) {
+		return false;
+	}
+
+	scrub_cancel();
+	radio_clear();
+
+	bool queue_committed = false;
+	if (xfade_plan.active && strcmp(xfade_plan.resolved_path, handed_path) == 0) {
+		if (xfade_plan.chain_kind == XFADE_CHAIN_ALBUM) {
+			queue_committed = commit_chained_album(xfade_plan.chain_target);
+		} else if (xfade_plan.chain_kind == XFADE_CHAIN_FOLDER && xfade_plan.chain_target[0]) {
+			playlist_load_folder(xfade_plan.chain_target, NULL);
+			queue_committed = playlist_count() > 0;
+		}
+	}
+	if (!queue_committed) {
+		playlist_resync_to_current();
+		char dummy[512];
+		if (!playlist_advance_auto(dummy, sizeof(dummy))) {
+			playlist_locate(handed_path);
+		}
+	}
+
+	memset(&xfade_plan, 0, sizeof(xfade_plan));
+
+	snprintf(current_metadata_file, sizeof(current_metadata_file), "%s", handed_path);
+	metadata_read(current_metadata_file, &current_metadata);
+	audiobook_track_changed(current_metadata_file);
+	apply_track_normalization(current_metadata_file, &current_metadata);
+	apply_track_speed();
+
+	// Notify streaming caches/protections for the track now playing without
+	// restarting playback (Track B is already playing seamlessly in audio.c).
+	if (qobuzcache_owns(current_metadata_file)) {
+		qobuzcache_note_played(current_metadata_file);
+	} else if (tidalcache_owns(current_metadata_file)) {
+		tidalcache_note_played(current_metadata_file);
+	} else if (soundcloudcache_is_soundcloud_path(current_metadata_file)) {
+		soundcloudcache_protect(current_metadata_file);
+	} else if (jellyfincache_owns(current_metadata_file)) {
+		jellyfincache_protect(current_metadata_file);
+	} else if (podcastcache_owns(current_metadata_file)) {
+		podcastcache_note_played(current_metadata_file);
+	}
+
+	interrupted_file[0] = '\0';
+	interrupted_pos = -1.0;
+	queue_persist();
+	return true;
+}
+
 bool device_state_take_completion(void) { return audio_take_completion(); }
 
 audio_status_t device_state_toggle_play_pause(void) {
@@ -1348,13 +2111,9 @@ audio_status_t device_state_toggle_play_pause(void) {
 			audio_get_progress(&current, &total);
 			double back = current - (double)audiobook_rewind_seconds();
 			audio_seek(back > 0 ? back : 0);
-		}
-		audio_resume();
-		if (restored_uncounted) {
-			restored_uncounted = false;
-			record_current_track_play();
-		}
-		return AUDIO_STATUS_PLAYING;
+			}
+			audio_resume();
+			return AUDIO_STATUS_PLAYING;
 	case AUDIO_STATUS_STOPPED:
 	default:
 		// Playback ended (or was stopped): restart the currently-loaded track

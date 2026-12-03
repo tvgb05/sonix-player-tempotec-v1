@@ -189,9 +189,6 @@ int sysserver_request(const char *command, char *reply, size_t reply_size) {
 		return -1;
 	}
 
-	// The daemon parses its commands with sscanf on a C string, so the
-	// terminator goes over the wire with the rest of it.
-	//
 	// MSG_NOSIGNAL matters here: without it, a daemon that closes the connection
 	// (wrong protocol version, busy) raises SIGPIPE, whose default action kills
 	// the process, and on this device a player that dies gets the whole machine
@@ -199,7 +196,14 @@ int sysserver_request(const char *command, char *reply, size_t reply_size) {
 	char shown[256];
 	const char *safe = safe_command(command, shown, sizeof(shown));
 
-	size_t len = strlen(command) + 1;
+	// The daemon parses its commands with sscanf on a C string, so the
+	// terminator goes over the wire for general services. However, stock
+	// sys_server's dlna_turn_on iterates `len` bytes through strchr("\\\"$`", c)
+	// which matches '\0' in C and appends a stray backslash before the closing
+	// quote (`dmrd -f "TempoTec V1\" &`), causing a /bin/sh syntax error.
+	// sys_server zeros its recv buffer and NUL-terminates at recv length, so
+	// omitting the trailing NUL on DLNA: commands avoids the bug cleanly.
+	size_t len = (strncmp(command, "DLNA:", 5) == 0) ? strlen(command) : (strlen(command) + 1);
 	if (send(fd, command, len, MSG_NOSIGNAL) != (ssize_t)len) {
 		fprintf(stderr, "sysserver: sending \"%s\" failed: %s\n", safe, strerror(errno));
 		close(fd);

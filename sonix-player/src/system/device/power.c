@@ -4,6 +4,9 @@
 
 #include "power.h"
 #include "backlight.h"
+#ifdef HOST_WEB_EMU
+#include "webemu.h"
+#endif
 
 // LVGL 9.2 made lv_timer_t opaque. There is a lv_timer_set_period() but no
 // getter, and both places here have to read the period before changing it.
@@ -12,6 +15,8 @@
 #include "src/system/audio/waveform.h"
 #include "src/system/device/ota.h"
 #include "src/gui/library/browser.h"
+#include "src/gui/settings/screensaver.h"
+#include "src/gui/video/videoplayer_ui.h"
 #include "src/system/device/system.h"
 #include "src/system/core/panel.h"
 
@@ -22,6 +27,8 @@
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/headset.h"
+#include "src/system/audio/tapepads.h"
+#include "src/system/audio/taperecorder.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/device/clock.h"
 #include "src/system/pet/petwatch.h"
@@ -31,8 +38,15 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzdl.h"
 #include "src/system/streaming/subsonicstream.h"
+#include "src/system/streaming/subsonicdl.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
+#include "src/system/streaming/jellyfin.h"
+#include "src/system/streaming/jellyfincache.h"
+#include "src/gui/streaming/jellyfinpage.h"
+#include "src/system/streaming/soundcloud.h"
+#include "src/system/streaming/soundcloudcache.h"
+#include "src/gui/streaming/soundcloudpage.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/device/adb.h"
 #include "src/system/library/library.h"
@@ -40,6 +54,7 @@
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
 #include "src/system/net/wifitransfer.h"
+#include "src/system/streaming/networkmusic.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
 #include "src/system/bluetooth/bluetooth.h"
@@ -57,6 +72,8 @@
 #include "src/system/device/sysinfo.h"
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/batteryguard.h"
+#include "src/system/device/batteryhistory.h"
+#include "src/system/device/chargelimit.h"
 #include "src/system/device/chargemode.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/topbar.h"
@@ -274,6 +291,9 @@ static void backlight_write(long value) {
 	if (g_cfg.brightness_path) {
 		write_long_to_file(g_cfg.brightness_path, value);
 	}
+#ifdef HOST_WEB_EMU
+	webemu_notify_backlight(value, brightness_max());
+#endif
 }
 
 static uint32_t monotonic_ms(void);
@@ -516,7 +536,14 @@ static uint32_t boottime_ms(void) {
 	return (uint32_t)(ts.tv_sec * 1000) + (uint32_t)(ts.tv_nsec / 1000000);
 }
 
-// current idle time in ms considering both touch (LVGL) and physical buttons
+// Current idle time in ms considering touch (LVGL) and physical buttons.
+//
+// While the lock-screen screensaver is up, use the explicit activity marker
+// instead of LVGL's pointer timestamp. The screensaver is a display that may
+// be left in a pocket: a pointer held against it can keep LVGL's timestamp
+// fresh forever, defeating the timeout that is supposed to save the battery.
+// Its only gesture is a swipe to dismiss, which reports activity explicitly
+// from drag_cb; physical keys already report through power_notify_activity().
 static uint32_t input_idle_ms(uint32_t now) {
 	uint32_t touch_idle = lv_display_get_inactive_time(g_disp);
 
@@ -524,6 +551,9 @@ static uint32_t input_idle_ms(uint32_t now) {
 	uint32_t btn_idle = now - g_last_button_activity_ms;
 	pthread_mutex_unlock(&g_lock);
 
+	if (screensaver_is_visible()) {
+		return btn_idle;
+	}
 	return touch_idle < btn_idle ? touch_idle : btn_idle;
 }
 
@@ -595,6 +625,9 @@ static void find_charge_node(void) {
 }
 
 bool power_charge_limit_supported(void) {
+	if (axpcharge_applies()) {
+		return true;
+	}
 	find_charge_node();
 	return g_charge_node != NULL;
 }
@@ -606,6 +639,11 @@ bool power_charging_held(void) { return g_charging_suspended || axpcharge_holdin
 static void charger_run(bool run);
 
 void power_charging_release(void) {
+	if (axpcharge_applies()) {
+		axpcharge_set_charging_enabled(true);
+		g_charging_suspended = false;
+		return;
+	}
 	find_charge_node();
 	if (!g_charge_node) {
 		return;
@@ -636,22 +674,23 @@ static void charger_run(bool run) {
 // what the last decision was: the charger is written only when the answer has
 // changed, so this can be called as often as anything likes.
 static void apply_charge_limit(void) {
-	find_charge_node();
-	if (!g_charge_node) {
-		return;
+	bool axp = axpcharge_applies();
+	if (!axp) {
+		find_charge_node();
+		if (!g_charge_node) {
+			return;
+		}
 	}
 
 	bool allow;
-	if (!usb_vbus_present()) {
-		// No cable, nothing to hold off -- and this is the case that must not
-		// be got wrong. The bit survives the charger being unplugged, so a
-		// player that left it off would meet the next cable with a charger that
-		// does nothing, until the next reboot reset it.
-		allow = true;
-	} else if (g_charging_blocked) {
+	if (g_charging_blocked) {
 		// DAC mode with charging switched off. Outranks the percentage limit
 		// and outlasts it: the tick must not undo a choice the user made.
 		allow = false;
+	} else if (!usb_vbus_present()) {
+		// Do not leave the charger disabled when the cable is removed: its
+		// enable bit survives unplugging on both charger implementations.
+		allow = true;
 	} else if (g_charge_limit >= 100) {
 		allow = true;
 	} else {
@@ -660,8 +699,7 @@ static void apply_charge_limit(void) {
 			return; // no reading to judge by; leave the charger as it is
 		}
 		int percent = atoi(level);
-		// Three percent of hysteresis, so it does not chatter at the boundary.
-		allow = g_charging_suspended ? percent <= g_charge_limit - 3 : percent < g_charge_limit;
+		allow = charge_limit_should_allow(g_charge_limit, percent, g_charging_suspended);
 	}
 
 	// Written once at startup whatever the answer, so the player's idea of the
@@ -673,26 +711,31 @@ static void apply_charge_limit(void) {
 	}
 	ever_written = true;
 
-	charger_run(allow);
+	if (axp) {
+		axpcharge_set_charging_enabled(allow);
+	} else {
+		charger_run(allow);
+	}
 	g_charging_suspended = !allow;
-	printf("power: charging %s\n", allow ? "on" : "held off at the limit");
+	printf("power: charging %s%s\n", allow ? "on" : "held off",
+		   allow ? "" : (g_charging_blocked ? " (forbidden)" : " at the limit"));
 }
 
 // Forbids or allows charging outright, on top of whatever the percentage limit
 // is doing. DAC mode is the one caller: the choice is the user's and the
 // percentage limit must not undo it.
 void power_set_charging_allowed(bool allowed) {
-	find_charge_node();
 	g_charging_blocked = !allowed;
-
-	if (!g_charge_node) {
-		printf("power: charging cannot be controlled on this firmware\n");
-		return;
+	if (!axpcharge_applies()) {
+		find_charge_node();
+		if (!g_charge_node) {
+			printf("power: charging cannot be controlled on this firmware\n");
+			return;
+		}
 	}
 
 	printf("power: charging %s\n", allowed ? "allowed again" : "forbidden");
 	apply_charge_limit(); // one place decides, including this
-
 }
 
 // ---------------------------------------------------------------------------
@@ -822,7 +865,8 @@ static bool streaming_playback_active(void) {
 	if (!path[0]) {
 		return false;
 	}
-	return subsonicstream_owns(path) || qobuzcache_owns(path) || tidalcache_owns(path) || podcastcache_owns(path);
+	return subsonicstream_owns(path) || qobuzcache_owns(path) || tidalcache_owns(path) ||
+		   soundcloudcache_is_soundcloud_path(path) || jellyfincache_owns(path) || podcastcache_owns(path);
 }
 
 // Whether the network is the point rather than an idle drain: an AirPlay
@@ -838,7 +882,11 @@ static bool wifi_in_use(void) {
 	// A scan or a connect in flight counts as use: parking the radio out from
 	// under wpa_supplicant mid-association leaves the driver to sort out a
 	// teardown it did not expect.
-	return subsonic_api_busy() || subsonicstream_network_wanted() || wifi_busy() || wifi_scan_running() || streaming_playback_active() || airplay_get_enabled() ||
+	return networkmusic_busy() || subsonic_api_busy() || subsonicstream_network_wanted() || subsonicdl_busy() || soundcloud_api_busy() ||
+		   soundcloudcache_downloading() || soundcloudpage_waiting_for_track() || jellyfin_api_busy() ||
+		   jellyfincache_downloading() || jellyfinpage_waiting_for_track() || jellyfinpage_download_busy() ||
+		   wifi_busy() || wifi_scan_running() ||
+		   streaming_playback_active() || airplay_get_enabled() ||
 		   dlna_get_enabled() || sonixlink_get_enabled() ||
 		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
 		   qobuzcache_network_wanted() || qobuzdl_busy() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
@@ -872,9 +920,13 @@ static void park_wifi_now(void) {
 //
 // SonixLink switched on counts, as it does for the Wi-Fi radio: a phone can
 // reach it over Bluetooth, and a parked radio is one the phone cannot find.
+// The A2DP sink counts for the same reason. It used to be tied to the receiver
+// page, which kept the screen -- and so the radio -- up on its own; now the
+// receiver may be left running in the background, where a phone still has to
+// be able to find it.
 static bool bluetooth_in_use(void) {
 	return bluetooth_a2dp_link_active() || bluetooth_connected_device(NULL) || bluetooth_scan_running() ||
-		   bluetooth_busy() || sonixlink_get_enabled();
+		   bluetooth_busy() || bluetooth_receiver_profile() || sonixlink_get_enabled();
 }
 
 // Whether the player has anything on. This is what holds the shutdown timer at
@@ -897,9 +949,11 @@ static bool player_is_busy(bool playing, uint32_t input_idle) {
 		   usb_storage_active() ||				   // the card exported over USB
 		   gearboy_running() ||					   // the emulator
 		   library_scan_running() ||			   // a scan, which is also writing to the card
-		   audiobookdb_scan_running() || wifitransfer_running() || dlna_running() || airplay_running() ||
+		   audiobookdb_scan_running() || networkmusic_busy() || wifitransfer_running() || dlna_running() || airplay_running() ||
 		   sonixlink_is_connected() || // a phone driving the player, not a switch left on
-		   qobuzcache_downloading_id() > 0 || tidalcache_downloading_id() > 0 || podcastcache_downloading_id() > 0 ||
+		   qobuzcache_downloading_id() > 0 || tidalcache_downloading_id() > 0 ||
+		   soundcloudcache_downloading() || jellyfincache_downloading() || jellyfinpage_download_busy() ||
+		   podcastcache_downloading_id() > 0 ||
 		   ota_busy(); // a firmware update being fetched
 }
 
@@ -1219,6 +1273,11 @@ void power_shutdown(void) {
 	// shutdown should not be the one that drops the difference.
 	petwatch_flush();
 
+	// Battery history is checkpointed separately from its five-minute cadence
+	// before the writable settings partition is released. This is the final
+	// powered-on slice; time after power-off deliberately never reaches it.
+	batteryhistory_flush();
+
 	// Dark the panel immediately, then fade/close audio before the kernel takes
 	// power away from the output stage. In particular, the HBC3000 is parked on
 	// its unused socket while its amplifier is still powered, avoiding a pop in
@@ -1245,6 +1304,8 @@ void power_shutdown(void) {
 	// the user never put there and will not listen to again.
 	qobuzcache_clear_on_exit();
 	tidalcache_clear_on_exit();
+	soundcloudcache_clear_on_exit();
+	jellyfincache_clear_on_exit();
 	podcastcache_clear_on_exit();
 	dlna_clear_on_exit();
 
@@ -1259,6 +1320,14 @@ void power_shutdown(void) {
 	// unmounted.
 	storage_release_for_shutdown();
 	sync();
+
+#ifdef HOST_WEB_EMU
+	webemu_notify_power("poweroff");
+	fflush(stdout);
+	fflush(stderr);
+	webemu_shutdown();
+	_exit(42);
+#endif
 
 	int rc = system("poweroff");
 	(void)rc;
@@ -1722,6 +1791,13 @@ void power_screen_off(void) {
 		return;
 	}
 	g_screen_on = false;
+	// A level check belongs to the visible meter. An explicit recording can
+	// keep running in a pocket even when the backlight times out.
+	tape_rec_status_t tape;
+	taperecorder_status(&tape);
+	if (!tape.record && (tape.state == TAPE_REC_OPENING || tape.state == TAPE_REC_MONITORING)) {
+		taperecorder_request_stop();
+	}
 	g_screen_off_at = lv_tick_get();
 	// The screen going dark opens a new idle window: the standby countdown
 	// starts here, unless activity keeps pushing it back.
@@ -1755,6 +1831,12 @@ void power_screen_off(void) {
 	// restore a visible reset frame. The user's level is retained separately
 	// in g_cfg.brightness and restored through the PWM endpoint guard on wake.
 	backlight_black();
+#ifdef HOST_WEB_EMU
+	webemu_notify_screen(false);
+#endif
+
+	// Release direct-fb video before the wake hook renders the screensaver.
+	videoplayer_ui_suspend();
 
 	// With the panel dark, draw what the next wake should open on straight
 	// into the framebuffer. Unblanking presents whatever the framebuffer
@@ -1992,6 +2074,9 @@ void power_screen_on(void) {
 	// adding a visible fade to every wake. Do not shorten the guarded panel
 	// initialization above: that would expose its white reset frame.
 	backlight_write(g_cfg.brightness);
+#ifdef HOST_WEB_EMU
+	webemu_notify_screen(true);
+#endif
 	fprintf(stderr, "power: wake visible after %ums%s\n",
 			(unsigned)(monotonic_ms() - wake_started), panel_was_held ? " (panel kept)" : "");
 
@@ -1999,6 +2084,16 @@ void power_screen_on(void) {
 	set_indevs_enabled(true);
 	indev_timers_set_paused(false);
 	lv_display_trigger_activity(g_disp);
+	// A touch gesture can wake the panel without going through the queued
+	// power-button path. Keep the explicit activity clock in step as well: the
+	// screensaver's idle policy uses it while its lock screen is visible.
+	power_notify_activity();
+
+	// Resume direct-fb video if it was suspended for screen off and the
+	// screensaver is not holding the screen.
+	if (videoplayer_ui_is_suspended() && !screensaver_is_visible()) {
+		videoplayer_ui_resume();
+	}
 
 	// Radio restoration can involve slow hardware work and does not belong
 	// between the power press and the first visible frame.
@@ -2108,6 +2203,7 @@ static void battery_guard_tick(void) {
 			power_screen_on();
 			g_low_battery_woke_at = lv_tick_get();
 		}
+		led_notify_low_battery();
 		gui_notify_battery_low();
 		return;
 	}
@@ -2184,6 +2280,7 @@ static void power_timer_cb(lv_timer_t *timer) {
 	if (playing) {
 		g_last_playing_ms = now;
 	}
+	bool audio_busy = playing || taperecorder_active() || tapepads_active();
 
 	// 3. idle computations
 	uint32_t input_idle = input_idle_ms(now);
@@ -2195,8 +2292,14 @@ static void power_timer_cb(lv_timer_t *timer) {
 	// cannot fall in the middle of a track change.
 	bool usb_now = usb_vbus_present();
 	g_usb_now = usb_now; // read once: the guard and the sleep rule below reuse it
+	// Record a full/limited charge or an unplug edge, and add only this running
+	// session to the on-time shown under System > About. The gauge is cached by
+	// the status-bar poll, so this is not another sysfs read every 250 ms.
+	// Active means the screen is on or audio is playing: the suspended hours
+	// stay in the total on-time but never in the active figure.
+	batteryhistory_tick(battery_percent_cached(), usb_now, power_get_charge_limit(), g_screen_on || audio_busy);
 	bool usb_changed = g_usb_present_known && usb_now != g_usb_present_last;
-	if (playing || input_idle < POWER_TICK_MS * 2 || usb_changed) {
+	if (audio_busy || input_idle < POWER_TICK_MS * 2 || usb_changed) {
 		g_mem_active_ms = now;
 	}
 	g_usb_present_last = usb_now;
@@ -2211,7 +2314,7 @@ static void power_timer_cb(lv_timer_t *timer) {
 	// It counts on CLOCK_BOOTTIME, which keeps running while the SoC is
 	// suspended, so a device that spends the wait asleep still switches off at
 	// the right moment.
-	if (g_screen_on || player_is_busy(playing, input_idle)) {
+	if (g_screen_on || player_is_busy(audio_busy, input_idle)) {
 		g_last_active_boot_ms = boottime_ms();
 	}
 	uint32_t off_idle_wall = boottime_ms() - g_last_active_boot_ms;
@@ -2271,10 +2374,10 @@ static void power_timer_cb(lv_timer_t *timer) {
 	// 4a-bis-3. the real sleep, a minute after the screen goes dark. Stopped and
 	//           off the network, the SoC halts the way the stock binary makes it
 	//           halt.
-	suspend_if_idle(now, playing);
+	suspend_if_idle(now, audio_busy);
 
-	// 4b. the charger, if it is being held below full: the MP2731 by the
-	//     percentage, or the PMIC by its own two switches on the R1
+	// 4b. enforce the percentage limit: through the MP2731 control node or the
+	//     V1 PMIC's charge-enable bit. Reassert PMIC voltage/current options too.
 	apply_charge_limit();
 	axpcharge_tick();
 
@@ -2414,7 +2517,19 @@ void power_init(const power_config_t *cfg, lv_display_t *disp) {
 	if (g_cfg.brightness > brightness_max()) {
 		g_cfg.brightness = brightness_max();
 	}
-	screen_power(true); // make sure the panel is unblanked (in case a prior run left it off)
+	// The two cases that need this line, in one place. An ordinary boot may be
+	// coming up over a panel a previous run left blanked, so the panel is
+	// unblanked unconditionally. A boot out of the charging screen is the other
+	// case: the panel was blanked at some point during this process, but the
+	// charging screen has since put it back up in the order this file documents
+	// (frame on the glass, then the light) with the charge frame still on the
+	// fb pages -- re-writing UNBLANK here would reset the glass to white behind
+	// a lit backlight, before the interface's first frame has been drawn.
+	if (g_cfg.panel_up) {
+		g_panel_blanked = false;
+	} else {
+		screen_power(true); // make sure the panel is unblanked (in case a prior run left it off)
+	}
 	backlight_write(g_cfg.brightness);
 
 
@@ -2457,6 +2572,11 @@ void power_init(const power_config_t *cfg, lv_display_t *disp) {
 	// process started belonged to the session that ended.
 	g_battery_guard = (batteryguard_t){0};
 	g_low_battery_woke_at = 0;
+
+	// The charge history survives a shutdown, but begins a new powered-on
+	// session here. Its BOOTTIME accounting includes suspend and excludes every
+	// second during which the player is actually switched off.
+	batteryhistory_init();
 
 	g_power_timer = lv_timer_create(power_timer_cb, POWER_TICK_MS, NULL);
 

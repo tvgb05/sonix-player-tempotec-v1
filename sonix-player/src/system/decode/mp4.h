@@ -103,6 +103,9 @@ const char *mp4_tag_title(const mp4_file_t *m);
 const char *mp4_tag_artist(const mp4_file_t *m);
 const char *mp4_tag_album_artist(const mp4_file_t *m);
 bool mp4_tag_compilation(const mp4_file_t *m);
+// The iTunes advisory rating (`rtng`, or a ----:ITUNESADVISORY freeform tag):
+// 1 means explicit, 0 and 2 mean no marker. 0 when the file has no such tag.
+int mp4_tag_advisory(const mp4_file_t *m);
 const char *mp4_tag_album(const mp4_file_t *m);
 const char *mp4_tag_genre(const mp4_file_t *m);
 int mp4_tag_year(const mp4_file_t *m);
@@ -116,6 +119,10 @@ const char *mp4_tag_date(const mp4_file_t *m);
 // nowhere else. NULL when the file has no such tag; `name` is matched without
 // regard to case, as taggers disagree about it.
 const char *mp4_tag_freeform(const mp4_file_t *m, const char *name);
+// The Apple Sound Check tag (----:iTunNORM), ten space-separated hex integers
+// of eight digits each (~90 bytes, longer than a generic freeform slot).
+// Empty string when absent, never NULL.
+const char *mp4_tag_itunnorm(const mp4_file_t *m);
 // The series of an audiobook and its place in it: ----:SERIES and
 // ----:SERIES-PART, else the movement name and number. Empty when absent.
 const char *mp4_tag_series(const mp4_file_t *m);

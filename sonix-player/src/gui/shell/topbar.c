@@ -98,6 +98,16 @@ static bool player_palette_enabled;
 static lv_color_t player_palette_accent;
 static void topbar_apply_player_ink(void);
 
+// The update dot: a small accent circle beside the radio glyphs, shown while
+// a new firmware release waits to be installed. It is the one child of the
+// status bar allowed to keep its press -- every other child is press-suppressed
+// so the bar's own gestures (flick, drag) reach the bar.
+#define UPDATE_DOT_COMPACT 9
+#define UPDATE_DOT_REGULAR 13
+
+static lv_obj_t *update_dot;
+static void (*update_tap_cb)(void);
+
 static void topbar_apply_player_color(void) {
 	if (!top_bar) return;
 	topbar_apply_player_ink();
@@ -132,6 +142,10 @@ static lv_timer_t *battery_timer;
 static lv_timer_t *jack_timer;
 static int last_jack_state = -1;
 static int last_usb_audio_state = -1;
+// The compatibility mode as of the last draw, for the glyph's colour: a DAC
+// already attached when the setting changes has no attach to announce itself
+// with, so the colour is the only thing that moves.
+static int last_usb_compat_state = -1;
 
 // Tint the requested glyphs and all parts of the battery icon while leaving
 // the background, text, signal strength, and battery level/visibility intact.
@@ -426,7 +440,9 @@ static void refresh_headphone_icon(bool force) {
 	usbaudio_poll();
 
 	int usb = usbaudio_active() ? 1 : 0;
-	bool changed = state != last_jack_state || usb != last_usb_audio_state;
+	int compat = usbaudio_compat_active() ? 1 : 0;
+	bool changed = state != last_jack_state || usb != last_usb_audio_state ||
+				   compat != last_usb_compat_state;
 
 	if (changed) {
 		// Something left one of the sockets. Pausing belongs here and not
@@ -450,6 +466,7 @@ static void refresh_headphone_icon(bool force) {
 
 		last_jack_state = state;
 		last_usb_audio_state = usb;
+		last_usb_compat_state = compat;
 	}
 
 	// A normal poll can return when the hardware answer is unchanged. The forced
@@ -466,8 +483,15 @@ static void refresh_headphone_icon(bool force) {
 	// whatever is plugged into them.
 	if (usb) {
 		lv_image_set_src(hp_icon, &icon_usbaudioout);
+		// Amber while the 48 kHz/16 bit compatibility plug is in front of the
+		// card, cyan otherwise. The glyph is the only thing on screen that
+		// describes the port, and the converted stream is a different one to
+		// listen to: a listener comparing what they hear against the track's
+		// own format should be able to see why they differ without going into
+		// the settings to find out.
 		if (theme_uses_function_glyphs()) {
-			lv_obj_set_style_image_recolor(hp_icon, theme_semantic_color(THEME_SEMANTIC_CYAN), 0);
+			theme_semantic_t colour = usbaudio_compat_active() ? THEME_SEMANTIC_AMBER : THEME_SEMANTIC_CYAN;
+			lv_obj_set_style_image_recolor(hp_icon, theme_semantic_color(colour), 0);
 			lv_obj_set_style_image_recolor_opa(hp_icon, LV_OPA_COVER, 0);
 		} else {
 			lv_obj_remove_local_style_prop(hp_icon, LV_STYLE_IMAGE_RECOLOR, 0);
@@ -700,6 +724,27 @@ void topbar_set_library_check(topbar_library_t state) {
 	}
 }
 
+// The dot: a new update is waiting. Tapping it runs whatever the caller
+// registered -- the OTA notice re-brings the update card. It is hidden
+// whenever the caller takes the release away again.
+static void update_dot_click_cb(lv_event_t *e) {
+	(void)e;
+	if (update_tap_cb) {
+		update_tap_cb();
+	}
+}
+
+void topbar_set_update_available(bool shown) {
+	if (!update_dot) {
+		return;
+	}
+	lv_obj_set_hidden(update_dot, !shown);
+}
+
+void topbar_set_update_tap_cb(void (*cb)(void)) {
+	update_tap_cb = cb;
+}
+
 static void radio_timer_cb(lv_timer_t *timer) {
 	(void)timer;
 	topbar_refresh_radios();
@@ -856,25 +901,22 @@ static void jack_timer_cb(lv_timer_t *timer) {
 		settled = candidate;
 	}
 
-	if (percent == last_battery_percent && settled == last_battery_charging) {
-		return;
+	if (percent != last_battery_percent || settled != last_battery_charging) {
+		last_battery_percent = percent;
+		last_battery_charging = settled;
+		update_battery_indicator(percent, settled == 2);
+		led_set_charge_state(settled != 0, settled == 2);
 	}
-	last_battery_percent = percent;
-	last_battery_charging = settled;
 
-	update_battery_indicator(percent, settled == 2);
-
-	// And the LED, which says the same thing in the dark, from the same settled
-	// answer: the pattern is never rewritten for a reading that is about to
-	// change back. The cable goes with it -- a charge that has finished still
-	// leaves the player on a charger, and that is what keeps the LED off the
-	// darken-in-standby option.
-	led_set_charging(settled == 2);
-	led_set_on_charger(settled != 0);
+	// The status LED needs to follow PCM changes even outside Now Playing and
+	// when the battery has not changed. Reuse the same device-state snapshot.
+	bool playing = state.status == AUDIO_STATUS_PLAYING;
+	led_update_playback(playing, state.stream_sample_rate,
+						playing && !state.live && podcastcache_is_episode(state.current_file),
+						playing && !state.live && audio_get_dsd_multiple() > 0);
 }
 
-// The periodic poll: battery, volume persistence, playback glyph and the
-// status LED all ride this one timer.
+// The slower poll: volume persistence, playback glyph and special LED modes.
 static void timer_update_cb(lv_timer_t *timer) {
 	(void)timer;
 
@@ -894,18 +936,8 @@ static void timer_update_cb(lv_timer_t *timer) {
 	topbar_refresh_volume((int)state.volume);
 	refresh_play_icon(&state);
 
-	// The battery and the charge LED ride jack_timer instead, which runs often
-	// enough for plugging the charger in to show at once. What is on this poll
-	// is what nobody is standing over -- the playback colour, Wi-Fi transfer,
-	// DAC mode.
-	led_update_playback(state.status == AUDIO_STATUS_PLAYING, state.stream_sample_rate,
-						!state.live && podcastcache_is_episode(state.current_file),
-						!state.live && audio_get_dsd_multiple() > 0);
-	// Wi-Fi transfer takes the same route: its pattern stays lit, screen off
-	// included, for as long as the transfer is on. The switch rather than the
-	// process, because this poll is five seconds apart and the server takes a
-	// moment to come up and to die -- the light would lag the toggle by most of
-	// a poll in both directions.
+	// The page sets the Wi-Fi transfer light immediately; this poll also catches
+	// the server being stopped by card removal / USB export.
 	led_set_wifi_transfer(wifitransfer_get_enabled());
 
 	// And Bluetooth receiver mode, which like the transfer is a thing the
@@ -1038,6 +1070,9 @@ static void topbar_refresh_theme(void) {
 	topbar_apply_player_color();
 	last_battery_percent = -2;
 	last_battery_charging = -1;
+	if (update_dot) {
+		lv_obj_set_style_bg_color(update_dot, theme()->accent, 0);
+	}
 	if (jack_timer) {
 		lv_timer_ready(jack_timer);
 	}
@@ -1438,6 +1473,23 @@ void topbar_init(gui_config_t *cfg) {
 	// function. The bar keeps its own CLICKABLE, which is what the drag hangs
 	// off; only what is inside it gives presses up.
 	topbar_clear_child_presses(top_bar);
+
+	// The one child allowed to keep its press: the update dot. Everything else
+	// in the bar is press-free by design, because the bar's whole body is the
+	// sheet pull. The dot is a small accent circle at the end of the left group,
+	// and tapping it runs the caller's callback.
+	update_dot = lv_obj_create(container_left);
+	lv_obj_set_size(update_dot, topbar_compact ? UPDATE_DOT_COMPACT : UPDATE_DOT_REGULAR,
+			  topbar_compact ? UPDATE_DOT_COMPACT : UPDATE_DOT_REGULAR);
+	lv_obj_set_style_bg_color(update_dot, theme()->accent, 0);
+	lv_obj_set_style_bg_opa(update_dot, LV_OPA_COVER, 0);
+	lv_obj_set_style_border_width(update_dot, 0, 0);
+	lv_obj_set_style_radius(update_dot, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_shadow_width(update_dot, 0, 0);
+	lv_obj_set_style_pad_all(update_dot, 0, 0);
+	lv_obj_set_scrollable(update_dot, false);
+	lv_obj_add_event_cb(update_dot, update_dot_click_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_set_hidden(update_dot, true);
 
 	// The battery shell is recoloured by hand rather than by a style, so it needs
 	// a repaint when the palette changes.

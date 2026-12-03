@@ -3,6 +3,7 @@
 
 #include "src/system/library/cue.h"
 #include "src/system/library/tagdate.h"
+#include "src/system/library/tagtext.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/mp4.h"
 #include "src/system/decode/apedec.h"
@@ -12,6 +13,7 @@
 #include "src/system/core/utils.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,7 +155,15 @@ static bool replaygain_field(song_metadata_t *out, const char *key, const char *
 		return false; // not a number at all
 	}
 
-	if (strcmp(key, "REPLAYGAIN_TRACK_GAIN") == 0) {
+	if (strcmp(key, "R128_TRACK_GAIN") == 0) {
+		// Opus uses an integer gain in 1/256 dB units, referenced to
+		// -23 LUFS. ReplayGain uses -18 LUFS, so convert to its dB scale.
+		// Prefer an explicit ReplayGain value if the file has both.
+		if (!out->has_track_gain) {
+			out->track_gain_db = (float)(number / 256.0 + 5.0);
+			out->has_track_gain = true;
+		}
+	} else if (strcmp(key, "REPLAYGAIN_TRACK_GAIN") == 0) {
 		out->track_gain_db = (float)number;
 		out->has_track_gain = true;
 	} else if (strcmp(key, "REPLAYGAIN_ALBUM_GAIN") == 0) {
@@ -163,11 +173,85 @@ static bool replaygain_field(song_metadata_t *out, const char *key, const char *
 		out->track_peak = (float)number;
 	} else if (strcmp(key, "REPLAYGAIN_ALBUM_PEAK") == 0) {
 		out->album_peak = (float)number;
+	} else if (strcmp(key, "REPLAYGAIN_TRACK_TRUE_PEAK") == 0 || strcmp(key, "REPLAYGAIN_TRUE_PEAK") == 0) {
+		// The inter-sample peak, which is the figure that decides whether the
+		// corrected signal clips. A bare REPLAYGAIN_TRUE_PEAK is what a few
+		// taggers write instead of the track/album pair; it belongs to the
+		// track, the way the bare sample peak would.
+		out->track_true_peak = (float)number;
+	} else if (strcmp(key, "REPLAYGAIN_ALBUM_TRUE_PEAK") == 0) {
+		out->album_true_peak = (float)number;
 	} else {
 		return false;
 	}
 	return true;
 }
+
+// Apple Sound Check (`iTunNORM`): ten space-separated 8-digit hex words.
+// Words 0 and 1 are L/R `1000 * 10^(-dB / 10)` (`dB = -10 * log10(v / 1000)`),
+// words 2 and 3 are the same on a 2500 base, and words 6 and 7 are the L/R
+// peak sample values scaled to 32768. Following iTunes / Sound Check, the
+// channel with the lower gain adjustment (the louder channel, larger `v`)
+// governs so the louder side is not pushed above target.
+static bool soundcheck_field(song_metadata_t *out, const char *value) {
+	if (!out || !value) {
+		return false;
+	}
+	uint32_t words[10] = {0};
+	const char *p = value;
+	int count = 0;
+	while (count < 10) {
+		while (*p && isspace((unsigned char)*p)) {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		char *end = NULL;
+		unsigned long v = strtoul(p, &end, 16);
+		if (end == p || (*end && !isspace((unsigned char)*end))) {
+			return false;
+		}
+		words[count++] = (uint32_t)v;
+		p = end;
+	}
+	if (count < 2) {
+		return false;
+	}
+
+	double base = 1000.0;
+	uint32_t v0 = words[0];
+	uint32_t v1 = words[1];
+	if (v0 == 0 && v1 == 0 && count >= 4) {
+		base = 2500.0;
+		v0 = words[2];
+		v1 = words[3];
+	}
+	uint32_t v = v0 > v1 ? v0 : v1;
+	if (v == 0) {
+		return false;
+	}
+
+	double db = -10.0 * log10((double)v / base);
+	if (!isfinite(db) || db < -60.0 || db > 60.0) {
+		return false;
+	}
+
+	float peak = 0.0f;
+	if (count >= 8) {
+		uint32_t pm = words[6] > words[7] ? words[6] : words[7];
+		if (pm > 0) {
+			peak = (float)pm / 32768.0f;
+		}
+	}
+
+	out->has_soundcheck = true;
+	out->soundcheck_gain_db = (float)db;
+	out->soundcheck_peak = peak;
+	return true;
+}
+
+static __thread bool soundcheck_wanted;
 
 // Applies a single "KEY=VALUE" Vorbis comment string (not null-terminated) to
 // the relevant metadata field.
@@ -480,7 +564,7 @@ static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size
 			out->year = (int)strtol(num_buf, NULL, 10);
 		}
 		return;
-	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0) {
+	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0 || strcmp(key, "R128_TRACK_GAIN") == 0) {
 		replaygain_field(out, key, value, value_len);
 		return;
 	} else if (strcmp(key, "SERIES") == 0 || (strcmp(key, "MOVEMENTNAME") == 0 && !out->series[0])) {
@@ -546,211 +630,6 @@ static uint32_t plain_to_uint32(const uint8_t b[4]) {
 	return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
 }
 
-// Converts UTF-16 (LE or BE) text to UTF-8, stopping at a null terminator.
-static void utf16_to_utf8(const uint8_t *data, size_t len, bool big_endian, char *out, size_t out_size) {
-	size_t oi = 0;
-	size_t i = 0;
-	while (i + 1 < len && oi + 4 < out_size) {
-		uint32_t unit = big_endian ? ((uint32_t)data[i] << 8 | data[i + 1]) : ((uint32_t)data[i + 1] << 8 | data[i]);
-		i += 2;
-		if (unit == 0)
-			break;
-
-		uint32_t cp = unit;
-		if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < len) {
-			uint32_t unit2 = big_endian ? ((uint32_t)data[i] << 8 | data[i + 1]) : ((uint32_t)data[i + 1] << 8 | data[i]);
-			if (unit2 >= 0xDC00 && unit2 <= 0xDFFF) {
-				cp = 0x10000 + ((unit - 0xD800) << 10) + (unit2 - 0xDC00);
-				i += 2;
-			}
-		}
-
-		if (cp < 0x80) {
-			out[oi++] = (char)cp;
-		} else if (cp < 0x800) {
-			out[oi++] = (char)(0xC0 | (cp >> 6));
-			out[oi++] = (char)(0x80 | (cp & 0x3F));
-		} else if (cp < 0x10000) {
-			out[oi++] = (char)(0xE0 | (cp >> 12));
-			out[oi++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			out[oi++] = (char)(0x80 | (cp & 0x3F));
-		} else {
-			out[oi++] = (char)(0xF0 | (cp >> 18));
-			out[oi++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-			out[oi++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			out[oi++] = (char)(0x80 | (cp & 0x3F));
-		}
-	}
-	out[oi] = '\0';
-}
-
-// ---------------------------------------------------------------------------
-// UTF-8 where it was not declared
-//
-// Text in a field that says Latin-1 (an ID3v2 frame with encoding 0x00, an
-// ID3v1 tag) or says nothing (RIFF INFO, the text of a .dff) is quite often
-// UTF-8: taggers write what the system gives them. Read as Latin-1, every
-// accented letter comes out as two wrong ones. Well-formed UTF-8 with at least
-// one sequence of two or more bytes is taken as UTF-8; real Latin-1 almost
-// never is, since there the byte after an accented letter is another letter,
-// not a continuation.
-// ---------------------------------------------------------------------------
-
-// The length of the UTF-8 sequence opened by `c`, or 0 when `c` cannot open
-// one.
-static size_t utf8_sequence_length(uint8_t c) {
-	if (c < 0x80) {
-		return 1;
-	}
-	if (c >= 0xC2 && c <= 0xDF) {
-		return 2;
-	}
-	if (c >= 0xE0 && c <= 0xEF) {
-		return 3;
-	}
-	if (c >= 0xF0 && c <= 0xF4) {
-		return 4;
-	}
-	return 0;
-}
-
-// Whether `len` bytes, up to the first NUL, are well-formed UTF-8. Plain ASCII
-// is. A Latin-1 accent on its own is not: a high byte has to open a sequence of
-// the right length, and in Latin-1 text the byte after it is a letter.
-static bool text_is_utf8(const uint8_t *p, size_t len) {
-	size_t i = 0;
-	while (i < len && p[i]) {
-		size_t follow = utf8_sequence_length(p[i]);
-		if (follow == 0) {
-			return false;
-		}
-		i++;
-		for (size_t k = 1; k < follow; k++, i++) {
-			if (i >= len || (p[i] & 0xC0) != 0x80) {
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
-// Well-formed UTF-8 that is not plain ASCII.
-static bool text_is_wide_utf8(const uint8_t *p, size_t len) {
-	bool wide = false;
-	for (size_t i = 0; i < len && p[i] && !wide; i++) {
-		wide = p[i] >= 0x80;
-	}
-	return wide && text_is_utf8(p, len);
-}
-
-// ---------------------------------------------------------------------------
-// Windows-1251 in a Latin-1 frame
-//
-// An ID3v2 frame that declares encoding 0x00 says its bytes are ISO-8859-1, and
-// most taggers tell the truth. Russian ones often do not: they write
-// Windows-1251 and leave the encoding byte at zero, as does every ID3v1 tag,
-// which has no encoding byte at all. Read as Latin-1, "Алиса" comes out as
-// "Àëèñà" -- still in the database and still sorting, but under A, in
-// characters nobody is looking for.
-//
-// The two encodings cannot be told apart by the bytes alone, so this goes by
-// how they are arranged. A Latin-1 name spends its high bytes one at a time --
-// the e in "Café", the u in "Müller" -- with letters either side. Cyrillic
-// written as 1251 is high bytes all the way through a word. So a run of two or
-// more Cyrillic-range letters with no ASCII letter or digit touching either end
-// is 1251; anything else is left as Latin-1.
-// ---------------------------------------------------------------------------
-
-// The half of the code page that is not simply А-я: punctuation, the Ukrainian
-// and Belarusian letters, and the currency signs. 0 means "not in the page".
-static const uint16_t CP1251_HIGH[64] = {
-	0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, // 80-87
-	0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, // 88-8F
-	0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, // 90-97
-	0x0000, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, // 98-9F
-	0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, // A0-A7
-	0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, // A8-AF
-	0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, // B0-B7
-	0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, // B8-BF
-};
-
-// One byte of the code page as a Unicode code point.
-static uint32_t cp1251_code(uint8_t c) {
-	if (c < 0x80) {
-		return c;
-	}
-	if (c >= 0xC0) {
-		// А-Я then а-я, in one contiguous stretch each.
-		return (c < 0xE0) ? (uint32_t)(0x0410 + (c - 0xC0)) : (uint32_t)(0x0430 + (c - 0xE0));
-	}
-	uint16_t mapped = CP1251_HIGH[c - 0x80];
-	return mapped ? mapped : (uint32_t)c;
-}
-
-// A Cyrillic LETTER in the code page -- what a word is made of, as opposed to
-// the quotes and the currency signs that share the upper half.
-static bool cp1251_is_letter(uint8_t c) { return c >= 0xC0 || c == 0xA8 || c == 0xB8; }
-
-static bool ascii_alnum(uint8_t c) {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
-// A whole word of high bytes, with no ASCII letter touching either end, is the
-// tell. An accent inside a Latin word always has letters beside it -- the u in
-// "Müller", the o in "Motörhead", the three umlauts in "ÄÖÜX" -- while a
-// Cyrillic word written as 1251 runs from one space to the next without an
-// ASCII letter in sight. Two letters is enough of a word; the high bytes that
-// are punctuation in both code pages are neither evidence nor objection.
-static bool looks_like_cp1251(const uint8_t *data, size_t len) {
-	size_t i = 0;
-	while (i < len && data[i]) {
-		if (!cp1251_is_letter(data[i])) {
-			i++;
-			continue;
-		}
-
-		size_t start = i;
-		while (i < len && data[i] && cp1251_is_letter(data[i])) {
-			i++;
-		}
-
-		bool free_left = start == 0 || !ascii_alnum(data[start - 1]);
-		bool free_right = i >= len || data[i] == 0 || !ascii_alnum(data[i]);
-		if (i - start >= 2 && free_left && free_right) {
-			return true;
-		}
-	}
-	return false;
-}
-
-// The same bytes as UTF-8, read through the code page.
-static void cp1251_to_utf8(const uint8_t *data, size_t len, char *out, size_t out_size) {
-	size_t oi = 0;
-	for (size_t i = 0; i < len && data[i]; i++) {
-		uint32_t code = cp1251_code(data[i]);
-		if (code < 0x80) {
-			if (oi + 1 >= out_size) {
-				break;
-			}
-			out[oi++] = (char)code;
-		} else if (code < 0x800) {
-			if (oi + 2 >= out_size) {
-				break;
-			}
-			out[oi++] = (char)(0xC0 | (code >> 6));
-			out[oi++] = (char)(0x80 | (code & 0x3F));
-		} else {
-			if (oi + 3 >= out_size) {
-				break;
-			}
-			out[oi++] = (char)(0xE0 | (code >> 12));
-			out[oi++] = (char)(0x80 | ((code >> 6) & 0x3F));
-			out[oi++] = (char)(0x80 | (code & 0x3F));
-		}
-	}
-	out[oi] = '\0';
-}
-
 // Decodes ID3v2 frame text (encoding byte 0x00-0x03) into UTF-8.
 static void id3_decode_text(uint8_t encoding, const uint8_t *data, size_t len, char *out, size_t out_size) {
 	if (out_size == 0)
@@ -760,35 +639,9 @@ static void id3_decode_text(uint8_t encoding, const uint8_t *data, size_t len, c
 		return;
 
 	switch (encoding) {
-	case 0x00: { // ISO-8859-1 (Latin-1), or UTF-8 or Windows-1251 pretending to be it
-		if (text_is_wide_utf8(data, len)) {
-			size_t copy_len = strnlen((const char *)data, len);
-			if (copy_len > out_size - 1) {
-				copy_len = out_size - 1;
-			}
-			memcpy(out, data, copy_len);
-			out[copy_len] = '\0';
-			break;
-		}
-		if (looks_like_cp1251(data, len)) {
-			cp1251_to_utf8(data, len, out, out_size);
-			break;
-		}
-		size_t oi = 0;
-		for (size_t i = 0; i < len && oi + 2 < out_size; i++) {
-			uint8_t c = data[i];
-			if (c == 0)
-				break;
-			if (c < 0x80) {
-				out[oi++] = (char)c;
-			} else {
-				out[oi++] = (char)(0xC0 | (c >> 6));
-				out[oi++] = (char)(0x80 | (c & 0x3F));
-			}
-		}
-		out[oi] = '\0';
+	case 0x00: // ISO-8859-1 (Latin-1), or UTF-8, Japanese or Windows-1251 pretending to be it
+		tagtext_guess(data, len, out, out_size);
 		break;
-	}
 	case 0x01: { // UTF-16 with BOM
 		bool big_endian = false;
 		size_t offset = 0;
@@ -801,11 +654,11 @@ static void id3_decode_text(uint8_t encoding, const uint8_t *data, size_t len, c
 				offset = 2;
 			}
 		}
-		utf16_to_utf8(data + offset, len - offset, big_endian, out, out_size);
+		tagtext_utf16(data + offset, len - offset, big_endian, out, out_size);
 		break;
 	}
 	case 0x02: // UTF-16BE, no BOM
-		utf16_to_utf8(data, len, true, out, out_size);
+		tagtext_utf16(data, len, 1, out, out_size);
 		break;
 	case 0x03: // UTF-8
 	default: {
@@ -952,16 +805,43 @@ static void id3_lyrics_uslt(const uint8_t *buf, size_t len) {
 }
 
 // COMM: encoding, language, a short description, then the comment. Where
-// Mp3tag and most audiobook tools put the publisher's summary.
-static void id3_description_comm(const uint8_t *buf, size_t len) {
+// Mp3tag and most audiobook tools put the publisher's summary, and where
+// iTunes / Music.app writes `iTunNORM` on an AIFF / AIFF-C file.
+static void id3_comm(song_metadata_t *out, const uint8_t *buf, size_t len) {
 	if (len < 5) {
 		return;
 	}
 	uint8_t encoding = buf[0];
-	size_t pos = 4 + id3_skip_string(encoding, buf + 4, len - 4);
+	bool wide = encoding == 0x01 || encoding == 0x02;
+	size_t skip = id3_skip_string(encoding, buf + 4, len - 4);
+	size_t pos = 4 + skip;
 	if (pos >= len) {
 		return;
 	}
+
+	char desc[48] = {0};
+	size_t desc_len = skip >= (wide ? 2u : 1u) ? skip - (wide ? 2u : 1u) : 0;
+	if (desc_len > 0) {
+		id3_decode_text(encoding, buf + 4, desc_len, desc, sizeof(desc));
+	}
+
+	if (strcasecmp(desc, "iTunNORM") == 0) {
+		if (soundcheck_wanted) {
+			char sc_text[256];
+			id3_decode_text(encoding, buf + pos, len - pos, sc_text, sizeof(sc_text));
+			soundcheck_field(out, sc_text);
+		}
+		return;
+	}
+	// Do not hand Apple's internal iTunSMPB / iTunPGAP hex comments off as the
+	// book summary when `description_wanted` is active.
+	if (strncasecmp(desc, "iTun", 4) == 0) {
+		return;
+	}
+	if (!description_wanted) {
+		return;
+	}
+
 	size_t out_size = (len - pos) * 2 + 16;
 	char *text = malloc(out_size);
 	if (!text) {
@@ -1053,8 +933,10 @@ static void id3_txxx(song_metadata_t *out, uint8_t encoding, const uint8_t *data
 		copy_bounded(out->series, sizeof(out->series), text);
 	} else if (strcmp(key, "SERIES-PART") == 0 || strcmp(key, "SERIES_PART") == 0 || strcmp(key, "SERIESPART") == 0) {
 		copy_bounded(out->series_part, sizeof(out->series_part), text);
-	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0) {
+	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0 || strcmp(key, "R128_TRACK_GAIN") == 0) {
 		replaygain_field(out, key, text, strlen(text));
+	} else if (soundcheck_wanted && strcmp(key, "ITUNNORM") == 0) {
+		soundcheck_field(out, text);
 	} else if (strcmp(key, "COMPILATION") == 0) {
 		out->compilation = flag_is_set(text, strlen(text));
 	} else if ((strcmp(key, "ALBUM ARTIST") == 0 || strcmp(key, "ALBUMARTIST") == 0 || strcmp(key, "ALBUM_ARTIST") == 0) &&
@@ -1212,6 +1094,15 @@ static void fill_missing(song_metadata_t *out, const song_metadata_t *from) {
 		out->track_peak = from->track_peak;
 	if (out->album_peak == 0)
 		out->album_peak = from->album_peak;
+	if (out->track_true_peak == 0)
+		out->track_true_peak = from->track_true_peak;
+	if (out->album_true_peak == 0)
+		out->album_true_peak = from->album_true_peak;
+	if (!out->has_soundcheck && from->has_soundcheck) {
+		out->has_soundcheck = true;
+		out->soundcheck_gain_db = from->soundcheck_gain_db;
+		out->soundcheck_peak = from->soundcheck_peak;
+	}
 }
 
 // Reads an ID3v2 tag at the current position of `f` -- the start of an MP3, or
@@ -1369,7 +1260,7 @@ static bool read_id3v2(FILE *f, song_metadata_t *out) {
 					  strcmp(frame_id, "TXXX") == 0 || strcmp(frame_id, "TCMP") == 0;
 
 		bool lyrics_frame = lyrics_wanted && (strcmp(frame_id, "USLT") == 0 || strcmp(frame_id, "SYLT") == 0);
-		bool comment_frame = description_wanted && strcmp(frame_id, "COMM") == 0;
+		bool comment_frame = (description_wanted || soundcheck_wanted) && strcmp(frame_id, "COMM") == 0;
 
 		if (!wanted && !lyrics_frame && !comment_frame) {
 			if (!id3s_read(&s, NULL, frame_size))
@@ -1429,7 +1320,7 @@ static bool read_id3v2(FILE *f, song_metadata_t *out) {
 		}
 
 		if (comment_frame) {
-			id3_description_comm(data, len);
+			id3_comm(out, data, len);
 		} else if (lyrics_frame) {
 			if (strcmp(frame_id, "USLT") == 0) {
 				id3_lyrics_uslt(data, len);
@@ -1567,8 +1458,9 @@ static int read_id3v2_chain(FILE *f, song_metadata_t *out) {
 	return tags;
 }
 
-// Copies up to `max_src_len` raw ISO-8859-1 bytes from `src`, trimming
-// trailing spaces, and decodes them into `dst` as UTF-8.
+// Copies up to `max_src_len` raw bytes from `src`, trimming trailing spaces,
+// and decodes them into `dst` as UTF-8. ID3v1 has no encoding byte at all,
+// which is why the code page has to be worked out from the bytes.
 static void set_field_bounded(char *dst, size_t dst_size, const char *src, size_t max_src_len) {
 	size_t len = 0;
 	while (len < max_src_len && src[len] != '\0')
@@ -1814,7 +1706,7 @@ static void read_flac_metadata(const char *filepath, song_metadata_t *out) {
 //
 // RIFF INFO, the native AIFF and .dff text: taken as UTF-8 when it is
 // well-formed UTF-8, and otherwise as the single-byte text an ID3v1 tag holds
-// (Latin-1, or Windows-1251 -- see id3_decode_text).
+// (Latin-1, Windows-1251 or Japanese -- see id3_decode_text).
 // ---------------------------------------------------------------------------
 
 // One value into `out` as UTF-8. The value is usually NUL-terminated and
@@ -1824,7 +1716,7 @@ static void info_text(const char *raw, size_t len, char *out, size_t out_size) {
 	while (len > 0 && raw[len - 1] == ' ') {
 		len--;
 	}
-	if (text_is_utf8((const uint8_t *)raw, len)) {
+	if (tagtext_is_utf8((const uint8_t *)raw, len)) {
 		size_t copy_len = len < out_size - 1 ? len : out_size - 1;
 		memcpy(out, raw, copy_len);
 		out[copy_len] = '\0';
@@ -2156,7 +2048,8 @@ static void read_aiff_metadata(const char *filepath, song_metadata_t *out) {
 		return;
 
 	uint8_t form[12];
-	if (fread(form, 1, sizeof(form), f) != sizeof(form) || memcmp(form, "FORM", 4) != 0) {
+	if (fread(form, 1, sizeof(form), f) != sizeof(form) || memcmp(form, "FORM", 4) != 0 ||
+		(memcmp(form + 8, "AIFF", 4) != 0 && memcmp(form + 8, "AIFC", 4) != 0)) {
 		fclose(f);
 		return;
 	}
@@ -2183,7 +2076,10 @@ static void read_aiff_metadata(const char *filepath, song_metadata_t *out) {
 			break;
 		}
 		if ((memcmp(ch, "ID3 ", 4) == 0 || memcmp(ch, "id3 ", 4) == 0) && !id3_read) {
+			bool prev_sc = soundcheck_wanted;
+			soundcheck_wanted = true;
 			id3_read = read_id3v2(f, out);
+			soundcheck_wanted = prev_sc;
 		} else if (memcmp(ch, "NAME", 4) == 0 || memcmp(ch, "AUTH", 4) == 0) {
 			char text[256];
 			size_t len = size < sizeof(text) - 1 ? size : sizeof(text) - 1;
@@ -2299,6 +2195,7 @@ static void read_mp4_metadata(const char *filepath, song_metadata_t *out) {
 	snprintf(out->artist, sizeof(out->artist), "%s", mp4_tag_artist(m));
 	snprintf(out->album_artist, sizeof(out->album_artist), "%s", mp4_tag_album_artist(m));
 	out->compilation = mp4_tag_compilation(m);
+	out->is_explicit = mp4_tag_advisory(m) == 1;
 	snprintf(out->album, sizeof(out->album), "%s", mp4_tag_album(m));
 	snprintf(out->genre, sizeof(out->genre), "%s", mp4_tag_genre(m));
 	out->year = mp4_tag_year(m);
@@ -2329,6 +2226,15 @@ static void read_mp4_metadata(const char *filepath, song_metadata_t *out) {
 	}
 	if ((value = mp4_tag_freeform(m, "replaygain_album_peak")) != NULL && value[0]) {
 		replaygain_field(out, "REPLAYGAIN_ALBUM_PEAK", value, strlen(value));
+	}
+	if ((value = mp4_tag_freeform(m, "replaygain_track_true_peak")) != NULL && value[0]) {
+		replaygain_field(out, "REPLAYGAIN_TRACK_TRUE_PEAK", value, strlen(value));
+	}
+	if ((value = mp4_tag_freeform(m, "replaygain_album_true_peak")) != NULL && value[0]) {
+		replaygain_field(out, "REPLAYGAIN_ALBUM_TRUE_PEAK", value, strlen(value));
+	}
+	if ((value = mp4_tag_itunnorm(m)) != NULL && value[0]) {
+		soundcheck_field(out, value);
 	}
 
 	mp4_close(m);
@@ -2516,7 +2422,7 @@ static void clean_text(char *s, size_t size) {
 	size_t len = strlen(s);
 	bool bad = false;
 	for (size_t i = 0; i < len && !bad;) {
-		size_t n = utf8_sequence_length((uint8_t)s[i]);
+		size_t n = tagtext_utf8_length((uint8_t)s[i]);
 		if (n == 0) {
 			bad = true;
 			break;
@@ -2618,11 +2524,13 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 		read_ape_metadata(filepath, out);
 		break;
 	default: {
-		// WAV, which audio.c plays itself, and what libsndfile reads.
-		unsigned char magic[4] = {0};
+		// WAV, which audio.c plays itself, and what libsndfile reads (AIFF /
+		// AIFF-C, or an AIFF misnamed `.wav` when libsndfile is absent).
+		unsigned char magic[8] = {0};
 		FILE *f = fopen(filepath, "rb");
 		if (f) {
-			if (fread(magic, 1, 4, f) != 4) {
+			size_t got = fread(magic, 1, sizeof(magic), f);
+			if (got < 4) {
 				memset(magic, 0, sizeof(magic));
 			}
 			fclose(f);
@@ -2633,6 +2541,8 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 			read_aiff_metadata(filepath, out);
 		} else if (memcmp(magic, "caff", 4) == 0) {
 			read_caf_metadata(filepath, out);
+		} else if (memcmp(magic + 4, "ftyp", 4) == 0) {
+			read_mp4_metadata(filepath, out);
 		}
 		break;
 	}

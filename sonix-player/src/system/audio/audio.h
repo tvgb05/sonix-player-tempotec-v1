@@ -121,11 +121,30 @@ unsigned audio_loop_turns(void);
 void audio_set_gapless(bool enabled);
 bool audio_get_gapless(void);
 
-// Fade: ramp the last seconds of a track down to silence and the first seconds
-// of the next up from it. One decoder means the two cannot truly overlap, so
-// this is the ramp-out/ramp-in version of the effect. `seconds` is clamped to
-// 1..12.
+// Fade & Crossfade:
+//   AUDIO_FADE_OUT_IN: ramp the last seconds of a track down to silence and the
+//     first seconds of the next up from it.
+//   AUDIO_FADE_CROSSFADE: overlap the last seconds of the outgoing track with
+//     the first seconds of the incoming track on automatic track transitions
+//     using an equal-power curve; manual skips cut cleanly without crossfading.
+typedef enum {
+	AUDIO_FADE_OUT_IN = 0,
+	AUDIO_FADE_CROSSFADE = 1,
+} audio_fade_mode_t;
+
 void audio_set_fade(bool enabled, int seconds);
+void audio_set_fade_mode(audio_fade_mode_t mode);
+audio_fade_mode_t audio_get_fade_mode(void);
+bool audio_crossfade_active(void);
+int audio_fade_seconds(void);
+
+// Staging & handoff for overlapping automatic crossfade transitions.
+// `audio_stage_crossfade_next` is called from the UI thread once the upcoming
+// track path and its ReplayGain Q15 multiplier are known; NULL or "" clears it.
+void audio_stage_crossfade_next(const char *filepath, int replaygain_q15);
+void audio_clear_crossfade_next(void);
+bool audio_take_crossfade_handoff(char *out_path, size_t out_size);
+void audio_set_crossfade_handoff_hook(void (*hook)(void));
 
 void audio_resume();
 
@@ -177,6 +196,23 @@ void audio_get_stream_codec(char *out, size_t size);
 int audio_get_dsd_multiple(void);
 
 void audio_seek(double seconds);
+
+// The A-B loop, on the track that is playing. A is where the loop starts and
+// B where it ends: with both points set and the playback reaching B, the
+// file winds back to A and the stretch plays again. The points are set from
+// the player's menu, at the position the player reports, on any track.
+//
+// A point is -1 while unset; the loop is live exactly when 0 <= A < B. The
+// points belong to the track and go when another one starts. A scrub that
+// carries the playhead to B or past it leaves the loop armed off -- the
+// points stay, and the loop takes over again when the playhead comes back
+// inside the region.
+void audio_ab_set_a(double seconds);
+void audio_ab_set_b(double seconds);
+void audio_ab_clear(void);
+bool audio_ab_loop_active(void);
+double audio_ab_a(void);
+double audio_ab_b(void);
 
 // Playback speed. 1.0 is normal; anything else goes through a time stretcher,
 // so the pitch does not move -- see speed.h. Only the 16-bit path honours it,
@@ -233,18 +269,26 @@ bool audio_external_begin(int sample_rate, int channels, int bits);
 //
 // Needed by the emulator, which has the opposite problem to the one the 750 ms
 // solve: a game must sound the button press now, and the short buffer doubles
-// as its metronome -- writing one frame's samples to a blocking PCM lets ALSA
+// as its clock -- writing one frame's samples to a blocking PCM lets ALSA
 // keep the pace of 59.73 frames per second.
 bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms);
 
 // Exclusive sources must not reuse or close another external source's PCM.
 bool audio_external_is_active(void);
 bool audio_external_begin_exclusive_latency(int sample_rate, int channels, int bits, int buffer_ms);
+// Private PCM lease: while held, even legacy external callers cannot join,
+// write to, or close this stream. Use a stable non-NULL address as the owner.
+bool audio_external_begin_owned(const void *owner, int sample_rate, int channels, int bits, int buffer_ms);
+int audio_external_write_owned(const void *owner, const void *frames, int count);
+void audio_external_end_owned(const void *owner);
 // Writes interleaved frames without modifying the caller's buffer. If the USB
 // output's volume relies on software attenuation, it is applied to a private
 // copy here so external sources (including Bluetooth RX) follow the same level
 // as decoded tracks.
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
+
+typedef void (*audio_pcm_tap_cb_t)(const void *buf, int frames, int sample_rate, int channels, int bits);
+void audio_set_pcm_tap_cb(audio_pcm_tap_cb_t cb);
 
 #endif // AUDIO_H

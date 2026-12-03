@@ -27,11 +27,14 @@
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/device/sysserver.h"
 #include "src/system/audio/usbaudio.h"
+#include "src/system/audio/tapepads.h"
+#include "src/system/audio/taperecorder.h"
 #include "src/system/audio/usbhostmode.h"
 #include "src/system/audio/usbhostprobe.h"
 #include "src/system/audio/waveform.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/wifitransfer.h"
+#include "src/system/streaming/networkmusic.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/streaming/radio.h"
 #include "src/gui/nowplaying/cover.h"
@@ -80,6 +83,7 @@ static char sd_device[128];
 static char sd_mount[256];
 
 static atomic_bool storage_active;
+static bool storage_saw_vbus;
 // True from reservation until the external-host trial has restored the PHY
 // and Type-C mode. The watcher reads it without taking storage_lock.
 static atomic_bool external_host_reserved;
@@ -256,29 +260,124 @@ bool usb_dac_mode(void) {
 	return dac_owns_usb;
 }
 
+static pthread_mutex_t mode_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mode_cond = PTHREAD_COND_INITIALIZER;
+static usb_mode_t cached_mode = USB_MODE_MUSIC;
+static bool mode_initialized = false;
+static usb_mode_t desired_mode = USB_MODE_MUSIC;
+static bool mode_request_pending = false;
+static bool mode_busy = false;
+static bool mode_worker_started = false;
+static unsigned mode_serial = 0;
+
+static void *mode_worker(void *arg) {
+	(void)arg;
+	thread_be_background("usb mode");
+	for (;;) {
+		pthread_mutex_lock(&mode_lock);
+		while (!mode_request_pending) {
+			pthread_cond_wait(&mode_cond, &mode_lock);
+		}
+		usb_mode_t target = desired_mode;
+		mode_request_pending = false;
+		mode_busy = true;
+		mode_serial++;
+		pthread_mutex_unlock(&mode_lock);
+
+		switch (target) {
+		case USB_MODE_MUSIC:
+			usbdac_stop();
+			usb_storage_restore_manual();
+			usb_set_dac_mode(false);
+			break;
+		case USB_MODE_DAC:
+			usb_storage_restore_manual();
+			usbdac_start();
+			break;
+		case USB_MODE_STORAGE:
+			usbdac_stop();
+			usb_storage_export_manual();
+			break;
+		}
+
+		pthread_mutex_lock(&mode_lock);
+		mode_busy = false;
+		mode_serial++;
+		pthread_mutex_unlock(&mode_lock);
+	}
+	return NULL;
+}
+
+static void ensure_mode_worker_locked(void) {
+	if (mode_worker_started) {
+		return;
+	}
+	pthread_t thr;
+	if (pthread_create(&thr, NULL, mode_worker, NULL) == 0) {
+		pthread_detach(thr);
+		mode_worker_started = true;
+	}
+}
+
 usb_mode_t usb_get_mode(void) {
-	return (usb_mode_t)config_get_int("system", "usb_mode", (int)USB_MODE_MUSIC);
+	pthread_mutex_lock(&mode_lock);
+	if (!mode_initialized) {
+		int m = (int)config_get_int("system", "usb_mode", (int)USB_MODE_MUSIC);
+		if (m < USB_MODE_MUSIC || m > USB_MODE_STORAGE) {
+			m = USB_MODE_MUSIC;
+		}
+		cached_mode = (usb_mode_t)m;
+		desired_mode = cached_mode;
+		mode_initialized = true;
+	}
+	usb_mode_t m = cached_mode;
+	pthread_mutex_unlock(&mode_lock);
+	return m;
 }
 
 void usb_set_mode(usb_mode_t mode) {
+	if (mode < USB_MODE_MUSIC || mode > USB_MODE_STORAGE) {
+		mode = USB_MODE_MUSIC;
+	}
 	config_set_int("system", "usb_mode", (int)mode);
 	config_save();
 
-	switch (mode) {
-	case USB_MODE_MUSIC:
-		usbdac_stop();
-		usb_storage_restore_manual();
-		usb_set_dac_mode(false);
-		break;
-	case USB_MODE_DAC:
-		usb_storage_restore_manual();
-		usbdac_start();
-		break;
-	case USB_MODE_STORAGE:
-		usbdac_stop();
-		usb_storage_export_manual();
-		break;
+	pthread_mutex_lock(&mode_lock);
+	cached_mode = mode;
+	mode_initialized = true;
+	desired_mode = mode;
+	mode_request_pending = true;
+	mode_serial++;
+	ensure_mode_worker_locked();
+	pthread_cond_signal(&mode_cond);
+	pthread_mutex_unlock(&mode_lock);
+}
+
+void usb_apply_boot_mode(void) {
+	usb_mode_t boot_mode = usb_get_mode();
+	if (boot_mode == USB_MODE_DAC || boot_mode == USB_MODE_STORAGE) {
+		pthread_mutex_lock(&mode_lock);
+		desired_mode = boot_mode;
+		mode_request_pending = true;
+		mode_serial++;
+		ensure_mode_worker_locked();
+		pthread_cond_signal(&mode_cond);
+		pthread_mutex_unlock(&mode_lock);
 	}
+}
+
+bool usb_mode_switching(void) {
+	pthread_mutex_lock(&mode_lock);
+	bool busy = mode_busy || mode_request_pending;
+	pthread_mutex_unlock(&mode_lock);
+	return busy;
+}
+
+unsigned usb_mode_serial(void) {
+	pthread_mutex_lock(&mode_lock);
+	unsigned s = mode_serial;
+	pthread_mutex_unlock(&mode_lock);
+	return s;
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +826,14 @@ bool usb_gadget_yield_to_adb(void) {
 	return ok;
 }
 
+static void unbind_adb_gadget(void) {
+	FILE *f = fopen(ADB_GADGET "/UDC", "w");
+	if (f) {
+		fputs("\n", f);
+		fclose(f);
+	}
+}
+
 // Called after ADB shuts down. Its stop script also unmounts the whole
 // configfs, so the gadget is rebuilt from nothing.
 //
@@ -739,11 +846,7 @@ void usb_gadget_reclaim_from_adb(void) {
 		// The composite restore binds ADB's gadget again, and with adbd gone
 		// that gadget has nothing left to carry but still holds the controller.
 		if (!adb_is_running()) {
-			FILE *f = fopen(ADB_GADGET "/UDC", "w");
-			if (f) {
-				fputs("\n", f);
-				fclose(f);
-			}
+			unbind_adb_gadget();
 		}
 		ensure_storage_gadget();
 	}
@@ -766,6 +869,9 @@ void usb_gadget_reclaim_from_adb(void) {
 // nothing is written unless the gadget is ready to bind (its functionfs is
 // mounted, which adbd needs before it can write its descriptors).
 static void adb_keep_controller(void) {
+	if (storage_active || usb_get_mode() != USB_MODE_MUSIC) {
+		return;
+	}
 	if (!adb_switched_on() || adb_gadget_bound() || access(ADB_GADGET "/functions/ffs.adb", F_OK) != 0) {
 		return;
 	}
@@ -992,15 +1098,11 @@ static bool resume_card(bool host_changed_card) {
 	return true;
 }
 
-// Hands the card to the host only after a normal, verified unmount and an
-// exclusive claim. A failed attempt rolls back; it is not repeated every poll.
-static bool storage_export(void) {
-	fprintf(stderr, "usb: host attached, preparing to export %s\n", sd_device);
-	if (!storage_usb_begin()) return false; // shutdown already owns the card
-	storage_active = true; // keep the card supervisor from remounting mid-export
-	storage_usb_end();
-
+static void release_card_holders(void) {
+	taperecorder_finish(); // no new card job can start once export is marked active
+	tapepads_release_card();
 	wifitransfer_release_card();
+	networkmusic_release_card();
 	device_state_note_storage_gone();
 	audio_stop_and_wait(2000);
 	waveform_set_cache_dir(NULL);
@@ -1012,6 +1114,18 @@ static bool storage_export(void) {
 	btlog_card_release();
 	cover_set_cache_dir(NULL);
 	radio_store_close();
+}
+
+// Hands the card to the host only after a normal, verified unmount and an
+// exclusive claim. A failed attempt rolls back; it is not repeated every poll.
+// Retained for the storage rollback test harness (auto-export is disabled in usb_thread).
+__attribute__((unused)) static bool storage_export(void) {
+	fprintf(stderr, "usb: host attached, preparing to export %s\n", sd_device);
+	if (!storage_usb_begin()) return false; // shutdown already owns the card
+	storage_active = true; // keep the card supervisor from remounting mid-export
+	storage_usb_end();
+
+	release_card_holders();
 
 	bool unmounted = false;
 	export_claim_fd = usbexport_detach_and_claim(sd_device, sd_mount, &unmounted);
@@ -1087,18 +1201,6 @@ static bool take_card_back(const char *why) {
 	return ok;
 }
 
-typedef enum { EXPORT_SKIPPED, EXPORT_FAILED, EXPORT_OK } export_result_t;
-// The watcher's own export and restore, under the same lock.
-static export_result_t locked_export(void) {
-	pthread_mutex_lock(&storage_lock);
-	export_result_t result = EXPORT_SKIPPED;
-	if (!usb_external_host_reserved() && !dac_owns_usb && !usbaudio_handover_pending()) {
-		result = storage_export() ? EXPORT_OK : EXPORT_FAILED;
-	}
-	pthread_mutex_unlock(&storage_lock);
-	return result;
-}
-
 static bool locked_restore(void) {
 	pthread_mutex_lock(&storage_lock);
 	bool ok = !storage_active || storage_restore();
@@ -1124,27 +1226,19 @@ bool usb_storage_export_manual(void) {
 		return false;
 	}
 	storage_active = true;
+	storage_saw_vbus = vbus_present() || udc_configured();
 	storage_usb_end();
 
-	wifitransfer_release_card();
-	device_state_note_storage_gone();
-	audio_stop_and_wait(2000);
-	waveform_set_cache_dir(NULL);
-	sonixlink_set_thumbs_path(NULL);
-	library_close();
-	audiobookdb_close();
-	geniusdb_close();
-	logging_suspend_for_usb();
-	btlog_card_release();
-	cover_set_cache_dir(NULL);
-	radio_store_close();
+	release_card_holders();
 	sync();
 
 	bool unmounted = false;
 	export_claim_fd = usbexport_detach_and_claim(sd_device, sd_mount, &unmounted);
 	if (export_claim_fd < 0) {
 		fprintf(stderr, "usb: manual export abandoned; card was%s unmounted\n", unmounted ? "" : " not");
+		storage_saw_vbus = false;
 		(void)resume_card(false);
+		if (!suppress_popups) gui_post(popup_export_failed_cb, NULL);
 		pthread_mutex_unlock(&storage_lock);
 		return false;
 	}
@@ -1153,10 +1247,13 @@ bool usb_storage_export_manual(void) {
 		close(export_claim_fd);
 		export_claim_fd = -1;
 		storage_active = false;
+		storage_saw_vbus = false;
 		pthread_mutex_unlock(&storage_lock);
 		return false;
 	}
 
+	// Unbind ADB gadget if it holds the controller so android0 can bind cleanly.
+	unbind_adb_gadget();
 	ensure_storage_gadget();
 
 	export_mode = EXPORT_OWN_GADGET;
@@ -1167,13 +1264,16 @@ bool usb_storage_export_manual(void) {
 		fprintf(stderr, "usb: manual medium insertion failed; clearing LUN\n");
 		write_lun("");
 		export_mode = EXPORT_NONE;
+		storage_saw_vbus = false;
 		(void)resume_card(false);
 		gadget_unbind();
+		if (!suppress_popups) gui_post(popup_export_failed_cb, NULL);
 		pthread_mutex_unlock(&storage_lock);
 		return false;
 	}
 
 	storage_reenumerate();
+	owner_changed();
 	fprintf(stderr, "usb: manual storage export succeeded for %s\n", sd_device);
 	if (!suppress_popups) gui_post(popup_connected_cb, NULL);
 
@@ -1184,6 +1284,7 @@ bool usb_storage_export_manual(void) {
 bool usb_storage_restore_manual(void) {
 	pthread_mutex_lock(&storage_lock);
 	if (!storage_active && export_mode == EXPORT_NONE) {
+		storage_saw_vbus = false;
 		pthread_mutex_unlock(&storage_lock);
 		return true;
 	}
@@ -1195,6 +1296,8 @@ bool usb_storage_restore_manual(void) {
 
 	bool restored = resume_card(true);
 	storage_active = false;
+	storage_saw_vbus = false;
+	owner_changed();
 	pthread_mutex_unlock(&storage_lock);
 	return restored;
 }
@@ -1273,7 +1376,8 @@ static void *usb_thread(void *arg) {
 		}
 
 		pthread_mutex_lock(&storage_lock);
-		if (!usb_external_host_reserved() && !dac_owns_usb && !usbaudio_handover_pending()) {
+		if (!usb_external_host_reserved() && !dac_owns_usb && !usbaudio_handover_pending() &&
+		    !storage_active && usb_get_mode() == USB_MODE_MUSIC) {
 			adb_keep_controller();
 		}
 		pthread_mutex_unlock(&storage_lock);
@@ -1287,13 +1391,18 @@ static void *usb_thread(void *arg) {
 		bool vbus = vbus_present() || udc_configured();
 
 		if (!vbus) {
-			if (storage_active) {
+			pthread_mutex_lock(&storage_lock);
+			if (storage_active && storage_saw_vbus && !(vbus_present() || udc_configured())) {
 				fprintf(stderr, "usb: cable unplugged while storage active, restoring card\n");
-				usb_storage_restore_manual();
-				if (usb_get_mode() == USB_MODE_DAC) {
-					usbdac_start();
-				}
+				write_lun("");
+				export_mode = EXPORT_NONE;
+				gadget_unbind();
+				resume_card(true);
+				storage_active = false;
+				storage_saw_vbus = false;
+				owner_changed();
 			}
+			pthread_mutex_unlock(&storage_lock);
 			if (exported) {
 				if (!locked_restore()) continue;
 				exported = false;
@@ -1341,6 +1450,12 @@ static void *usb_thread(void *arg) {
 			pthread_mutex_unlock(&storage_lock);
 			continue;
 		}
+
+		pthread_mutex_lock(&storage_lock);
+		if (storage_active) {
+			storage_saw_vbus = true;
+		}
+		pthread_mutex_unlock(&storage_lock);
 
 		// A cable turned up while the gadget was parked: put it back before
 		// anything else, or the host will never see this device.

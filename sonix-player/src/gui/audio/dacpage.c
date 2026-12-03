@@ -9,6 +9,7 @@
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/audio/usbdac.h"
 #include "src/system/device/usb.h"
@@ -18,6 +19,7 @@ lv_obj_t *dacpage_screen;
 static lv_obj_t *pill_music;
 static lv_obj_t *pill_dac;
 static lv_obj_t *pill_storage;
+static lv_obj_t *low_latency_switch;
 static lv_obj_t *big_icon;
 static lv_obj_t *format_label;
 static lv_obj_t *status_label;
@@ -25,6 +27,7 @@ static lv_obj_t *charge_btn;
 static lv_obj_t *charge_glyph;
 static lv_timer_t *poll_timer;
 static unsigned last_serial = (unsigned)-1;
+static unsigned last_usb_serial = (unsigned)-1;
 static lv_color_t status_normal_color; // the theme's colour, captured at build time
 
 static lv_obj_t *buffer_card;
@@ -34,7 +37,7 @@ static lv_point_t drag_start_pt;
 static int drag_start_val_idx;
 static bool is_dragging_value;
 
-static const int BUFFER_STEPS_MS[] = {40, 60, 80, 100, 120, 150, 200, 300, 500};
+static const int BUFFER_STEPS_MS[] = {46, 60, 80, 100, 120, 150, 200, 300, 500};
 #define BUFFER_STEP_COUNT (sizeof(BUFFER_STEPS_MS) / sizeof(BUFFER_STEPS_MS[0]))
 
 static int buffer_ms_to_index(int ms) {
@@ -154,6 +157,12 @@ static void refresh(void) {
 
 	lv_obj_set_style_text_color(status_label, status_normal_color, 0);
 
+	if (usb_mode_switching()) {
+		lv_label_set_text(format_label, "");
+		lv_label_set_text(status_label, tr("dac_turning_on_2"));
+		return;
+	}
+
 	if (mode == USB_MODE_MUSIC) {
 		lv_label_set_text(format_label, "");
 		lv_label_set_text(status_label, tr("dac_normal_mode"));
@@ -194,7 +203,7 @@ static void refresh(void) {
 		snprintf(text, sizeof(text), "%.1f kHz", st.sample_rate / 1000.0);
 	}
 	lv_label_set_text(format_label, text);
-	lv_label_set_text(status_label, tr("dac_playing"));
+	lv_label_set_text(status_label, tr(st.low_latency_fallback ? "dac_low_latency_fallback" : "dac_playing"));
 }
 
 static void poll_cb(lv_timer_t *timer) {
@@ -203,10 +212,12 @@ static void poll_cb(lv_timer_t *timer) {
 		return;
 	}
 	unsigned now = usbdac_serial();
-	if (now == last_serial) {
+	unsigned usb_now = usb_mode_serial();
+	if (now == last_serial && usb_now == last_usb_serial) {
 		return;
 	}
 	last_serial = now;
+	last_usb_serial = usb_now;
 	refresh();
 }
 
@@ -217,28 +228,32 @@ static void mode_pill_cb(lv_event_t *e) {
 	usb_mode_t new_mode = (usb_mode_t)(intptr_t)lv_event_get_user_data(e);
 	usb_set_mode(new_mode);
 	last_serial = (unsigned)-1;
+	last_usb_serial = (unsigned)-1;
 	refresh();
 }
 
-static bool leaving;
-
-// Leaves for real; the guard below lets the chevron through once `leaving` is
-// set. Deferred by one turn of the event loop because really_leave() runs from
-// inside the confirmation dialog's own handler, and navigating out from under a
-// dialog that is still closing leaves the screen change undone.
-static void leave_async(void *user) {
-	(void)user;
-	back_btn_cb(NULL);
-	leaving = false;
-}
-
-static void really_leave(void *user) {
-	(void)user;
-	usbdac_stop();
+static void apply_low_latency_from_switch(void) {
+	bool ll = lv_obj_has_state(low_latency_switch, LV_STATE_CHECKED);
+	usbdac_set_low_latency(ll);
+	apply_buffer_index(buffer_ms_to_index(ll ? BUFFER_STEPS_MS[0] : 80));
+	config_save();
 	last_serial = (unsigned)-1;
 	refresh();
-	leaving = true;
-	lv_async_call(leave_async, NULL);
+}
+
+static void low_latency_row_cb(lv_event_t *e) {
+	(void)e;
+	if (lv_obj_has_state(low_latency_switch, LV_STATE_CHECKED)) {
+		lv_obj_remove_state(low_latency_switch, LV_STATE_CHECKED);
+	} else {
+		lv_obj_add_state(low_latency_switch, LV_STATE_CHECKED);
+	}
+	apply_low_latency_from_switch();
+}
+
+static void low_latency_cb(lv_event_t *e) {
+	(void)e;
+	apply_low_latency_from_switch();
 }
 
 // Allow returning freely to home/menus without cutting off DAC mode
@@ -287,6 +302,7 @@ static lv_obj_t *corner_button(gui_config_t *cfg, int slot, const lv_image_dsc_t
 static void loaded_cb(lv_event_t *e) {
 	(void)e;
 	last_serial = (unsigned)-1;
+	last_usb_serial = (unsigned)-1;
 	refresh();
 }
 
@@ -318,6 +334,17 @@ void dacpage_init(gui_config_t *cfg) {
 		format_buffer_label(btext, sizeof(btext), BUFFER_STEPS_MS[cur_idx]);
 		lv_label_set_text(buffer_value, btext);
 	}
+
+	// Smaller ALSA buffering is opt-in. It is saved across boots and can be
+	// changed while the host is streaming; the worker reopens its output PCM
+	// on the next input block, using a standard-buffer fallback if needed.
+	low_latency_switch = NULL;
+	lv_obj_t *latency_row = settingsrow_toggle(container, "dac_low_latency", &low_latency_switch, low_latency_cb);
+	if (usbdac_low_latency_enabled()) {
+		lv_obj_add_state(low_latency_switch, LV_STATE_CHECKED);
+	}
+	lv_obj_set_clickable(latency_row, true);
+	lv_obj_add_event_cb(latency_row, low_latency_row_cb, LV_EVENT_CLICKED, NULL);
 
 	// Straight into the flex flow, with no alignment of its own: the container
 	// settingsrow_page() builds already centres its children on the cross axis,

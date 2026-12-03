@@ -20,7 +20,9 @@ int musicsettings_main_tiles(music_tile_id_t *out, int max);
 int musicsettings_hidden_tiles(music_tile_id_t *out, int max);
 void musicsettings_set_main_tiles(const music_tile_id_t *active, int active_count, const music_tile_id_t *hidden,
 								  int hidden_count);
-const char *musicsettings_tile_label(music_tile_id_t id);
+// What a saved arrangement means -- which tiles are on the page, in what order,
+// what waits in "Not in use" and what a name stands for -- is tilelayout.h's,
+// so that it can be read without a display.
 
 // The EQ and MSEB pages, so the control centre's quick buttons can open them
 // on a long press. They are settings pages like any other -- switch_screen()
@@ -47,6 +49,8 @@ lv_obj_t *musicsettings_soundfield_screen(void);
 lv_obj_t *musicsettings_crossfeed_screen(void);
 bool musicsettings_fade_enabled(void);
 void musicsettings_set_fade_enabled(bool enabled);
+bool musicsettings_crossfade_mode(void);
+void musicsettings_set_crossfade_mode(bool crossfade);
 
 // Which of the two shuffles "Play in random order" starts: with this on it is
 // the one that comes round again instead of stopping at the end of the deal.
@@ -57,8 +61,13 @@ bool musicsettings_playlists_first(void);
 
 bool musicsettings_endless_shuffle(void);
 
-// Whether a selection in the library lists may delete the tracks it holds from
-// the card. Off by default; Music > Settings > Library > Allow deleting tracks.
+// The A-B loop row in the now-playing menu. The loop itself is armed by
+// marking its two points, so this switch only decides whether the menu
+// reaches it: off, the row is not built. On by default.
+bool musicsettings_ab_loop_enabled(void);
+
+// Whether tracks may be deleted from library selections and the now-playing
+// menu. Off by default; Music > Settings > Library > Allow deleting tracks.
 bool musicsettings_allow_delete(void);
 
 bool musicsettings_high_gain(void);

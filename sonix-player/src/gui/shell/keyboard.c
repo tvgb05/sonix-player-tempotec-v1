@@ -102,6 +102,11 @@ struct keyboard_s {
 	// KB_T9_CAPS_TWO_LINE_MIN_H).
 	int row_h;
 
+	// The width the mode and accept keys were made at: what
+	// keyboard_fit_accept_text() must not go below, so a page which asks for
+	// the fit never ends up with a narrower "ok" than the one it had.
+	int wide_key_w;
+
 	// The two panels inside the tray: only one is visible, per
 	// [other] keyboard_t9 (see keyboard_refresh_type).
 	lv_obj_t *qwerty;
@@ -203,7 +208,17 @@ static lv_color_t kb_tray_color(void) {
 	if (theme_is_oled()) {
 		return theme()->screen_bg; // OLED fills nothing grey
 	}
+	if (theme_is_liquid_glass()) {
+		return theme()->panel; // the dark glass ground, drawn semi-transparent
+	}
 	return theme()->dark ? lv_color_make(22, 22, 22) : lv_color_make(206, 209, 216);
+}
+
+// The tray is a solid sheet in every theme but Liquid Glass, where it is a
+// pane of the same dark glass as the bars, letting the blurred sleeve behind
+// the page show through it.
+static lv_opa_t kb_tray_opa(void) {
+	return theme_is_liquid_glass() ? LV_OPA_80 : LV_OPA_COVER;
 }
 
 // How many keys a row of the panel carries now, and what the one at `col`
@@ -878,7 +893,12 @@ static lv_obj_t *kb_make_row(lv_obj_t *parent, int height) {
 	lv_obj_set_size(row, lv_pct(100), height);
 	lv_obj_set_style_bg_opa(row, 0, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
-	lv_obj_set_style_pad_all(row, 0, 0);
+	// Each key's Liquid Glass rim is an outline drawn just outside the key box,
+	// and the row clips children to its own box. The row is exactly as wide as
+	// its keys, so the first and last key's outer rims were cut. Inset the row
+	// 2px: the keys flex to fill, so they only shrink by a hair while the outer
+	// rims land inside the clip and close into full rounded rectangles.
+	lv_obj_set_style_pad_all(row, 2, 0);
 	lv_obj_set_style_pad_gap(row, 6, 0);
 	lv_obj_set_scrollable(row, false);
 	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -969,7 +989,7 @@ static void kb_refresh_theme(void) {
 		}
 		if (kb->tray) {
 			lv_obj_set_style_bg_color(kb->tray, kb_tray_color(), 0);
-			lv_obj_set_style_bg_opa(kb->tray, LV_OPA_COVER, 0);
+			lv_obj_set_style_bg_opa(kb->tray, kb_tray_opa(), 0);
 		}
 		kb_refresh_caps(kb);
 	}
@@ -1000,7 +1020,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	lv_obj_set_size(kb->tray, width, height);
 	lv_obj_align(kb->tray, LV_ALIGN_BOTTOM_MID, 0, 0);
 	lv_obj_set_style_bg_color(kb->tray, kb_tray_color(), 0);
-	lv_obj_set_style_bg_opa(kb->tray, LV_OPA_COVER, 0);
+	lv_obj_set_style_bg_opa(kb->tray, kb_tray_opa(), 0);
 	lv_obj_set_style_border_width(kb->tray, 0, 0);
 	lv_obj_set_style_radius(kb->tray, 0, 0);
 	lv_obj_set_style_pad_all(kb->tray, 8, 0);
@@ -1015,6 +1035,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	int index = 0;
 
 	kb->row_h = row_h;
+	kb->wide_key_w = wide_key_w;
 
 	// The two panels, stacked inside the tray: QWERTY and T9. Only one stays
 	// visible (keyboard_refresh_type), and every keyboard in the player
@@ -1227,6 +1248,44 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 }
 
 lv_obj_t *keyboard_obj(keyboard_t *kb) { return kb ? kb->tray : NULL; }
+
+// The word on the accept key, measured in the font it is drawn in, and the
+// air left either side of it. The shared key is 44 px wide on the compact
+// tray, which "ok" fits and a longer word does not: the notes page's
+// "create" hung out of its key on both sides. A fixed width cannot answer it,
+// because the word is drawn at whatever the text-size setting maps 26 to.
+#define KB_ACCEPT_TEXT_PAD 6
+
+void keyboard_fit_accept_text(keyboard_t *kb) {
+	if (!kb || !kb->accept_btn || !kb->t9_accept_btn) {
+		return;
+	}
+
+	// The label is the key's one text child. An accept icon has none, and is
+	// already fitted to its row (kb_fit_accept_icon).
+	lv_obj_t *label = NULL;
+	for (uint32_t i = 0; i < lv_obj_get_child_count(kb->accept_btn); i++) {
+		lv_obj_t *child = lv_obj_get_child(kb->accept_btn, i);
+		if (lv_obj_check_type(child, &lv_label_class)) {
+			label = child;
+			break;
+		}
+	}
+	if (!label) {
+		return;
+	}
+
+	lv_point_t size;
+	lv_text_get_size(&size, lv_label_get_text(label), lv_obj_get_style_text_font(label, LV_PART_MAIN),
+			lv_obj_get_style_text_letter_space(label, LV_PART_MAIN), 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+	int width = LV_MAX(kb->wide_key_w, (int)size.x + 2 * KB_ACCEPT_TEXT_PAD);
+
+	// The space and delete keys on the same row grow to fill what is left of
+	// it, so widening the accept key costs them the difference and nothing
+	// else moves. Both panels carry the same word, so both are widened.
+	lv_obj_set_width(kb->accept_btn, width);
+	lv_obj_set_width(kb->t9_accept_btn, width);
+}
 
 void keyboard_set_visible(keyboard_t *kb, bool visible) {
 	if (!kb || !kb->tray) {

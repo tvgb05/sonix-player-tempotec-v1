@@ -19,6 +19,7 @@
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
+#include "src/gui/settings/tilelayout.h"
 #include "src/gui/settings/listenbrainzsettings.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/library/music.h"
@@ -112,6 +113,19 @@ static lv_obj_t *dre_switch;
 // switch tells the audio engine how to behave at track boundaries; anything
 // that does not go through them is unaffected.
 static lv_obj_t *gapless_switch;
+
+// The A-B loop row in the now-playing menu. The loop itself has no global
+// on/off -- it is armed by marking its two points -- so this switch only
+// decides whether the menu row that reaches it is there at all: off hides it
+// for a listener who never marks points.
+static lv_obj_t *ab_loop_switch;
+
+static void ab_loop_toggle_cb(lv_event_t *e) {
+	(void)e;
+	bool on = lv_obj_has_state(ab_loop_switch, LV_STATE_CHECKED);
+	config_set_bool("player", "ab_loop", on);
+	config_save();
+}
 
 bool musicsettings_gapless_enabled(void) { return audio_get_gapless(); }
 
@@ -311,11 +325,18 @@ static void refresh_mseb_sliders(void) {
 static lv_obj_t *fade_screen;
 static lv_obj_t *fade_switch;
 static lv_obj_t *fade_card, *fade_value, *fade_slider;
+static lv_obj_t *fade_mode_card, *fade_mode_pills;
+static lv_obj_t *fade_mode_crossfade_pill, *fade_mode_sequential_pill;
+static lv_obj_t *fade_seq_note, *fade_xfade_note;
 
 // One second per step, one to ten.
 #define FADE_MIN_SECONDS 1
 #define FADE_MAX_SECONDS 10
 #define FADE_STEPS (FADE_MAX_SECONDS - FADE_MIN_SECONDS + 1)
+
+bool musicsettings_crossfade_mode(void) {
+	return (int)config_get_int("audio", "fade_mode", (int)AUDIO_FADE_CROSSFADE) == (int)AUDIO_FADE_CROSSFADE;
+}
 
 static int fade_seconds_setting(void) {
 	int v = (int)config_get_int("audio", "fade_seconds", 3);
@@ -329,19 +350,50 @@ static int fade_seconds_setting(void) {
 }
 
 static void fade_apply_setting(void) {
+	bool xfade = musicsettings_crossfade_mode();
+	audio_set_fade_mode(xfade ? AUDIO_FADE_CROSSFADE : AUDIO_FADE_OUT_IN);
 	audio_set_fade(config_get_bool("audio", "fade", false), fade_seconds_setting());
+	device_state_sync_crossfade();
 }
 
 static void fade_refresh_labels(void) {
+	if (!fade_switch) {
+		return;
+	}
 	lv_label_set_text_fmt(fade_value, "%d s", fade_seconds_setting());
 	bool on = config_get_bool("audio", "fade", false);
+	bool xfade = musicsettings_crossfade_mode();
 	if (on) {
 		lv_obj_add_state(fade_switch, LV_STATE_CHECKED);
 	} else {
 		lv_obj_remove_state(fade_switch, LV_STATE_CHECKED);
 	}
 	settingsrow_toggle_slider_expanded(fade_card, on);
+	if (fade_mode_card) {
+		lv_obj_set_hidden(fade_mode_card, !on);
+	}
+	if (fade_mode_crossfade_pill) {
+		settingsrow_pill_active(fade_mode_crossfade_pill, xfade);
+	}
+	if (fade_mode_sequential_pill) {
+		settingsrow_pill_active(fade_mode_sequential_pill, !xfade);
+	}
+	if (fade_xfade_note) {
+		lv_obj_set_hidden(fade_xfade_note, !xfade);
+	}
+	if (fade_seq_note) {
+		lv_obj_set_hidden(fade_seq_note, xfade);
+	}
 }
+
+void musicsettings_set_crossfade_mode(bool crossfade) {
+	config_set_int("audio", "fade_mode", crossfade ? (int)AUDIO_FADE_CROSSFADE : (int)AUDIO_FADE_OUT_IN);
+	config_save();
+	fade_apply_setting();
+	fade_refresh_labels();
+}
+
+static void refresh_active_chevrons(void);
 
 static void fade_toggle_cb(lv_event_t *e) {
 	(void)e;
@@ -349,6 +401,15 @@ static void fade_toggle_cb(lv_event_t *e) {
 	config_save();
 	fade_apply_setting();
 	fade_refresh_labels();
+	refresh_active_chevrons();
+}
+
+static void fade_mode_pick_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	int mode = (int)(intptr_t)lv_event_get_user_data(e);
+	musicsettings_set_crossfade_mode(mode == (int)AUDIO_FADE_CROSSFADE);
 }
 
 static void fade_slider_cb(lv_event_t *e) {
@@ -362,18 +423,30 @@ static void fade_slider_cb(lv_event_t *e) {
 
 static void build_fade_page(gui_config_t *cfg) {
 	fade_screen = lv_obj_create(NULL);
-	lv_obj_t *container = settingsrow_page(fade_screen, cfg, "fade");
+	lv_obj_t *container = settingsrow_page(fade_screen, cfg, "musicsettings_fade_crossfade");
+	settingsrow_title_corner_slots(settingsrow_page_title(fade_screen), cfg, 0);
 
 	fade_card = settingsrow_toggle_slider(container, "fade", FADE_STEPS, &fade_switch, &fade_value,
 										  &fade_slider, fade_toggle_cb, fade_slider_cb);
 	lv_slider_set_value(fade_slider, fade_seconds_setting() - FADE_MIN_SECONDS, LV_ANIM_OFF);
 
-	lv_obj_t *note = lv_label_create(container);
-	lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(note, lv_pct(100));
-	lv_obj_add_style(note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(note, &font_ui_22, 0);
-	lv_label_set_text(note, tr("musicsettings_fade_note"));
+	fade_mode_card = settingsrow_pills(container, "fade_mode", &fade_mode_pills);
+	fade_mode_crossfade_pill = settingsrow_pill(fade_mode_pills, "crossfade", AUDIO_FADE_CROSSFADE, fade_mode_pick_cb);
+	fade_mode_sequential_pill = settingsrow_pill(fade_mode_pills, "fade_sequential", AUDIO_FADE_OUT_IN, fade_mode_pick_cb);
+
+	fade_xfade_note = lv_label_create(container);
+	lv_label_set_long_mode(fade_xfade_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(fade_xfade_note, lv_pct(100));
+	lv_obj_add_style(fade_xfade_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(fade_xfade_note, &font_ui_22, 0);
+	lv_label_set_text(fade_xfade_note, tr("musicsettings_crossfade_note"));
+
+	fade_seq_note = lv_label_create(container);
+	lv_label_set_long_mode(fade_seq_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(fade_seq_note, lv_pct(100));
+	lv_obj_add_style(fade_seq_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(fade_seq_note, &font_ui_22, 0);
+	lv_label_set_text(fade_seq_note, tr("musicsettings_fade_note"));
 
 	fade_refresh_labels();
 	switcher_attach_back_gesture(fade_screen);
@@ -739,12 +812,16 @@ static void build_volume_limit_page(gui_config_t *cfg) {
 }
 
 // ---------------------------------------------------------------------------
-// Replay gain
+// ReplayGain and Sound Check (mutually exclusive)
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *rg_switch;
 static lv_obj_t *rg_card, *rg_pills;
 static lv_obj_t *rg_track_pill, *rg_album_pill, *rg_track_when_shuffled_pill;
+
+static lv_obj_t *sc_switch;
+static lv_obj_t *sc_card, *sc_pills;
+static lv_obj_t *sc_adaptive_pill, *sc_consistent_pill;
 
 static void rg_refresh(void) {
 	if (!rg_switch) {
@@ -765,23 +842,43 @@ static void rg_refresh(void) {
 	settingsrow_pill_active(rg_track_when_shuffled_pill, mode == REPLAYGAIN_TRACK_WHEN_SHUFFLED);
 }
 
+static void sc_refresh(void) {
+	if (!sc_switch) {
+		return;
+	}
+	soundcheck_mode_t mode = soundcheck_mode();
+	bool on = mode != SOUNDCHECK_OFF;
+
+	if (on) {
+		lv_obj_add_state(sc_switch, LV_STATE_CHECKED);
+		lv_obj_set_hidden(sc_pills, false);
+	} else {
+		lv_obj_remove_state(sc_switch, LV_STATE_CHECKED);
+		lv_obj_set_hidden(sc_pills, true);
+	}
+	settingsrow_pill_active(sc_adaptive_pill, mode == SOUNDCHECK_ADAPTIVE);
+	settingsrow_pill_active(sc_consistent_pill, mode == SOUNDCHECK_CONSISTENT);
+}
+
+static void normalization_refresh_ui(void) {
+	rg_refresh();
+	sc_refresh();
+}
+
 // Whatever the setting becomes, the track already loaded has to be re-measured
 // against it -- otherwise switching this on does nothing until the next song.
-static void rg_apply_to_loaded_track(void) {
-	device_state_t state;
-	device_state_get(&state);
-	replaygain_load(&state.metadata);
-}
+static void normalization_apply_to_loaded_track(void) { device_state_refresh_normalization(); }
 
 static void rg_toggle_cb(lv_event_t *e) {
 	(void)e;
 	bool on = lv_obj_has_state(rg_switch, LV_STATE_CHECKED);
-	// Switching it back on returns to whichever of the two modes was last
-	// chosen, rather than always to track gain.
-	replaygain_set_mode(on ? (replaygain_mode_t)config_get_int("audio", "replaygain_last", REPLAYGAIN_TRACK)
-						   : REPLAYGAIN_OFF);
-	rg_apply_to_loaded_track();
-	rg_refresh();
+	long last = config_get_int("audio", "replaygain_last", REPLAYGAIN_TRACK);
+	if (last < REPLAYGAIN_TRACK || last > REPLAYGAIN_TRACK_WHEN_SHUFFLED) {
+		last = REPLAYGAIN_TRACK;
+	}
+	replaygain_set_mode(on ? (replaygain_mode_t)last : REPLAYGAIN_OFF);
+	normalization_apply_to_loaded_track();
+	normalization_refresh_ui();
 }
 
 static void rg_pick_cb(lv_event_t *e) {
@@ -792,8 +889,32 @@ static void rg_pick_cb(lv_event_t *e) {
 	replaygain_set_mode(mode);
 	config_set_int("audio", "replaygain_last", (long)mode);
 	config_save();
-	rg_apply_to_loaded_track();
-	rg_refresh();
+	normalization_apply_to_loaded_track();
+	normalization_refresh_ui();
+}
+
+static void sc_toggle_cb(lv_event_t *e) {
+	(void)e;
+	bool on = lv_obj_has_state(sc_switch, LV_STATE_CHECKED);
+	long last = config_get_int("audio", "soundcheck_last", SOUNDCHECK_ADAPTIVE);
+	if (last != SOUNDCHECK_ADAPTIVE && last != SOUNDCHECK_CONSISTENT) {
+		last = SOUNDCHECK_ADAPTIVE;
+	}
+	soundcheck_set_mode(on ? (soundcheck_mode_t)last : SOUNDCHECK_OFF);
+	normalization_apply_to_loaded_track();
+	normalization_refresh_ui();
+}
+
+static void sc_pick_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	soundcheck_mode_t mode = (soundcheck_mode_t)(intptr_t)lv_event_get_user_data(e);
+	soundcheck_set_mode(mode);
+	config_set_int("audio", "soundcheck_last", (long)mode);
+	config_save();
+	normalization_apply_to_loaded_track();
+	normalization_refresh_ui();
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,6 +1370,11 @@ bool musicsettings_fade_enabled(void) { return config_get_bool("audio", "fade", 
 
 bool musicsettings_endless_shuffle(void) { return config_get_bool("player", "endless_shuffle", false); }
 
+// The A-B loop row in the now-playing menu. The loop is armed by marking its
+// points, so this is not a global switch for the loop itself -- it decides
+// whether the menu reaches it. On by default.
+bool musicsettings_ab_loop_enabled(void) { return config_get_bool("player", "ab_loop", true); }
+
 // The setters below are also called by the control centre, which can sit open
 // on top of this page, so the chevrons have to be repainted from here.
 static void refresh_active_chevrons(void);
@@ -1364,6 +1490,9 @@ static lv_obj_t *detect_changes_switch;
 static lv_obj_t *display_screen;
 static lv_obj_t *library_screen;
 static lv_obj_t *album_view_switch;
+static lv_obj_t *album_grid_switch;
+static lv_obj_t *browse_covers_switch;
+static lv_obj_t *browse_grid_switch;
 static lv_obj_t *quality_badges_switch;
 static lv_obj_t *allow_delete_switch;
 static lv_obj_t *go_to_current_switch;
@@ -1598,6 +1727,20 @@ static void build_scan_page(gui_config_t *cfg) {
 
 static void album_view_cb(lv_event_t *e) {
 	medialist_set_album_view(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void album_grid_cb(lv_event_t *e) {
+	medialist_set_album_grid(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void browse_covers_cb(lv_event_t *e) {
+	config_set_bool("library", "browse_covers", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
+}
+
+static void browse_grid_cb(lv_event_t *e) {
+	config_set_bool("library", "browse_grid", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
 }
 
 // Which of Browse and Playlists the Music page puts on its sixth tile. Kept
@@ -1836,6 +1979,10 @@ static void player_status_bar_cb(lv_event_t *e) {
 	player_status_bar_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
+static void player_aam_blur_cb(lv_event_t *e) {
+	player_aam_blur_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
 // The sleeve's colour on the play button and the progress bar, in whichever
 // arrangement is up. The page owns the setting, as for the layout above; this
 // only stores it and lets the repaint it does show behind this page.
@@ -1872,181 +2019,36 @@ static void aam_leftie_cb(lv_event_t *e) {
 // two-section grip drag as the control centre and keyboard layout pages.
 // ---------------------------------------------------------------------------
 
-static const struct {
-	const char *slug;
+// What a row of "Rearrange main page" needs: the words it is labelled with and
+// the glyph it wears. The name it is saved under, and the rule about which
+// tiles are offered at all, live in tilelayout.c -- see the note there about
+// "Most played".
+typedef struct {
 	const char *label;
 	const lv_image_dsc_t *icon;
-} TILE_INFO[MUSIC_TILE_COUNT] = {
-	[MUSIC_TILE_ALL_TRACKS] = {"all_tracks", "music_all_tracks", &icon_music2},
-	[MUSIC_TILE_ALBUMS] = {"albums", "albums", &icon_album},
-	[MUSIC_TILE_ARTISTS] = {"artists", "artists", &icon_artist},
-	[MUSIC_TILE_ALBUM_ARTISTS] = {"album_artists", "music_album_artists", &icon_artist_album},
-	[MUSIC_TILE_GENRES] = {"genres", "music_genres", &icon_genre},
-	[MUSIC_TILE_YEARS] = {"years", "music_years", &icon_year},
-	[MUSIC_TILE_PLAYLISTS] = {"playlists", "playlists", &icon_list_music},
-	[MUSIC_TILE_MOST_PLAYED] = {"most_played", "music_most_played", &icon_most_played},
-	[MUSIC_TILE_BROWSE] = {"browse", "music_browse", &icon_folder},
+} tile_info_t;
+
+static const tile_info_t TILE_INFO[MUSIC_TILE_COUNT] = {
+	[MUSIC_TILE_ALL_TRACKS] = {"music_all_tracks", &icon_music2},
+	[MUSIC_TILE_ALBUMS] = {"albums", &icon_album},
+	[MUSIC_TILE_ARTISTS] = {"artists", &icon_artist},
+	[MUSIC_TILE_ALBUM_ARTISTS] = {"music_album_artists", &icon_artist_album},
+	[MUSIC_TILE_GENRES] = {"music_genres", &icon_genre},
+	[MUSIC_TILE_YEARS] = {"music_years", &icon_year},
+	[MUSIC_TILE_PLAYLISTS] = {"playlists", &icon_list_music},
+	[MUSIC_TILE_MOST_PLAYED] = {"music_most_played", &icon_most_played},
+	[MUSIC_TILE_BROWSE] = {"music_browse", &icon_folder},
 };
 
-const char *musicsettings_tile_label(music_tile_id_t id) {
-	if (id < 0 || id >= MUSIC_TILE_COUNT) {
-		return "";
-	}
-	return TILE_INFO[id].label;
-}
+int musicsettings_main_tiles(music_tile_id_t *out, int max) { return tilelayout_active(out, max); }
 
-static int parse_tile_slug(const char *s, size_t len) {
-	for (int i = 0; i < MUSIC_TILE_COUNT; i++) {
-		if ( strlen(TILE_INFO[i].slug) == len && strncmp(TILE_INFO[i].slug, s, len) == 0) {
-			return i;
-		}
-	}
-	return -1;
-}
-
-static int parse_tile_list(const char *csv, music_tile_id_t *out, int max, bool *seen) {
-	if (!csv || !csv[0] || !out || max <= 0) {
-		return 0;
-	}
-	int count = 0;
-	const char *p = csv;
-	while (*p && count < max) {
-		while (*p == ' ' || *p == ',') {
-			p++;
-		}
-		if (!*p) {
-			break;
-		}
-		const char *end = p;
-		while (*end && *end != ',' && *end != ' ') {
-			end++;
-		}
-		int id = parse_tile_slug(p, (size_t)(end - p));
-		if (id >= 0 && !seen[id]) {
-			seen[id] = true;
-			out[count++] = (music_tile_id_t)id;
-		}
-		p = end;
-	}
-	return count;
-}
-
-static void load_tile_arrangement(music_tile_id_t *active, int *active_count, music_tile_id_t *hidden,
-								  int *hidden_count) {
-	bool seen[MUSIC_TILE_COUNT] = {false};
-	char active_csv[256] = "";
-	char hidden_csv[256] = "";
-	const char *saved_active = config_get("music", "main_tiles", "");
-	const char *saved_hidden = config_get("music", "main_tiles_hidden", "");
-	if (saved_active) {
-		snprintf(active_csv, sizeof(active_csv), "%s", saved_active);
-	}
-	if (saved_hidden) {
-		snprintf(hidden_csv, sizeof(hidden_csv), "%s", saved_hidden);
-	}
-
-	int act_n = parse_tile_list(active_csv, active, MUSIC_TILE_COUNT, seen);
-	int hid_n = parse_tile_list(hidden_csv, hidden, MUSIC_TILE_COUNT, seen);
-
-	for (int i = 0; i < MUSIC_TILE_COUNT; i++) {
-		if (!seen[i] && act_n < MUSIC_TILE_COUNT) {
-			active[act_n++] = (music_tile_id_t)i;
-		}
-	}
-	if (act_n == 0 && hid_n > 0) {
-		active[act_n++] = hidden[0];
-		memmove(&hidden[0], &hidden[1], (size_t)(hid_n - 1) * sizeof(music_tile_id_t));
-		hid_n--;
-	}
-	*active_count = act_n;
-	*hidden_count = hid_n;
-}
-
-int musicsettings_main_tiles(music_tile_id_t *out, int max) {
-	music_tile_id_t active[MUSIC_TILE_COUNT];
-	music_tile_id_t hidden[MUSIC_TILE_COUNT];
-	int act_n = 0, hid_n = 0;
-	load_tile_arrangement(active, &act_n, hidden, &hid_n);
-	if (out && max > 0) {
-		int n = act_n < max ? act_n : max;
-		memcpy(out, active, (size_t)n * sizeof(music_tile_id_t));
-		return n;
-	}
-	return act_n;
-}
-
-int musicsettings_hidden_tiles(music_tile_id_t *out, int max) {
-	music_tile_id_t active[MUSIC_TILE_COUNT];
-	music_tile_id_t hidden[MUSIC_TILE_COUNT];
-	int act_n = 0, hid_n = 0;
-	load_tile_arrangement(active, &act_n, hidden, &hid_n);
-	if (out && max > 0) {
-		int n = hid_n < max ? hid_n : max;
-		memcpy(out, hidden, (size_t)n * sizeof(music_tile_id_t));
-		return n;
-	}
-	return hid_n;
-}
-
-static void format_tile_csv(const music_tile_id_t *list, int count, char *buf, size_t size) {
-	size_t used = 0;
-	if (size > 0) {
-		buf[0] = '\0';
-	}
-	for (int i = 0; i < count; i++) {
-		music_tile_id_t id = list[i];
-		if (id < 0 || id >= MUSIC_TILE_COUNT) {
-			continue;
-		}
-		int n = snprintf(buf + used, size - used, "%s%s", used > 0 ? "," : "", TILE_INFO[id].slug);
-		if (n < 0 || (size_t)n >= size - used) {
-			break;
-		}
-		used += (size_t)n;
-	}
-}
+int musicsettings_hidden_tiles(music_tile_id_t *out, int max) { return tilelayout_hidden(out, max); }
 
 static void rearrange_populate(void);
 
 void musicsettings_set_main_tiles(const music_tile_id_t *active, int active_count, const music_tile_id_t *hidden,
 								  int hidden_count) {
-	bool seen[MUSIC_TILE_COUNT] = {false};
-	music_tile_id_t clean_active[MUSIC_TILE_COUNT];
-	music_tile_id_t clean_hidden[MUSIC_TILE_COUNT];
-	int act_n = 0, hid_n = 0;
-
-	for (int i = 0; active && i < active_count && act_n < MUSIC_TILE_COUNT; i++) {
-		music_tile_id_t id = active[i];
-		if (id >= 0 && id < MUSIC_TILE_COUNT && !seen[id]) {
-			seen[id] = true;
-			clean_active[act_n++] = id;
-		}
-	}
-	for (int i = 0; hidden && i < hidden_count && hid_n < MUSIC_TILE_COUNT; i++) {
-		music_tile_id_t id = hidden[i];
-		if (id >= 0 && id < MUSIC_TILE_COUNT && !seen[id]) {
-			seen[id] = true;
-			clean_hidden[hid_n++] = id;
-		}
-	}
-	for (int i = 0; i < MUSIC_TILE_COUNT; i++) {
-		if (!seen[i]) {
-			clean_active[act_n++] = (music_tile_id_t)i;
-		}
-	}
-	if (act_n == 0 && hid_n > 0) {
-		clean_active[act_n++] = clean_hidden[0];
-		memmove(&clean_hidden[0], &clean_hidden[1], (size_t)(hid_n - 1) * sizeof(music_tile_id_t));
-		hid_n--;
-	}
-
-	char act_csv[256];
-	char hid_csv[256];
-	format_tile_csv(clean_active, act_n, act_csv, sizeof(act_csv));
-	format_tile_csv(clean_hidden, hid_n, hid_csv, sizeof(hid_csv));
-	config_set("music", "main_tiles", act_csv);
-	config_set("music", "main_tiles_hidden", hid_csv);
-	config_save();
+	tilelayout_save(active, active_count, hidden, hidden_count);
 
 	rearrange_populate();
 	music_refresh_layout();
@@ -2121,7 +2123,7 @@ static void rearrange_populate(void) {
 	music_tile_id_t active[MUSIC_TILE_COUNT];
 	music_tile_id_t hidden[MUSIC_TILE_COUNT];
 	int act_n = 0, hid_n = 0;
-	load_tile_arrangement(active, &act_n, hidden, &hid_n);
+	tilelayout_load(active, &act_n, hidden, &hid_n);
 
 	for (int i = 0; i < act_n; i++) {
 		rearrange_entries[i].tile = active[i];
@@ -2144,6 +2146,11 @@ static void rearrange_populate(void) {
 		lv_label_set_text(e->name, tr(TILE_INFO[e->tile].label));
 		lv_obj_set_pos(e->row, 0, rearrange_row_y(i));
 		lv_obj_set_style_border_width(e->row, 0, 0);
+		// A tile the page no longer offers sits here dimmed, and tapping it
+		// does nothing: it is where an arrangement written by an older build
+		// keeps it, so that arranging the page again does not throw it away.
+		bool offered = tilelayout_available(e->tile);
+		lv_obj_set_style_opa(e->row, offered ? LV_OPA_COVER : LV_OPA_50, 0);
 	}
 
 	int rows_below = hid_n > 0 ? hid_n : 1;
@@ -2273,6 +2280,12 @@ static void rearrange_drop(int from, rearrange_drop_target_t target) {
 
 static void rearrange_toggle_entry(int index) {
 	if (index < 0 || index >= MUSIC_TILE_COUNT) {
+		return;
+	}
+	// The retired tile has no business being put back on the page: what it
+	// showed is Music > Stats now. Tapping its row does nothing, and the row is
+	// dimmed to say so (see rearrange_populate()).
+	if (!tilelayout_available(rearrange_entries[index].tile)) {
 		return;
 	}
 	int n_in_use = rearrange_count_in_use();
@@ -2493,6 +2506,22 @@ static void build_library_page(gui_config_t *cfg) {
 		lv_obj_add_state(album_view_switch, LV_STATE_CHECKED);
 	}
 
+	// Four covers to a screen instead of rows of names, on the album list and
+	// nowhere else. Off by default: the list is how the rest of the player
+	// reads, and a grid is a thing to choose.
+	settingsrow_toggle(container, "musicsettings_album_grid", &album_grid_switch, album_grid_cb);
+	option_note(container, "musicsettings_album_grid_note");
+	if (medialist_album_grid()) {
+		lv_obj_add_state(album_grid_switch, LV_STATE_CHECKED);
+	}
+
+	settingsrow_toggle(container, "musicsettings_browse_covers", &browse_covers_switch, browse_covers_cb);
+	option_note(container, "musicsettings_browse_covers_note");
+	if (config_get_bool("library", "browse_covers", false)) lv_obj_add_state(browse_covers_switch, LV_STATE_CHECKED);
+	settingsrow_toggle(container, "musicsettings_browse_grid", &browse_grid_switch, browse_grid_cb);
+	option_note(container, "musicsettings_browse_grid_note");
+	if (config_get_bool("library", "browse_grid", false)) lv_obj_add_state(browse_grid_switch, LV_STATE_CHECKED);
+
 	// Who a row is by, under its title, on the lists picked here.
 	settingsrow_toggle_pills(container, "musicsettings_show_artist", artist_toggle_cb, &artist_switch, &artist_pills);
 	artist_pill[0] = settingsrow_pill(artist_pills, "music_all_tracks", MEDIALIST_ARTIST_TRACKS, artist_pick_cb);
@@ -2531,9 +2560,9 @@ static void build_library_page(gui_config_t *cfg) {
 		lv_obj_add_state(quality_badges_switch, LV_STATE_CHECKED);
 	}
 
-	// Deleting tracks from the card: the trash button in a selection. Off by
-	// default, because it is the one thing a selection can do that cannot be
-	// undone.
+	// Deleting tracks from the card: from a library selection or the now-playing
+	// menu. Off by default, because it is the one thing the player can do that
+	// cannot be undone.
 	settingsrow_toggle(container, "musicsettings_allow_delete", &allow_delete_switch, allow_delete_cb);
 	option_note(container, "musicsettings_allow_delete_note");
 	if (musicsettings_allow_delete()) {
@@ -2616,6 +2645,9 @@ static void build_display_page(gui_config_t *cfg) {
 		lv_obj_t *color_switch;
 		settingsrow_toggle(container, "musicsettings_player_status_color", &color_switch, player_status_color_cb);
 		lv_obj_set_state(color_switch, LV_STATE_CHECKED, player_status_color_get());
+		lv_obj_t *aam_blur_switch;
+		settingsrow_toggle(container, "musicsettings_aam_blur", &aam_blur_switch, player_aam_blur_cb);
+		lv_obj_set_state(aam_blur_switch, LV_STATE_CHECKED, player_aam_blur_get());
 	}
 
 	// The position belongs to the selected arrangement, not all of them.
@@ -2743,8 +2775,8 @@ static void playback_loaded_cb(lv_event_t *e) {
 	(void)e;
 	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_MUSIC));
 	sleep_refresh();
-	// ReplayGain and mono have buttons in the control centre too.
-	rg_refresh();
+	// ReplayGain, Sound Check and mono stay in step with the control centre.
+	normalization_refresh_ui();
 	if (mono_switch) {
 		if (mono_get_enabled()) {
 			lv_obj_add_state(mono_switch, LV_STATE_CHECKED);
@@ -2772,6 +2804,15 @@ static void build_playback_page(gui_config_t *cfg) {
 		lv_obj_add_state(gapless_switch, LV_STATE_CHECKED);
 	}
 
+	// The A-B loop row in the now-playing menu, on by default. The loop is
+	// armed by marking its two points rather than by a global mode, so this
+	// switch is about the menu: off, the row that reaches it is not built.
+	settingsrow_toggle(container, "musicsettings_ab_loop", &ab_loop_switch, ab_loop_toggle_cb);
+	option_note(container, "musicsettings_ab_loop_note");
+	if (musicsettings_ab_loop_enabled()) {
+		lv_obj_add_state(ab_loop_switch, LV_STATE_CHECKED);
+	}
+
 	// ReplayGain: off, corrected per track, corrected per album or corrected per track when shuffled.
 	rg_card = settingsrow_toggle_pills(container, "musicsettings_replay_gain", rg_toggle_cb, &rg_switch, &rg_pills);
 	rg_track_pill = settingsrow_pill(rg_pills, "track", REPLAYGAIN_TRACK, rg_pick_cb);
@@ -2779,10 +2820,17 @@ static void build_playback_page(gui_config_t *cfg) {
 	rg_track_when_shuffled_pill = settingsrow_pill(rg_pills, "track_when_shuffled", REPLAYGAIN_TRACK_WHEN_SHUFFLED, rg_pick_cb);
 	rg_refresh();
 
+	// Apple Sound Check (`iTunNORM` on M4A and AIFF/AIFF-C), mutually exclusive with ReplayGain.
+	sc_card = settingsrow_toggle_pills(container, "musicsettings_sound_check", sc_toggle_cb, &sc_switch, &sc_pills);
+	sc_adaptive_pill = settingsrow_pill(sc_pills, "soundcheck_adaptive", SOUNDCHECK_ADAPTIVE, sc_pick_cb);
+	sc_consistent_pill = settingsrow_pill(sc_pills, "soundcheck_consistent", SOUNDCHECK_CONSISTENT, sc_pick_cb);
+	sc_refresh();
+	option_note(container, "musicsettings_sound_check_note");
+
 	// The fade at the two ends of a track: a page of its own because it carries
 	// a length as well as a switch.
 	build_fade_page(cfg);
-	fade_row = settingsrow_add(container, "fade", NULL, switch_screen_cb, fade_screen);
+	fade_row = settingsrow_add(container, "musicsettings_fade_crossfade", NULL, switch_screen_cb, fade_screen);
 
 	// Both channels as one, for a single earbud or one ear.
 	if (addons_enabled("mono")) {
@@ -2846,7 +2894,7 @@ static void build_playback_page(gui_config_t *cfg) {
 
 static void musicsettings_loaded_cb(lv_event_t *e) {
 	(void)e;
-	rg_refresh();
+	normalization_refresh_ui();
 }
 
 // Every destination in the Music settings menu gets a persistent, theme-accent
@@ -2976,7 +3024,8 @@ void musicsettings_init(gui_config_t *cfg) {
 		}
 	}
 
-	theme_register_refresh(rg_refresh);
+	theme_register_refresh(normalization_refresh_ui);
+	theme_register_refresh(fade_refresh_labels);
 	theme_register_refresh(dsd_gain_refresh);
 	lv_obj_add_event_cb(musicsettings_screen, musicsettings_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 

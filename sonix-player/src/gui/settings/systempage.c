@@ -10,7 +10,10 @@
 #include "src/gui/shell/confirm.h"
 #include "src/gui/shell/easteregg.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/settings/batteryprofilepage.h"
 #include "src/gui/settings/fwupdate.h"
+#include "src/gui/settings/ota_auto.h"
+#include "src/gui/settings/sdhealthpage.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/icons.h"
@@ -22,7 +25,6 @@
 #include "src/system/audio/usbhostmode.h"
 #include "src/system/audio/usbhostprobe.h"
 #include "src/system/core/lang.h"
-#include "src/system/device/power.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/device/system.h"
 
@@ -289,6 +291,60 @@ static void credit_value_fit(lv_obj_t *value, int content_width) {
 	}
 }
 
+static lv_obj_t *fork_qr;
+
+static void refresh_fork_qr(void) {
+	if (!fork_qr) {
+		return;
+	}
+
+	const theme_palette_t *palette = theme();
+	// Let the paper carry more of the accent and surface colors. Keep the
+	// mixes anchored to black and off-white so even extreme custom palettes
+	// produce dark modules on a light background.
+	lv_color_t ink = lv_color_mix(palette->accent, lv_color_black(), LV_OPA_20);
+	lv_color_t tint = lv_color_mix(palette->accent, palette->surface, LV_OPA_60);
+	lv_color_t paper = lv_color_mix(tint, lv_color_hex(0xf4f4f4), LV_OPA_30);
+	lv_qrcode_set_dark_color(fork_qr, ink);
+	lv_qrcode_set_light_color(fork_qr, paper);
+	lv_obj_set_style_bg_color(lv_obj_get_parent(fork_qr), paper, 0);
+}
+
+static void add_fork_qr(lv_obj_t *row) {
+	static const char url[] = "https://mr-f0xx.github.io/sonix-player-tempotec-v1/";
+	// Keep the 33-module QR at whole pixels per module and leave a quiet
+	// zone four modules wide on each side.
+	enum { MODULE_PX = 3, QR_SIZE = 33 * MODULE_PX, QUIET = 4 * MODULE_PX, FRAME_SIZE = QR_SIZE + 2 * QUIET };
+	lv_obj_t *frame = lv_obj_create(row);
+	lv_obj_remove_style_all(frame);
+	lv_obj_set_size(frame, FRAME_SIZE, FRAME_SIZE);
+	lv_obj_set_scrollable(frame, false);
+	lv_obj_set_clickable(frame, false);
+	lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+
+	lv_obj_t *qr = lv_qrcode_create(frame);
+	lv_qrcode_set_size(qr, QR_SIZE);
+	lv_obj_set_clickable(qr, false);
+	lv_obj_center(qr);
+	if (lv_qrcode_update(qr, url, sizeof(url) - 1) != LV_RESULT_OK) {
+		lv_obj_delete(frame);
+		return; // Keep the ordinary credit row if encoding fails.
+	}
+	fork_qr = qr;
+	refresh_fork_qr();
+
+	// Keep the credit and the scan target together in the scrollable list.
+	lv_obj_set_height(row, LV_SIZE_CONTENT);
+	lv_obj_set_style_pad_row(row, 4, 0);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+
+	lv_obj_t *caption = lv_label_create(row);
+	lv_label_set_text(caption, "GitHub");
+	lv_obj_add_style(caption, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(caption, &font_ui_14, 0);
+}
+
 static lv_obj_t *system_value_row(lv_obj_t *parent, const char *name, lv_obj_t **value_out,
 								  lv_event_cb_t callback, void *user_data, bool clickable) {
 	if (bp_is_tempotec_v1()) {
@@ -318,15 +374,16 @@ static void refresh_dotted_labels(lv_obj_t *obj) {
 
 static void sysinfo_loaded_cb(lv_event_t *e) {
 	(void)e;
-	// Card usage changes while the player runs, so it is re-read on every
-	// opening, and the tap counters start over.
+	// Card usage is re-read on every opening, and the tap counters start over.
 	sd_refresh();
 	build_taps = 0;
 	easteregg_reset();
 }
 
-// The usage bar is redrawn with the new palette.
-static void refresh_theme(void) { sd_refresh(); }
+static void refresh_theme(void) {
+	sd_refresh();
+	refresh_fork_qr();
+}
 
 static void build_sysinfo_page(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(sysinfo_screen, cfg, "system_about");
@@ -444,11 +501,12 @@ static void build_sysinfo_page(gui_config_t *cfg) {
 	}
 
 	lv_obj_t *forked_by_value = NULL;
-	info_row(container, "system_forked_by", &forked_by_value);
+	lv_obj_t *forked_by_row = info_row(container, "system_forked_by", &forked_by_value);
 	lv_label_set_text(forked_by_value, "Imre Ferenczi (mr-f0xx)");
 	if (compact) {
 		credit_value_fit(forked_by_value, value_width);
 	}
+	add_fork_qr(forked_by_row);
 
 	if (compact) {
 		lv_obj_update_layout(container);
@@ -460,6 +518,10 @@ static void build_sysinfo_page(gui_config_t *cfg) {
 	theme_register_refresh(refresh_theme);
 }
 
+static void auto_notices_cb(lv_event_t *e) {
+	ota_auto_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
 void systempage_init(gui_config_t *cfg) {
 	// system-info.json was read at startup, before the display: the simulator
 	// sizes its window from the model named in it.
@@ -469,9 +531,26 @@ void systempage_init(gui_config_t *cfg) {
 
 	lv_obj_t *row = settingsrow_add(container, "system_about", NULL, switch_screen_cb, sysinfo_screen);
 	settingsrow_add_accent_icon(row, &icon_system_info);
+	lv_obj_t *profile = batteryprofilepage_init(cfg);
+	row = settingsrow_add(container, "battery_profile_title", NULL, switch_screen_cb, profile);
+	settingsrow_add_accent_icon(row, &icon_battery);
+	// The card test is a page of its own: a five-second job with progress,
+	// live numbers and a verdict, not an action that freezes the System list.
+	lv_obj_t *sdhealth = sdhealthpage_init(cfg);
+	row = settingsrow_add(container, "sd_health_title", NULL, switch_screen_cb, sdhealth);
+	settingsrow_add_accent_icon(row, &icon_chart_column);
 	// Actions, not pages: settingsrow_action leaves off the chevron.
 	row = settingsrow_action(container, "system_update_firmware", firmware_clicked_cb, NULL);
 	settingsrow_add_accent_icon(row, &icon_download);
+
+	// The update notice: a background check that pings when a new release is out.
+	// Off, or re-armed, only from here.
+	lv_obj_t *auto_notices_switch = NULL;
+	settingsrow_toggle(container, "system_update_auto_notices", &auto_notices_switch, auto_notices_cb);
+	if (ota_auto_enabled()) {
+		lv_obj_add_state(auto_notices_switch, LV_STATE_CHECKED);
+	}
+
 	row = settingsrow_action(container, "system_factory_reset", factory_clicked_cb, NULL);
 	settingsrow_add_accent_icon(row, &icon_reset);
 

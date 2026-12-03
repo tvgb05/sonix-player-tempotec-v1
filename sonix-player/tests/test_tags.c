@@ -14,6 +14,7 @@
 #include "src/system/decode/opusdec.h"
 #include "src/system/decode/wavpackdec.h"
 #include "src/system/library/cue.h"
+#include "src/system/library/id3chap.h"
 #include "src/system/library/metadata.h"
 #include "src/system/tagmanager/tagwrite.h"
 #include "src/system/library/oggtags.h"
@@ -584,7 +585,7 @@ static void test_wrong_extensions_and_cue(const char *dir) {
 	buf_put(&tags_pkt, "OpusTags", 8);
 	buf_le32(&tags_pkt, 5);
 	buf_put(&tags_pkt, "sonix", 5);
-	buf_le32(&tags_pkt, 4); // 4 comments: TITLE, huge PICTURE, ARTIST, long LYRICS
+	buf_le32(&tags_pkt, 5); // TITLE, huge PICTURE, ARTIST, long LYRICS, R128 gain
 	const char *c1 = "TITLE=Opus In Ogg Clothing";
 	buf_le32(&tags_pkt, (uint32_t)strlen(c1));
 	buf_put(&tags_pkt, c1, strlen(c1));
@@ -609,6 +610,10 @@ static void test_wrong_extensions_and_cue(const char *dir) {
 	for (size_t i = 0; i < pad_len; i++)
 		buf_u8(&tags_pkt, 'x');
 
+	const char *r128_gain = "R128_TRACK_GAIN=-2048";
+	buf_le32(&tags_pkt, (uint32_t)strlen(r128_gain));
+	buf_put(&tags_pkt, r128_gain, strlen(r128_gain));
+
 	// Split OpusTags packet across continuation Ogg pages ( per RFC 3533, every
 	// non-final page of a continued packet carries 255-byte segments only ).
 	const size_t page_cap = 200 * 255; // 51000 bytes (200 x 255 segments)
@@ -628,6 +633,7 @@ static void test_wrong_extensions_and_cue(const char *dir) {
 	metadata_read(opus_as_ogg, &meta);
 	assert(strcmp(meta.title, "Opus In Ogg Clothing") == 0);
 	assert(strcmp(meta.artist, "Burial") == 0);
+	assert(meta.has_track_gain && meta.track_gain_db > -3.01f && meta.track_gain_db < -2.99f);
 	char *lyrics = metadata_read_lyrics(opus_as_ogg);
 	assert(lyrics != NULL);
 	assert(strncmp(lyrics, "[00:01.00]Archangel ", 20) == 0);
@@ -799,6 +805,721 @@ static void test_vorbischap_and_containers(const char *dir) {
 	assert(strcmp(meta.date, "2017-03-29") == 0);
 }
 
+// ---------------------------------------------------------------------------
+// 6. Tag text in a code page the frame does not name
+//
+// An ID3v2 frame says "Latin-1" in its encoding byte and holds Shift-JIS, which
+// is what a tagger on a Japanese Windows wrote; ID3v1 has no encoding byte at
+// all and gets the same treatment. Read as Latin-1, 宇多田ヒカル comes out as
+// "© ä Þ Ý - é" and the artist is filed under the wrong letter, which is the
+// report this suite exists for. The Latin-1, UTF-8, UTF-16 and Windows-1251
+// cases are here too, so that fixing Japanese cannot quietly break them.
+// ---------------------------------------------------------------------------
+
+// 宇多田ヒカル in Shift-JIS, the bytes a Japanese tagger wrote into the frame.
+static const uint8_t SJIS_UTADA[] = {0x89, 0x46, 0x91, 0xBD, 0x93, 0x63,
+									 0x83, 0x71, 0x83, 0x4A, 0x83, 0x8B};
+// The same name in EUC-JP, which is what a Unix tagger wrote for it.
+static const uint8_t EUC_UTADA[] = {0xB1, 0xA7, 0xC2, 0xBF, 0xC5, 0xC4,
+									0xA5, 0xD2, 0xA5, 0xAB, 0xA5, 0xEB};
+// あアー in half-width katakana (Shift-JIS single bytes 0xB1 0xB1 0xB0), then a
+// katakana word in the double-byte range -- half-width kana are the case a
+// naive "only look for 0x81..0x9F" rule would miss.
+static const uint8_t SJIS_HALFWIDTH[] = {0xB1, 0xB1, 0xB0, 0x20, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67};
+
+static void test_japanese_tag_text(const char *dir) {
+	char path[512];
+	song_metadata_t meta;
+
+	// (a) ID3v2.3, encoding byte 0x00, Shift-JIS bytes in TIT2 and TPE1.
+	snprintf(path, sizeof(path), "%s/jp_id3v2.mp3", dir);
+	buf_t frames = {0};
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, SJIS_UTADA, sizeof(SJIS_UTADA), false);
+	append_id3v2_text_frame(&frames, 3, "TPE1", 0, SJIS_UTADA, sizeof(SJIS_UTADA), false);
+	append_id3v2_text_frame(&frames, 3, "TALB", 0, SJIS_HALFWIDTH, sizeof(SJIS_HALFWIDTH), false);
+	buf_t file = {0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	const uint8_t mpeg[8] = {0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0};
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "宇多田ヒカル") == 0);
+	assert(strcmp(meta.artist, "宇多田ヒカル") == 0);
+	assert(strcmp(meta.album, "ｱｱｰ テスト") == 0);
+
+	// (b) The same name in EUC-JP, which the bytes themselves have to identify.
+	snprintf(path, sizeof(path), "%s/jp_euc.mp3", dir);
+	frames = (buf_t){0};
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, EUC_UTADA, sizeof(EUC_UTADA), false);
+	append_id3v2_text_frame(&frames, 3, "TPE1", 0, EUC_UTADA, sizeof(EUC_UTADA), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "宇多田ヒカル") == 0);
+	assert(strcmp(meta.artist, "宇多田ヒカル") == 0);
+
+	// (c) ID3v1, which has no encoding byte anywhere: 30 bytes of Shift-JIS.
+	snprintf(path, sizeof(path), "%s/jp_id3v1.mp3", dir);
+	file = (buf_t){0};
+	buf_put(&file, mpeg, sizeof(mpeg));
+	uint8_t v1[128];
+	memset(v1, 0, sizeof(v1));
+	memcpy(v1, "TAG", 3);
+	memcpy(v1 + 3, SJIS_UTADA, sizeof(SJIS_UTADA));
+	memcpy(v1 + 33, SJIS_UTADA, sizeof(SJIS_UTADA));
+	memcpy(v1 + 63, SJIS_HALFWIDTH, sizeof(SJIS_HALFWIDTH));
+	v1[125] = 0;
+	v1[126] = 4;
+	v1[127] = 17;
+	buf_put(&file, v1, sizeof(v1));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "宇多田ヒカル") == 0);
+	assert(strcmp(meta.artist, "宇多田ヒカル") == 0);
+	assert(strcmp(meta.album, "ｱｱｰ テスト") == 0);
+	assert(meta.track_number == 4);
+
+	// (d) ASCII and Shift-JIS in one field: the name a Japanese release of a
+	// Western record is filed under.
+	snprintf(path, sizeof(path), "%s/jp_mixed.mp3", dir);
+	// "Bjork ソングブック", the first half ASCII and the second half not.
+	static const uint8_t mixed[] = {'B', 'j', 'o', 'r', 'k', ' ', 0x83, 0x5C, 0x83, 0x93, 0x83,
+									0x4F, 0x83, 0x75, 0x83, 0x62, 0x83, 0x4E};
+	frames = (buf_t){0};
+	append_id3v2_text_frame(&frames, 3, "TPE1", 0, mixed, sizeof(mixed), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.artist, "Bjork ソングブック") == 0);
+
+	// (e) Non-regression: Latin-1 accents, both alone and inside a word.
+	snprintf(path, sizeof(path), "%s/latin1.mp3", dir);
+	frames = (buf_t){0};
+	const uint8_t latin[] = {'M', 0xFC, 'l', 'l', 'e', 'r', ' ', '&', ' ',
+							 0xC9, 't', 0xE9, ' ', 0xDE, 'a', 'd', ' ', 0xDD};
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, latin, sizeof(latin), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "Müller & Été Þad Ý") == 0);
+
+	// (f) Non-regression: UTF-8 left in an encoding-0 frame by a tagger that
+	// had already moved on.
+	snprintf(path, sizeof(path), "%s/utf8_in_zero.mp3", dir);
+	frames = (buf_t){0};
+	const uint8_t utf8_zero[] = {0xE5, 0xAE, 0x87, 0xE5, 0xA4, 0x9A, 0xE7, 0x94, 0xB0};
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, utf8_zero, sizeof(utf8_zero), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "宇多田") == 0);
+
+	// (g) Non-regression: Windows-1251 Cyrillic under the same encoding byte.
+	snprintf(path, sizeof(path), "%s/cp1251.mp3", dir);
+	frames = (buf_t){0};
+	const uint8_t cyr[] = {0xCC, 0xE5, 0xEB, 0xFC, 0xED, 0xE8, 0xF6, 0xE0}; // "Мельница"
+	append_id3v2_text_frame(&frames, 3, "TPE1", 0, cyr, sizeof(cyr), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.artist, "Мельница") == 0);
+
+	// (h) Non-regression: UTF-16, with a little-endian BOM and as plain
+	// big-endian (encoding 2). A UTF-16 frame must never be mistaken for the
+	// Shift-JIS one: its zeros and 0xFF bytes are not text in any code page.
+	snprintf(path, sizeof(path), "%s/utf16.mp3", dir);
+	frames = (buf_t){0};
+	const uint8_t u16le[] = {0xFF, 0xFE, 0x87, 0x5B, 0x1A, 0x59, 0x30, 0x75};
+	append_id3v2_text_frame(&frames, 3, "TIT2", 1, u16le, sizeof(u16le), false);
+	const uint8_t u16be[] = {0x5B, 0x87, 0x59, 0x1A, 0x75, 0x30};
+	append_id3v2_text_frame(&frames, 3, "TPE1", 2, u16be, sizeof(u16be), false);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "宇多田") == 0);
+	assert(strcmp(meta.artist, "宇多田") == 0);
+
+	// (i) A chapter title inside a CHAP frame, read by id3chap.c rather than
+	// metadata.c: the same bytes, the same answer.
+	snprintf(path, sizeof(path), "%s/jp_chap.mp3", dir);
+	buf_t chap_payload = {0};
+	buf_put(&chap_payload, "ch1\0", 4); // element id, NUL-terminated
+	buf_be32(&chap_payload, 0);			// start, ms
+	buf_be32(&chap_payload, 60000);		// end, ms
+	buf_be32(&chap_payload, 0xFFFFFFFFu); // start offset
+	buf_be32(&chap_payload, 0xFFFFFFFFu); // end offset
+	append_id3v2_text_frame(&chap_payload, 3, "TIT2", 0, SJIS_UTADA, sizeof(SJIS_UTADA), false);
+	buf_t chap = {0};
+	buf_put(&chap, "CHAP", 4);
+	buf_be32(&chap, (uint32_t)chap_payload.len);
+	buf_be16(&chap, 0);
+	buf_put(&chap, chap_payload.data, chap_payload.len);
+	free(chap_payload.data);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &chap);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(chap.data);
+
+	id3chap_t chapters[4];
+	int n = id3chap_read(path, chapters, 4);
+	assert(n == 1);
+	assert(strcmp(chapters[0].title, "宇多田ヒカル") == 0);
+	assert(chapters[0].start == 0.0);
+
+	// (j) A chapter title in UTF-16 with a little-endian BOM. The chapter
+	// reader used to keep every other byte and turn anything above U+00FF into
+	// a question mark; the mark now picks the byte order and the title survives.
+	snprintf(path, sizeof(path), "%s/jp_chap_u16.mp3", dir);
+	chap_payload = (buf_t){0};
+	buf_put(&chap_payload, "ch2\0", 4);
+	buf_be32(&chap_payload, 0);
+	buf_be32(&chap_payload, 30000);
+	buf_be32(&chap_payload, 0xFFFFFFFFu);
+	buf_be32(&chap_payload, 0xFFFFFFFFu);
+	const uint8_t chap_u16[] = {0xFF, 0xFE, 0x87, 0x5B, 0x1A, 0x59, 0x30, 0x75}; // BOM + 宇多田, LE
+	append_id3v2_text_frame(&chap_payload, 3, "TIT2", 1, chap_u16, sizeof(chap_u16), false);
+	chap = (buf_t){0};
+	buf_put(&chap, "CHAP", 4);
+	buf_be32(&chap, (uint32_t)chap_payload.len);
+	buf_be16(&chap, 0);
+	buf_put(&chap, chap_payload.data, chap_payload.len);
+	free(chap_payload.data);
+	file = (buf_t){0};
+	wrap_id3v2_tag(&file, 3, 0, &chap);
+	buf_put(&file, mpeg, sizeof(mpeg));
+	write_fixture(path, file.data, file.len);
+	free(file.data);
+	free(chap.data);
+
+	n = id3chap_read(path, chapters, 4);
+	assert(n == 1);
+	assert(strcmp(chapters[0].title, "宇多田") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// ReplayGain true peak tags: the inter-sample peak a sample peak cannot see.
+// ---------------------------------------------------------------------------
+static void test_replaygain_true_peak_tags(const char *dir) {
+	char path[512];
+
+	// (a) FLAC Vorbis comments: sample and true peaks on both pairs.
+	snprintf(path, sizeof(path), "%s/true_peak.flac", dir);
+	const char *vc[] = {
+		"TITLE=True Peak",
+		"REPLAYGAIN_TRACK_GAIN=-4.00 dB",
+		"REPLAYGAIN_TRACK_PEAK=0.900000",
+		"REPLAYGAIN_TRACK_TRUE_PEAK=1.050000",
+		"REPLAYGAIN_ALBUM_GAIN=-3.00 dB",
+		"REPLAYGAIN_ALBUM_PEAK=0.800000",
+		"REPLAYGAIN_ALBUM_TRUE_PEAK=1.200000",
+	};
+	buf_t flac = {0};
+	append_flac_stream(&flac, vc, 7);
+	write_fixture(path, flac.data, flac.len);
+	free(flac.data);
+
+	song_metadata_t meta;
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "True Peak") == 0);
+	assert(meta.has_track_gain && meta.track_gain_db > -4.01f && meta.track_gain_db < -3.99f);
+	assert(meta.track_peak > 0.899f && meta.track_peak < 0.901f);
+	assert(meta.track_true_peak > 1.049f && meta.track_true_peak < 1.051f);
+	assert(meta.has_album_gain && meta.album_gain_db > -3.01f && meta.album_gain_db < -2.99f);
+	assert(meta.album_peak > 0.799f && meta.album_peak < 0.801f);
+	assert(meta.album_true_peak > 1.199f && meta.album_true_peak < 1.201f);
+
+	// (b) APEv2 names, lowercase as foobar2000 writes them: the item whitelist
+	// in apedec.c has to let them through.
+	snprintf(path, sizeof(path), "%s/true_peak_ape.mp3", dir);
+	buf_t mp3 = {0};
+	uint8_t dummy_mpeg[64] = {0xFF, 0xFB, 0x90, 0x64};
+	buf_put(&mp3, dummy_mpeg, sizeof(dummy_mpeg));
+	const char *akeys[] = {"Title", "replaygain_track_gain", "replaygain_track_true_peak"};
+	const char *avals[] = {"APE True Peak", "-5.00 dB", "0.990000"};
+	append_apev2_tag(&mp3, akeys, avals, 3);
+	write_fixture(path, mp3.data, mp3.len);
+	free(mp3.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "APE True Peak") == 0);
+	assert(meta.has_track_gain && meta.track_gain_db > -5.01f && meta.track_gain_db < -4.99f);
+	assert(meta.track_true_peak > 0.989f && meta.track_true_peak < 0.991f);
+	assert(meta.track_peak == 0); // only the true peak was tagged
+
+	// (c) A bare REPLAYGAIN_TRUE_PEAK is read as the track's.
+	snprintf(path, sizeof(path), "%s/bare_true_peak.flac", dir);
+	const char *bare[] = {"TITLE=Bare", "REPLAYGAIN_TRACK_GAIN=-6.00 dB", "REPLAYGAIN_TRUE_PEAK=1.300000"};
+	buf_t bare_flac = {0};
+	append_flac_stream(&bare_flac, bare, 3);
+	write_fixture(path, bare_flac.data, bare_flac.len);
+	free(bare_flac.data);
+
+	metadata_read(path, &meta);
+	assert(meta.track_true_peak > 1.299f && meta.track_true_peak < 1.301f);
+}
+
+// ---------------------------------------------------------------------------
+// A small but real M4A: AAC or ALAC, with an ilst to carry the advisory tag.
+// The container parser needs an audio sample entry with a configuration box,
+// a sample count and the sample tables; everything else here is tags.
+// ---------------------------------------------------------------------------
+
+static void mp4_wrap(buf_t *out, const char type[4], const buf_t *body) {
+	buf_be32(out, (uint32_t)(8 + body->len));
+	buf_put(out, type, 4);
+	buf_put(out, body->data, body->len);
+}
+
+static void mp4_data_item(buf_t *ilst, const char type[4], uint32_t data_type, const void *value, size_t len) {
+	buf_t data = {0};
+	buf_be32(&data, data_type << 24); // data type
+	buf_be32(&data, 0);				 // locale
+	buf_put(&data, value, len);
+	buf_t item = {0};
+	mp4_wrap(&item, "data", &data);
+	mp4_wrap(ilst, type, &item);
+	free(data.data);
+	free(item.data);
+}
+
+static void mp4_freeform_item_full(buf_t *ilst, const char *mean, const char *name, const char *value) {
+	buf_t named = {0};
+	buf_be32(&named, 0);
+	buf_put(&named, name, strlen(name));
+	buf_t data = {0};
+	buf_be32(&data, 1 << 24); // UTF-8
+	buf_be32(&data, 0);		  // locale
+	buf_put(&data, value, strlen(value));
+	buf_t item = {0};
+	if (mean) {
+		buf_t mean_body = {0};
+		buf_be32(&mean_body, 0);
+		buf_put(&mean_body, mean, strlen(mean));
+		mp4_wrap(&item, "mean", &mean_body);
+		free(mean_body.data);
+	}
+	mp4_wrap(&item, "name", &named);
+	mp4_wrap(&item, "data", &data);
+	mp4_wrap(ilst, "----", &item);
+	free(named.data);
+	free(data.data);
+	free(item.data);
+}
+
+static void mp4_freeform_item(buf_t *ilst, const char *name, const char *value) {
+	mp4_freeform_item_full(ilst, NULL, name, value);
+}
+
+static void append_m4a_ex(buf_t *out, bool alac, int advisory, const char *freeform, const char *itunnorm,
+						  const char *title) {
+	// AudioSampleEntry: 6 reserved, 2 data-reference, 8 version/revision,
+	// 2 channels, 2 sample size, 2 pre-defined, 2 reserved, 4 rate(16.16).
+	buf_t entry = {0};
+	unsigned char audio[28] = {0};
+	audio[17] = 2; // channels
+	audio[19] = 16;
+	audio[27] = 44; // 44100 >> 10 in the 16.16 field's high byte
+	buf_put(&entry, audio, sizeof(audio));
+
+	buf_t config_body = {0};
+	if (alac) {
+		buf_be32(&config_body, 0);
+		for (int i = 0; i < 24; i++) {
+			buf_u8(&config_body, 0);
+		}
+		mp4_wrap(&entry, "alac", &config_body);
+	} else {
+		const unsigned char esds[] = {
+			0, 0, 0, 0, // version + flags
+			0x03, 22, 0, 1, 0, // ES_Descriptor
+			// DecoderConfigDescriptor: object type, stream type, buffer size,
+			// max bitrate and average bitrate -- thirteen bytes in all.
+			0x04, 13, 0x40, 0x15, 0, 0, 0, 0, 0, 3, 0xE8, 0, 0, 3, 0xE8,
+			0x05, 2, 0x12, 0x10, // AudioSpecificConfig: AAC-LC, 44.1 kHz, stereo
+		};
+		buf_put(&config_body, esds, sizeof(esds));
+		mp4_wrap(&entry, "esds", &config_body);
+	}
+	buf_t sample_entry = {0};
+	mp4_wrap(&sample_entry, alac ? "alac" : "mp4a", &entry);
+
+	buf_t stsd_body = {0};
+	buf_be32(&stsd_body, 0); // version + flags
+	buf_be32(&stsd_body, 1); // one entry
+	buf_put(&stsd_body, sample_entry.data, sample_entry.len);
+	buf_t stsd = {0};
+	mp4_wrap(&stsd, "stsd", &stsd_body);
+
+	buf_t stts_body = {0};
+	buf_be32(&stts_body, 0);
+	buf_be32(&stts_body, 1);
+	buf_be32(&stts_body, 1);	// one sample
+	buf_be32(&stts_body, 1024); // its duration
+	buf_t stts = {0};
+	mp4_wrap(&stts, "stts", &stts_body);
+
+	buf_t stsz_body = {0};
+	buf_be32(&stsz_body, 0);
+	buf_be32(&stsz_body, 4); // uniform sample size
+	buf_be32(&stsz_body, 1); // one sample
+	buf_t stsz = {0};
+	mp4_wrap(&stsz, "stsz", &stsz_body);
+
+	buf_t stco_body = {0};
+	buf_be32(&stco_body, 0);
+	buf_be32(&stco_body, 1);
+	buf_be32(&stco_body, 0);
+	buf_t stco = {0};
+	mp4_wrap(&stco, "stco", &stco_body);
+
+	buf_t stbl = {0};
+	buf_put(&stbl, stsd.data, stsd.len);
+	buf_put(&stbl, stts.data, stts.len);
+	buf_put(&stbl, stsz.data, stsz.len);
+	buf_put(&stbl, stco.data, stco.len);
+
+	buf_t minf = {0};
+	mp4_wrap(&minf, "stbl", &stbl);
+
+	buf_t mdhd_body = {0};
+	buf_be32(&mdhd_body, 0); // version + flags, creation and modification
+	buf_be32(&mdhd_body, 0);
+	buf_be32(&mdhd_body, 0);
+	buf_be32(&mdhd_body, 44100);
+	buf_be32(&mdhd_body, 1024);
+	buf_be16(&mdhd_body, 0x55C4); // language, packed
+	buf_be16(&mdhd_body, 0);
+	buf_t mdhd = {0};
+	mp4_wrap(&mdhd, "mdhd", &mdhd_body);
+
+	buf_t hdlr_body = {0};
+	buf_be32(&hdlr_body, 0);
+	buf_be32(&hdlr_body, 0);
+	buf_put(&hdlr_body, "soun", 4);
+	buf_be32(&hdlr_body, 0);
+	buf_be32(&hdlr_body, 0);
+	buf_be32(&hdlr_body, 0);
+	buf_u8(&hdlr_body, 0);
+	buf_t hdlr = {0};
+	mp4_wrap(&hdlr, "hdlr", &hdlr_body);
+
+	buf_t mdia = {0};
+	buf_put(&mdia, mdhd.data, mdhd.len);
+	buf_put(&mdia, hdlr.data, hdlr.len);
+	buf_put(&mdia, minf.data, minf.len);
+
+	buf_t trak_body = {0};
+	mp4_wrap(&trak_body, "mdia", &mdia);
+	buf_t trak = {0};
+	mp4_wrap(&trak, "trak", &trak_body);
+
+	buf_t mvhd_body = {0};
+	buf_be32(&mvhd_body, 0);
+	buf_be32(&mvhd_body, 0);
+	buf_be32(&mvhd_body, 0);
+	buf_be32(&mvhd_body, 1000);
+	buf_be32(&mvhd_body, 1024);
+	for (int i = 0; i < 80; i++) {
+		buf_u8(&mvhd_body, 0);
+	}
+	buf_t mvhd = {0};
+	mp4_wrap(&mvhd, "mvhd", &mvhd_body);
+
+	buf_t ilst = {0};
+	mp4_data_item(&ilst, "\xA9nam", 1, title, strlen(title));
+	if (advisory >= 0) {
+		const unsigned char value[4] = {0, 0, 0, (unsigned char)advisory};
+		mp4_data_item(&ilst, "rtng", 21, value + 3, 1); // the last byte of the integer
+	}
+	if (freeform) {
+		mp4_freeform_item(&ilst, "ITUNESADVISORY", freeform);
+	}
+	if (itunnorm) {
+		mp4_freeform_item_full(&ilst, "com.apple.iTunes", "iTunNORM", itunnorm);
+	}
+
+	buf_t meta_body = {0};
+	buf_be32(&meta_body, 0); // QuickTime-style full box: four version bytes
+	buf_t mhdlr_body = {0};
+	buf_be32(&mhdlr_body, 0);
+	buf_be32(&mhdlr_body, 0);
+	buf_put(&mhdlr_body, "mdir", 4);
+	buf_put(&mhdlr_body, "appl", 4);
+	buf_t mhdlr = {0};
+	mp4_wrap(&mhdlr, "hdlr", &mhdlr_body);
+	buf_t ilst_box = {0};
+	mp4_wrap(&ilst_box, "ilst", &ilst);
+	buf_put(&meta_body, mhdlr.data, mhdlr.len);
+	buf_put(&meta_body, ilst_box.data, ilst_box.len);
+	buf_t meta = {0};
+	mp4_wrap(&meta, "meta", &meta_body);
+
+	buf_t udta_body = {0};
+	buf_put(&udta_body, meta.data, meta.len);
+	buf_t udta = {0};
+	mp4_wrap(&udta, "udta", &udta_body);
+
+	buf_t moov_body = {0};
+	buf_put(&moov_body, mvhd.data, mvhd.len);
+	buf_put(&moov_body, trak.data, trak.len);
+	buf_put(&moov_body, udta.data, udta.len);
+	buf_t moov = {0};
+	mp4_wrap(&moov, "moov", &moov_body);
+
+	buf_be32(out, 16);
+	buf_put(out, "ftypisom", 8);
+	buf_be32(out, 0x200);
+	buf_put(out, moov.data, moov.len);
+
+	free(entry.data); free(config_body.data); free(sample_entry.data);
+	free(stsd_body.data); free(stsd.data); free(stts_body.data); free(stts.data);
+	free(stsz_body.data); free(stsz.data); free(stco_body.data); free(stco.data);
+	free(stbl.data); free(minf.data); free(mdhd_body.data); free(mdhd.data);
+	free(hdlr_body.data); free(hdlr.data); free(mdia.data);
+	free(trak_body.data); free(trak.data); free(mvhd_body.data); free(mvhd.data);
+	free(ilst.data); free(meta_body.data); free(mhdlr_body.data); free(mhdlr.data);
+	free(ilst_box.data); free(meta.data); free(udta_body.data); free(udta.data);
+	free(moov_body.data); free(moov.data);
+}
+
+static void append_m4a(buf_t *out, bool alac, int advisory, const char *freeform, const char *title) {
+	append_m4a_ex(out, alac, advisory, freeform, NULL, title);
+}
+
+static void test_m4a_advisory(const char *dir) {
+	char path[512];
+	song_metadata_t meta;
+	buf_t file = {0};
+
+	// 0 and 2 are "none" and "clean"; only 1 (and the older 4) is explicit.
+	const int ratings[] = {-1, 0, 1, 2, 4};
+	const char *names[] = {"absent", "none", "explicit", "clean", "older"};
+	for (size_t i = 0; i < sizeof(ratings) / sizeof(ratings[0]); i++) {
+		snprintf(path, sizeof(path), "%s/%s.m4a", dir, names[i]);
+		file.len = 0;
+		append_m4a(&file, false, ratings[i], NULL, "BBHMM");
+		write_fixture(path, file.data, file.len);
+
+		metadata_read(path, &meta);
+		assert(strcmp(meta.title, "BBHMM") == 0);
+		assert(meta.is_explicit == (ratings[i] == 1 || ratings[i] == 4));
+	}
+
+	// ALAC is a different sample entry in the same container: the advisory
+	// is read exactly the same way.
+	file.len = 0;
+	append_m4a(&file, true, 1, NULL, "ALAC Track");
+	snprintf(path, sizeof(path), "%s/alac.m4a", dir);
+	write_fixture(path, file.data, file.len);
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "ALAC Track") == 0);
+	assert(meta.is_explicit);
+
+	// A tagger writing the name as a freeform atom rather than as rtng.
+	const char *values[] = {"1", "4", "2", "0"};
+	const bool expected[] = {true, true, false, false};
+	for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+		file.len = 0;
+		append_m4a(&file, false, -1, values[i], "Freeform");
+		snprintf(path, sizeof(path), "%s/freeform-%s.m4a", dir, values[i]);
+		write_fixture(path, file.data, file.len);
+		metadata_read(path, &meta);
+		assert(meta.is_explicit == expected[i]);
+	}
+
+	// A present clean rating wins over a freeform value in the same file.
+	file.len = 0;
+	append_m4a(&file, false, 2, "1", "Both");
+	snprintf(path, sizeof(path), "%s/both.m4a", dir);
+	write_fixture(path, file.data, file.len);
+	metadata_read(path, &meta);
+	assert(!meta.is_explicit);
+
+	free(file.data);
+}
+
+static void append_id3v2_comm_ascii(buf_t *frames, uint8_t version, const char lang[3], const char *desc,
+									const char *text) {
+	buf_t body = {0};
+	buf_put(&body, lang, 3);
+	buf_put(&body, desc, strlen(desc) + 1);
+	buf_put(&body, text, strlen(text));
+	append_id3v2_text_frame(frames, version, "COMM", 0x00, body.data, body.len, false);
+	free(body.data);
+}
+
+static void append_id3v2_txxx_ascii(buf_t *frames, uint8_t version, const char *desc, const char *text) {
+	buf_t body = {0};
+	buf_put(&body, desc, strlen(desc) + 1);
+	buf_put(&body, text, strlen(text));
+	append_id3v2_text_frame(frames, version, "TXXX", 0x00, body.data, body.len, false);
+	free(body.data);
+}
+
+static void build_aiff_with_id3(buf_t *out, bool aifc, const char id3_chunk_id[4], const buf_t *id3_tag) {
+	buf_t body = {0};
+	buf_put(&body, aifc ? "AIFC" : "AIFF", 4);
+
+	// Minimal COMM chunk (18 bytes for AIFF: 2ch, 4 frames, 16-bit, 80-bit 44100 Hz).
+	static const uint8_t comm_payload[18] = {
+		0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x10,
+		0x40, 0x0E, 0xAC, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	buf_put(&body, "COMM", 4);
+	buf_be32(&body, sizeof(comm_payload));
+	buf_put(&body, comm_payload, sizeof(comm_payload));
+
+	if (id3_tag && id3_tag->len > 0) {
+		buf_put(&body, id3_chunk_id, 4);
+		buf_be32(&body, (uint32_t)id3_tag->len);
+		buf_put(&body, id3_tag->data, id3_tag->len);
+		if (id3_tag->len & 1) {
+			buf_u8(&body, 0);
+		}
+	}
+
+	buf_put(out, "FORM", 4);
+	buf_be32(out, (uint32_t)body.len);
+	buf_put(out, body.data, body.len);
+	free(body.data);
+}
+
+static void test_soundcheck_tags(const char *dir) {
+	char path[512];
+	song_metadata_t meta;
+	buf_t file = {0};
+
+	// Standard 10-word iTunNORM:
+	//   word 0 = 0x00000FA0 (4000), word 1 = 0x000007D0 (2000) -> max = 4000 -> -10*log10(4000/1000) = -6.0206 dB
+	//   word 6 = 0x00006000 (24576), word 7 = 0x00007333 (29491) -> max = 29491 -> 29491/32768 ~= 0.899994
+	const char *sc_minus6 =
+		" 00000FA0 000007D0 00002710 00001388 00024CA8 00024CA8 00006000 00007333 00024CA8 00024CA8";
+
+	// (a) M4A AAC with ----:com.apple.iTunes:iTunNORM
+	file.len = 0;
+	append_m4a_ex(&file, false, -1, NULL, sc_minus6, "AAC Sound Check");
+	snprintf(path, sizeof(path), "%s/sc_aac.m4a", dir);
+	write_fixture(path, file.data, file.len);
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "AAC Sound Check") == 0);
+	assert(meta.has_soundcheck);
+	assert(fabsf(meta.soundcheck_gain_db - (-6.0206f)) < 0.02f);
+	assert(fabsf(meta.soundcheck_peak - (29491.0f / 32768.0f)) < 0.001f);
+
+	// (b) M4A ALAC with 1/2500 fallback (words 0 & 1 are zero, words 2 & 3 = 0x000004E2 = 1250 -> +3.0103 dB)
+	const char *sc_plus3_alt =
+		" 00000000 00000000 000004E2 000003E8 00000000 00000000 00004000 00004000 00000000 00000000";
+	file.len = 0;
+	append_m4a_ex(&file, true, -1, NULL, sc_plus3_alt, "ALAC Sound Check");
+	snprintf(path, sizeof(path), "%s/sc_alac.m4a", dir);
+	write_fixture(path, file.data, file.len);
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "ALAC Sound Check") == 0);
+	assert(meta.has_soundcheck);
+	assert(fabsf(meta.soundcheck_gain_db - 3.0103f) < 0.02f);
+	assert(fabsf(meta.soundcheck_peak - 0.5f) < 0.001f);
+
+	// (c) AIFF with ID3v2 COMM("eng", "iTunNORM", ...) + iTunSMPB comment:
+	// Sound Check is parsed and neither iTun* hex comment leaks into book description.
+	buf_t frames = {0}, id3 = {0};
+	const char *title_aiff = "AIFF Sound Check";
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, title_aiff, strlen(title_aiff), false);
+	append_id3v2_comm_ascii(&frames, 3, "eng", "iTunNORM", sc_minus6);
+	append_id3v2_comm_ascii(&frames, 3, "eng", "iTunSMPB", " 00000000 00000210 00000870 00000000003B7980");
+	wrap_id3v2_tag(&id3, 3, 0, &frames);
+	file.len = 0;
+	build_aiff_with_id3(&file, false, "ID3 ", &id3);
+	snprintf(path, sizeof(path), "%s/sc.aiff", dir);
+	write_fixture(path, file.data, file.len);
+	free(frames.data);
+	free(id3.data);
+
+	char *desc = metadata_read_with_description(path, &meta);
+	assert(desc == NULL);
+	assert(strcmp(meta.title, "AIFF Sound Check") == 0);
+	assert(meta.has_soundcheck);
+	assert(fabsf(meta.soundcheck_gain_db - (-6.0206f)) < 0.02f);
+	assert(fabsf(meta.soundcheck_peak - (29491.0f / 32768.0f)) < 0.001f);
+
+	// (d) AIFF-C (`FORM....AIFC`, lowercase `"id3 "` chunk, TXXX `iTunNORM` + real summary COMM)
+	frames = (buf_t){0};
+	id3 = (buf_t){0};
+	const char *title_aifc = "AIFC Sound Check";
+	append_id3v2_text_frame(&frames, 4, "TIT2", 0, title_aifc, strlen(title_aifc), false);
+	append_id3v2_txxx_ascii(&frames, 4, "iTunNORM", sc_plus3_alt);
+	append_id3v2_comm_ascii(&frames, 4, "eng", "", "Actual liner notes.");
+	wrap_id3v2_tag(&id3, 4, 0, &frames);
+	file.len = 0;
+	build_aiff_with_id3(&file, true, "id3 ", &id3);
+	snprintf(path, sizeof(path), "%s/sc.aifc", dir);
+	write_fixture(path, file.data, file.len);
+	free(frames.data);
+	free(id3.data);
+
+	desc = metadata_read_with_description(path, &meta);
+	assert(desc != NULL && strcmp(desc, "Actual liner notes.") == 0);
+	free(desc);
+	assert(strcmp(meta.title, "AIFC Sound Check") == 0);
+	assert(meta.has_soundcheck);
+	assert(fabsf(meta.soundcheck_gain_db - 3.0103f) < 0.02f);
+
+	// (e) MP3 carrying a stray iTunNORM COMM/TXXX is NOT treated as Sound Check
+	// (issue #506 scopes Sound Check strictly to M4A AAC/ALAC and AIFF/AIFF-C).
+	frames = (buf_t){0};
+	file.len = 0;
+	append_id3v2_text_frame(&frames, 3, "TIT2", 0, "MP3 Track", 9, false);
+	append_id3v2_comm_ascii(&frames, 3, "eng", "iTunNORM", sc_minus6);
+	append_id3v2_txxx_ascii(&frames, 3, "iTunNORM", sc_minus6);
+	wrap_id3v2_tag(&file, 3, 0, &frames);
+	buf_put(&file, "\xff\xfb\x90\x00", 4);
+	snprintf(path, sizeof(path), "%s/sc_ignored.mp3", dir);
+	write_fixture(path, file.data, file.len);
+	free(frames.data);
+
+	metadata_read(path, &meta);
+	assert(strcmp(meta.title, "MP3 Track") == 0);
+	assert(!meta.has_soundcheck);
+
+	free(file.data);
+}
+
 // Exercise the actual writer with the player's real readers and decoder.
 static void test_tagwriter_roundtrip(const char *dir) {
     char path[512]; song_metadata_t meta; buf_t data={0}, frames={0};
@@ -828,12 +1549,17 @@ int main(void) {
 	test_broken_id3v2_tags(dir);
 	test_wrong_extensions_and_cue(dir);
 	test_vorbischap_and_containers(dir);
+	test_japanese_tag_text(dir);
+	test_replaygain_true_peak_tags(dir);
+	test_m4a_advisory(dir);
+	test_soundcheck_tags(dir);
 
 	char cmd[600];
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	int rc = system(cmd);
 	(void)rc;
 
-	printf("PASS tags (FLAC+ID3, broken ID3v2.4/zlib/unsync/chained, format sniffing, CUE, Ogg streaming, V1 tagdate)\n");
+	printf("PASS tags (FLAC+ID3, broken ID3v2.4/zlib/unsync/chained, format sniffing, CUE, Ogg streaming, V1 tagdate, "
+		   "Japanese/Latin-1/UTF-8/UTF-16/CP1251 tag text, M4A iTunes advisory, M4A/AIFF Sound Check)\n");
 	return 0;
 }

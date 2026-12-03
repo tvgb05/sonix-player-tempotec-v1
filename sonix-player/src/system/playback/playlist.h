@@ -214,6 +214,11 @@ bool playlist_advance_auto(char *out, size_t out_size);
 // (that next item is not knowable until the round is dealt). GUI thread only.
 bool playlist_peek_auto(char *out, size_t out_size);
 
+// Like playlist_peek_auto(), except at the end of a shuffle-repeat round it
+// pre-deals the upcoming round deterministically so crossfade can stage the
+// exact track that playlist_advance_auto() will consume. GUI thread only.
+bool playlist_peek_crossfade(char *out, size_t out_size);
+
 // User-initiated next/prev, walking the playback order. Copy the new track's
 // path into `out`; return false only when the queue is empty.
 bool playlist_next(char *out, size_t out_size);
@@ -221,6 +226,14 @@ bool playlist_prev(char *out, size_t out_size);
 
 void playlist_set_mode(playback_mode_t mode);
 playback_mode_t playlist_get_mode(void);
+// True when the active playback mode is shuffling (SHUFFLE or SHUFFLE_REPEAT
+// on a queue that does not carry a fixed order of its own).
+bool playlist_is_shuffled(void);
+// True when the queue is an album-oriented context rather than a playlist,
+// Smart Mix, favourites list, or flat track list: an album/artist-albums queue
+// (`playlist_album()` non-empty), a library list grouped by album (`ALBUM`
+// filter or `LIBRARY_ORDER_ALBUM`), or a plain folder queue.
+bool playlist_is_album_queue(void);
 // Advances to the next mode (NORMAL -> REPEAT_ALL -> REPEAT_ONE -> SHUFFLE ->
 // NORMAL) and returns the new mode.
 playback_mode_t playlist_cycle_mode(void);

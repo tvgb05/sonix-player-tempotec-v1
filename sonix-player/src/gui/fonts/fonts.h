@@ -23,9 +23,9 @@
 //                 interface is in Japanese
 //
 // MiSans is the face the interface was designed with, and the one it falls
-// back to. Settable families are the others in the directory: Neon 80s and
-// Roboto (their files are optional -- a family the firmware does not carry is
-// simply not offered). MiSans stays at the end of every chain, so a face with no
+// back to. Settable families are the others in the directory: Neon 80s (its
+// file is optional -- a family the firmware does not carry is simply not
+// offered). MiSans stays at the end of every chain, so a face with no
 // Cyrillic, no kanji or no Hangul still draws the whole interface.
 //
 // The script faces each have an optional -bold file, like bold.otf.
@@ -86,6 +86,11 @@ int fonts_text_size(void);
 // again. Does not touch the config. False, changing nothing, when the faces
 // cannot be opened at the new sizes or the value is invalid.
 bool fonts_set_text_size(int size);
+
+// Small, Normal and Large lyrics use the active face and its script fallbacks,
+// but their metrics do not follow Appearance -> Text size. Invalid values
+// fall back to Normal.
+const lv_font_t *fonts_lyrics(int size);
 
 // Called after every such switch, for a page that worked something out from a
 // font when it was built and has to work it out again.

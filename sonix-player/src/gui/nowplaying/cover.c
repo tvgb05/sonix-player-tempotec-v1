@@ -1007,7 +1007,12 @@ bool cover_blur_copy(const cover_image_t *src, cover_image_t *out) {
 	return cover_blur_fill(src, (int)src->dsc.header.w, (int)src->dsc.header.h, out);
 }
 
-bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
+// The shared blur: centre-crop to the target shape, shrink, box-blur, grow
+// back, then optionally tone the brightness. `brightness_pct` of 100 or more
+// leaves the picture at full strength -- the Liquid Glass background wants
+// that, because its own dim control is the only darkening it should get.
+static bool blur_fill_impl(const cover_image_t *src, int out_w, int out_h, cover_image_t *out,
+						   int brightness_pct) {
 	if (!out) {
 		return false;
 	}
@@ -1059,11 +1064,121 @@ bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image
 		return false;
 	}
 
-	for (int i = 0; i < out_w * out_h * 3; i++) {
-		if (backdrop_light) {
-			big[i] = (uint8_t)(255 - ((255 - big[i]) * BACKDROP_BRIGHTNESS_PCT) / 100);
-		} else {
-			big[i] = (uint8_t)((big[i] * BACKDROP_BRIGHTNESS_PCT) / 100);
+	if (brightness_pct < 100) {
+		for (int i = 0; i < out_w * out_h * 3; i++) {
+			if (backdrop_light) {
+				big[i] = (uint8_t)(255 - ((255 - big[i]) * brightness_pct) / 100);
+			} else {
+				big[i] = (uint8_t)((big[i] * brightness_pct) / 100);
+			}
+		}
+	}
+
+	bool ok = pack_rgb565_dithered(big, out_w, out_h, out);
+	free(big);
+	return ok;
+}
+
+bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
+	return blur_fill_impl(src, out_w, out_h, out, BACKDROP_BRIGHTNESS_PCT);
+}
+
+// The Liquid Glass background is an ambient, not a picture: it has to look
+// composed whatever the sleeve is -- a white cover must not wash the page out,
+// a black one must not leave it dead, a neon one must not shout. So beyond a
+// stronger, smoother blur than the player's backdrop, the wash is normalised:
+// every pixel's brightness is pulled toward one pleasant target (shadows lift,
+// highlights roll off) while its hue is kept and its colour given a little more
+// life, and a faint top-to-bottom fall adds depth. The glass dim slider is then
+// the only further darkening, so the result is consistent from record to record.
+#define GLASS_BG_SCALE_DIVISOR 4
+#define GLASS_BG_BLUR_PASSES 4
+#define GLASS_BG_LUMA_TARGET 200 // the brightness every sleeve settles around
+#define GLASS_BG_LUMA_KEEP 45	// % of the original light/dark spread that survives
+#define GLASS_BG_SAT_PCT 120	 // a touch more colour than the sleeve itself
+#define GLASS_BG_FOOT_PCT 90	 // the foot of the wash sits this dark vs the top
+
+static inline int glass_clamp255(int v) {
+	if (v < 0) {
+		return 0;
+	}
+	if (v > 255) {
+		return 255;
+	}
+	return v;
+}
+
+bool cover_blur_glass(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
+	if (!out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (out_w < 2 || out_h < 2) {
+		return false;
+	}
+
+	raw_image_t opened;
+	if (!raw_from_cover(src, &opened)) {
+		return false;
+	}
+	uint8_t *rgb = opened.pixels;
+	int w = opened.w;
+	int h = opened.h;
+
+	raw_image_t whole_img = {.pixels = rgb, .w = w, .h = h};
+	crop_t whole = crop_to_aspect(w, h, out_w, out_h);
+	int small_w = out_w / GLASS_BG_SCALE_DIVISOR;
+	int small_h = out_h / GLASS_BG_SCALE_DIVISOR;
+	if (small_w < 2) {
+		small_w = 2;
+	}
+	if (small_h < 2) {
+		small_h = 2;
+	}
+	uint8_t *small = resample_rgb(&whole_img, &whole, small_w, small_h, false);
+	free(rgb);
+	if (!small) {
+		return false;
+	}
+
+	// A wide, repeated box blur at the small size reads as a soft Gaussian wash
+	// once grown back: no recognisable shapes, only fields of colour.
+	int radius = small_w / 8;
+	if (radius < 3) {
+		radius = 3;
+	}
+	uint8_t *scratch = malloc((size_t)small_w * small_h * 3);
+	if (scratch) {
+		for (int i = 0; i < GLASS_BG_BLUR_PASSES; i++) {
+			box_blur_pass(small, scratch, small_w, small_h, radius);
+		}
+		free(scratch);
+	}
+
+	raw_image_t tiny = {.pixels = small, .w = small_w, .h = small_h};
+	crop_t tiny_whole = {0, 0, small_w, small_h};
+	uint8_t *big = resample_rgb(&tiny, &tiny_whole, out_w, out_h, false);
+	free(small);
+	if (!big) {
+		return false;
+	}
+
+	for (int y = 0; y < out_h; y++) {
+		// A faint fall toward the foot, so the wash has a light source and the
+		// lower page sits a shade deeper.
+		int fall = 255 - (255 - GLASS_BG_FOOT_PCT) * y / out_h;
+		uint8_t *row = big + (size_t)y * out_w * 3;
+		for (int x = 0; x < out_w; x++) {
+			uint8_t *px = row + (size_t)x * 3;
+			int r = px[0], g = px[1], b = px[2];
+			int luma = (r * 299 + g * 587 + b * 114) / 1000;
+			int norm = GLASS_BG_LUMA_TARGET + (luma - GLASS_BG_LUMA_TARGET) * GLASS_BG_LUMA_KEEP / 100;
+			int cr = (r - luma) * GLASS_BG_SAT_PCT / 100;
+			int cg = (g - luma) * GLASS_BG_SAT_PCT / 100;
+			int cb = (b - luma) * GLASS_BG_SAT_PCT / 100;
+			px[0] = (uint8_t)(glass_clamp255(norm + cr) * fall / 255);
+			px[1] = (uint8_t)(glass_clamp255(norm + cg) * fall / 255);
+			px[2] = (uint8_t)(glass_clamp255(norm + cb) * fall / 255);
 		}
 	}
 
@@ -1973,25 +2088,21 @@ static void thumb_picture_store(void *ctx, const cover_image_t *outs) {
 	}
 }
 
-// A track's thumbnail, decoded at most once per picture. Each candidate's bytes
-// are identified before decoding, so tracks embedding the same cover can reuse
-// the first thumbnail while retaining the normal candidate fallback order.
-static cover_build_t thumb_build_track(const char *path, int size, cover_image_t *out) {
+// Tracks and folders share thumbnails by picture bytes, so a folder can reuse
+// artwork already decoded for the Albums list (and vice versa). Each candidate
+// still follows its own normal source and fallback order.
+static cover_build_t thumb_build_source(const char *path, bool is_dir, int size, cover_image_t *out) {
 	image_request_t req = {.w = size, .h = size, .fit = COVER_FIT_CONTAIN, .backdrop = false};
 	if (size > THUMB_DISK_MAX_SIZE) {
-		return build_from_sources(path, false, &req, 1, out);
+		return build_from_sources(path, is_dir, &req, 1, out);
 	}
 	thumb_picture_t pic = {.box = size};
 	cover_source_hook_t hook = {.lookup = thumb_picture_lookup, .store = thumb_picture_store, .ctx = &pic};
-	return build_from_sources_hooked(path, false, &req, 1, out, &hook);
+	return build_from_sources_hooked(path, is_dir, &req, 1, out, &hook);
 }
 
 static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size, cover_image_t *out) {
-	if (!is_dir) {
-		return thumb_build_track(path, size, out);
-	}
-	image_request_t req = {.w = size, .h = size, .fit = COVER_FIT_CONTAIN, .backdrop = false};
-	return build_from_sources(path, is_dir, &req, 1, out);
+	return thumb_build_source(path, is_dir, size, out);
 }
 
 bool cover_thumb_cached(const char *path, int size, cover_image_t *out) {
@@ -2017,7 +2128,7 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 	// breaks as soon as a folder holds tracks from different albums, since every
 	// row below the first would show the first track's cover. The per-file disk
 	// cache keeps the cost at one decode per file, ever, and tracks that carry
-	// the same picture share one decode (thumb_build_track).
+	// the same picture share one decode (thumb_build_source).
 
 	char key[32];
 	bool cacheable = thumb_key(key, sizeof(key), path, size, is_dir);

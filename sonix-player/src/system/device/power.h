@@ -52,6 +52,12 @@ typedef struct {
 	bool screen_off_enabled;
 	uint32_t screen_off_timeout_ms;
 
+	// True when the charging screen already brought the panel up in the
+	// documented order (frame on the glass, then the light). power_init()
+	// then skips its own unconditional unblank: writing UNBLANK again resets
+	// the glass to white behind a lit backlight. False for an ordinary boot.
+	bool panel_up;
+
 } power_config_t;
 
 // Initialize the power manager and start its state-machine timer. Copies cfg
@@ -199,8 +205,9 @@ long power_get_min_brightness(void);   // dimmest level the sliders offer
 void power_hold_screen_on(bool hold);
 
 // Stops charging once the battery reaches `percent` (80..100; 100 means no
-// limit). Whether this can be enforced depends on the charger driver exposing
-// a control node -- power_charge_limit_supported() says whether it found one.
+// limit). Enforcement uses the V1 AXP2101 charge-enable control or, on other
+// supported builds, the MP2731 driver's control node. The support query reports
+// whether either hardware path is available.
 void power_set_charge_limit(int percent);
 int power_get_charge_limit(void); // 100 when no limit is set
 bool power_charge_limit_supported(void);

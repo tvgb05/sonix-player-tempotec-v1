@@ -5,6 +5,7 @@
 
 #include "src/gui/wireless/airplay.h"
 #include "src/gui/bluetooth/btreceiversession.h"
+#include "src/gui/bluetooth/btreceiverpage.h"
 #include "src/gui/bluetooth/btsettings.h"
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/shell/confirm.h"
@@ -26,6 +27,8 @@
 #include "src/gui/wireless/sonixlink.h"
 #include "src/gui/wireless/wifitransfer.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/shell/glassbg.h"
+#include "src/gui/shell/glasswallpaper.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastcache.h"
@@ -54,6 +57,12 @@
 #include "src/system/device/power.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
+#include "src/gui/streaming/jellyfinpage.h"
+#include "src/system/streaming/jellyfin.h"
+#include "src/system/streaming/jellyfincache.h"
+#include "src/gui/streaming/soundcloudpage.h"
+#include "src/system/streaming/soundcloud.h"
+#include "src/system/streaming/soundcloudcache.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/streaming/radio.h"
@@ -104,9 +113,10 @@ static int card_gap = CARD_GAP;
 static int card_row_gap = CARD_ROW_GAP;
 static int dots_room = DOTS_ROOM;
 static int level_row_h = LEVEL_ROW_H;
-// The first rail is brightness by default, or volume in single-slider mode.
-// Both mode always uses brightness first and a separate volume rail second.
-static bool level_is_volume;
+// The first rail is brightness by default, or volume or Soundfield width in
+// single-slider mode. Both mode always uses brightness first and a separate
+// volume rail second.
+static bool level_is_volume; // the legacy mirror of a volume rail
 static bool level_both;
 static int panel_pad_top;
 static int panel_pad_bottom = 8;
@@ -485,8 +495,12 @@ static void receiver_card_text(const btreceiver_state_t *st, bool have_track, co
 // play, next and previous to the sender over AVRCP, and the buttons here would
 // have to do the same to mean anything.
 static void refresh_receiver_card(const btreceiver_state_t *st) {
-	lv_obj_set_clickable(np_title, false);
-	lv_obj_set_clickable(np_artist, false);
+	// Unlike the DAC's, the receiver's card is a door back to its page: with
+	// background reception the page may be far away, and this is where the user
+	// can reach it (or hold the card to stop). The callbacks themselves check
+	// the mode, so leaving them attached for a local track does nothing.
+	lv_obj_set_clickable(np_title, true);
+	lv_obj_set_clickable(np_artist, true);
 	lv_obj_set_hidden(np_transport, true);
 	lv_obj_set_hidden(np_title, false);
 	lv_obj_set_hidden(np_artist, false);
@@ -699,6 +713,11 @@ static void refresh_now_playing_card(void) {
 		// Reading the local database here would draw a star that disagrees with
 		// the one a tap fills.
 		fav = qobuzsync_is_favorite(qobuz_id);
+	} else if (state.current_file[0] && soundcloudcache_is_soundcloud_path(state.current_file)) {
+		fav = soundcloud_is_liked(soundcloudcache_track_id_of(state.current_file));
+	} else if (state.current_file[0] && jellyfincache_owns(state.current_file)) {
+		char jf_id[JELLYFIN_ID_MAX];
+		fav = jellyfincache_item_id_of(state.current_file, jf_id, sizeof(jf_id)) && jellyfin_is_favorite(jf_id);
 	} else {
 		fav = state.current_file[0] && library_fav_contains(state.current_file);
 	}
@@ -732,6 +751,9 @@ static void anim_y_cb(void *obj, int32_t v);
 
 // Defined further down with the circle buttons; panel_prepare() needs it here.
 static void refresh_audio_buttons(void);
+
+// Defined with the sheet build; panel_prepare() and the theme refresh need it.
+static void panel_glass_frost_apply(void);
 
 // The full-screen object behind the sheet has no background: it exists only to
 // collect the tap that closes the sheet, and LVGL does not draw a background it
@@ -888,39 +910,164 @@ static void place_sheet(void) {
 // ---------------------------------------------------------------------------
 // The sliders under the buttons
 //
-// The existing single-slider setting is preserved when the optional second
-// rail is enabled; turning the second rail off returns to that exact choice.
+// The single-slider choice is preserved when two rails are enabled; those two
+// rails take their own pair of jobs. Turning the second rail off returns to
+// the exact single-rail choice.
 // ---------------------------------------------------------------------------
 
-bool quickpanel_volume_slider(void) { return config_get_int("quickpanel", "volume_slider", 0) != 0; }
+static const char *level_target_name(quickpanel_level_target_t target) {
+	if (target == QP_LEVEL_VOLUME) return "volume";
+	if (target == QP_LEVEL_SOUNDFIELD) return "soundfield";
+	return "brightness";
+}
+
+static quickpanel_level_target_t parse_level_target(const char *saved, quickpanel_level_target_t fallback) {
+	if (saved) {
+		if (strcmp(saved, "volume") == 0) return QP_LEVEL_VOLUME;
+		if (strcmp(saved, "soundfield") == 0) return QP_LEVEL_SOUNDFIELD;
+		if (strcmp(saved, "brightness") == 0) return QP_LEVEL_BRIGHTNESS;
+	}
+	return fallback;
+}
+
+quickpanel_level_target_t quickpanel_level_target(void) {
+	const char *saved = config_get("quickpanel", "level_target", NULL);
+	// A player updated from the two-state setting has no level_target yet:
+	// its volume switch is still the answer it gave.
+	return parse_level_target(saved, config_get_int("quickpanel", "volume_slider", 0) ?
+							  QP_LEVEL_VOLUME : QP_LEVEL_BRIGHTNESS);
+}
+bool quickpanel_volume_slider(void) { return quickpanel_level_target() == QP_LEVEL_VOLUME; }
 bool quickpanel_both_sliders(void) { return config_get_bool("quickpanel", "both_sliders", false); }
 
-// Keep the two rails independent, including the volume warning colour.
-static void level_icon_refresh_one(lv_obj_t *icon_obj, lv_obj_t *slider, bool volume) {
+// The two rails are stored as their targets, not as a single pair code, so a
+// player that already had both sliders on keeps its old brightness + volume
+// pair when it updates. Equal or unknown targets are repaired on the way out.
+quickpanel_level_pair_t quickpanel_level_pair(void) {
+	quickpanel_level_target_t first = parse_level_target(config_get("quickpanel", "level_pair_first", NULL),
+														QP_LEVEL_BRIGHTNESS);
+	quickpanel_level_target_t second = parse_level_target(config_get("quickpanel", "level_pair_second", NULL),
+														 QP_LEVEL_VOLUME);
+	if (first == second) second = first == QP_LEVEL_BRIGHTNESS ? QP_LEVEL_VOLUME : QP_LEVEL_BRIGHTNESS;
+	if (first == QP_LEVEL_BRIGHTNESS) {
+		return second == QP_LEVEL_SOUNDFIELD ? QP_LEVEL_PAIR_BRIGHTNESS_SOUNDFIELD :
+											QP_LEVEL_PAIR_BRIGHTNESS_VOLUME;
+	}
+	if (first == QP_LEVEL_VOLUME && second == QP_LEVEL_SOUNDFIELD) return QP_LEVEL_PAIR_VOLUME_SOUNDFIELD;
+	// Volume + brightness is the same pair as brightness + volume.
+	return QP_LEVEL_PAIR_BRIGHTNESS_VOLUME;
+}
+
+static void level_sync(void);
+
+void quickpanel_set_level_pair(quickpanel_level_pair_t pair) {
+	quickpanel_level_target_t first = QP_LEVEL_BRIGHTNESS;
+	quickpanel_level_target_t second = QP_LEVEL_VOLUME;
+	if (pair == QP_LEVEL_PAIR_BRIGHTNESS_SOUNDFIELD) {
+		second = QP_LEVEL_SOUNDFIELD;
+	} else if (pair == QP_LEVEL_PAIR_VOLUME_SOUNDFIELD) {
+		first = QP_LEVEL_VOLUME;
+		second = QP_LEVEL_SOUNDFIELD;
+	}
+	config_set("quickpanel", "level_pair_first", level_target_name(first));
+	config_set("quickpanel", "level_pair_second", level_target_name(second));
+	config_save();
+	level_sync();
+}
+
+// The Soundfield rail becomes the remaining control when the plugin is off,
+// rather than showing a slider that cannot change anything. Which control it
+// becomes depends on the pair: brightness + Soundfield falls back to volume;
+// volume + Soundfield falls back to brightness.
+static void pair_targets(quickpanel_level_pair_t pair, quickpanel_level_target_t *first,
+						 quickpanel_level_target_t *second) {
+	bool soundfield = addons_enabled("soundfield");
+	quickpanel_level_target_t a = QP_LEVEL_BRIGHTNESS;
+	quickpanel_level_target_t b = QP_LEVEL_VOLUME;
+	if (pair == QP_LEVEL_PAIR_BRIGHTNESS_SOUNDFIELD) {
+		b = soundfield ? QP_LEVEL_SOUNDFIELD : QP_LEVEL_VOLUME;
+	} else if (pair == QP_LEVEL_PAIR_VOLUME_SOUNDFIELD) {
+		a = QP_LEVEL_VOLUME;
+		b = soundfield ? QP_LEVEL_SOUNDFIELD : QP_LEVEL_BRIGHTNESS;
+	}
+	if (first) *first = a;
+	if (second) *second = b;
+}
+
+// Which job each visible rail is doing right now. The single-rail choice is
+// untouched by the pair, so turning the second rail off comes back to it; a
+// Soundfield single rail falls back to brightness when its plugin is off.
+static quickpanel_level_target_t level_mode(void) {
+	if (level_both) {
+		quickpanel_level_target_t first;
+		pair_targets(quickpanel_level_pair(), &first, NULL);
+		return first;
+	}
+	quickpanel_level_target_t target = quickpanel_level_target();
+	if (target == QP_LEVEL_SOUNDFIELD && !addons_enabled("soundfield")) return QP_LEVEL_BRIGHTNESS;
+	return target;
+}
+
+static quickpanel_level_target_t level_mode_second(void) {
+	quickpanel_level_target_t second;
+	pair_targets(quickpanel_level_pair(), NULL, &second);
+	return second;
+}
+
+static quickpanel_level_target_t level_target_for_slider(lv_obj_t *slider) {
+	return slider == volume_slider ? level_mode_second() : level_mode();
+}
+
+// Keep the rails independent, including the volume warning colour and the
+// Soundfield glyph on the width rail.
+static void level_icon_refresh_one(lv_obj_t *icon_obj, lv_obj_t *slider, quickpanel_level_target_t target) {
 	if (!icon_obj || !slider) return;
 	const lv_image_dsc_t *icon = &icon_sun;
 	lv_color_t fill = theme()->accent;
-	if (volume) {
+	if (target == QP_LEVEL_VOLUME) {
 		int percent = get_volume_percent();
 		icon = percent <= 0 ? &icon_volume_mute :
 			percent < VOLUME_WARN_PERCENT ? &icon_volume_low : &icon_volume_high;
 		if (percent > VOLUME_WARN_PERCENT) fill = VOLUME_WARN_COLOR;
+	} else if (target == QP_LEVEL_SOUNDFIELD) {
+		icon = &icon_soundfield_quick;
 	}
 	lv_image_set_src(icon_obj, icon);
+	// With two rails the sun sits directly above another glyph, so its visible
+	// rays need the same inset as the speaker art: the sun starts 1 px into its
+	// 30 px source, the speaker 3 px. Nudge it down one drawn pixel, and leave
+	// it alone on a single rail where there is nothing to line up with.
+	int32_t offset_x = 0;
+	int32_t offset_y = 0;
+	if (qp_compact && level_both && icon == &icon_sun) {
+		offset_y = 1;
+	}
+	lv_image_set_offset_x(icon_obj, offset_x);
+	lv_image_set_offset_y(icon_obj, offset_y);
 	lv_obj_set_style_bg_color(slider, fill, LV_PART_INDICATOR);
 }
 
 static void level_icon_refresh(void) {
-	level_icon_refresh_one(level_icon, level_slider, level_is_volume);
-	if (level_both) level_icon_refresh_one(volume_icon, volume_slider, true);
+	level_icon_refresh_one(level_icon, level_slider, level_mode());
+	if (level_both) level_icon_refresh_one(volume_icon, volume_slider, level_mode_second());
 }
 
-static void level_sync_one(lv_obj_t *slider, bool volume) {
+static void level_sync_one(lv_obj_t *slider, quickpanel_level_target_t target) {
 	if (!slider) return;
-	if (volume) {
+	if (target == QP_LEVEL_VOLUME) {
 		lv_slider_set_range(slider, 0, 100);
 		if (!lv_obj_has_state(slider, LV_STATE_PRESSED))
 			lv_slider_set_value(slider, get_volume_percent(), LV_ANIM_OFF);
+	} else if (target == QP_LEVEL_SOUNDFIELD) {
+		// The full page works in hundredths with a 0.05 step; the rail has
+		// one notch per step, so 0..40 covers mono through twice natural.
+		int steps = (SOUNDFIELD_WIDTH_MAX - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP;
+		lv_slider_set_range(slider, 0, steps);
+		if (!lv_obj_has_state(slider, LV_STATE_PRESSED)) {
+			int width = soundfield_get_width();
+			if (width < SOUNDFIELD_WIDTH_MIN || width > SOUNDFIELD_WIDTH_MAX) width = SOUNDFIELD_WIDTH_DEFAULT;
+			lv_slider_set_value(slider, (width - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP, LV_ANIM_OFF);
+		}
 	} else {
 		long max = power_get_max_brightness();
 		if (max <= 0) max = 100;
@@ -939,28 +1086,55 @@ static void level_sync_one(lv_obj_t *slider, bool volume) {
 static void level_sync(void) {
 	if (!level_slider) return;
 	level_both = quickpanel_both_sliders();
-	level_is_volume = !level_both && quickpanel_volume_slider();
-	level_sync_one(level_slider, level_is_volume);
-	if (level_both) level_sync_one(volume_slider, true);
+	quickpanel_level_target_t target = level_mode();
+	level_is_volume = target == QP_LEVEL_VOLUME;
+	level_sync_one(level_slider, target);
+	if (level_both) level_sync_one(volume_slider, level_mode_second());
 	level_icon_refresh();
 }
 
-static void level_follow(void) {
-	lv_obj_t *slider = level_both ? volume_slider : level_is_volume ? level_slider : NULL;
+// The side keys, a remote or the Soundfield page can move a value this rail
+// shows without going through its slider. Which rail that is now depends on
+// the chosen pair, so ask both rather than assuming the second is volume.
+static void level_follow_one(lv_obj_t *slider, quickpanel_level_target_t target) {
 	if (!slider || lv_obj_has_state(slider, LV_STATE_PRESSED)) return;
-	int percent = get_volume_percent();
-	if (lv_slider_get_value(slider) != percent) {
-		lv_slider_set_value(slider, percent, LV_ANIM_OFF);
-		level_icon_refresh();
+	if (target == QP_LEVEL_VOLUME) {
+		int percent = get_volume_percent();
+		if (lv_slider_get_value(slider) != percent) {
+			lv_slider_set_value(slider, percent, LV_ANIM_OFF);
+			level_icon_refresh();
+		}
+	} else if (target == QP_LEVEL_SOUNDFIELD) {
+		int width = soundfield_get_width();
+		int steps = (width - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP;
+		if (lv_slider_get_value(slider) != steps) {
+			lv_slider_set_value(slider, steps, LV_ANIM_OFF);
+			level_icon_refresh();
+		}
 	}
+}
+
+static void level_follow(void) {
+	level_follow_one(level_slider, level_mode());
+	if (level_both) level_follow_one(volume_slider, level_mode_second());
 }
 
 static void level_layout(void);
 
-void quickpanel_set_volume_slider(bool on) {
-	config_set_int("quickpanel", "volume_slider", on ? 1 : 0);
+void quickpanel_set_level_target(quickpanel_level_target_t target) {
+	const char *name = "brightness";
+	if (target == QP_LEVEL_VOLUME) name = "volume";
+	if (target == QP_LEVEL_SOUNDFIELD) name = "soundfield";
+	config_set("quickpanel", "level_target", name);
+	// Keep the old switch in step: firmware that predates the three-way
+	// choice, and config readers that still ask it, see the same answer.
+	config_set_int("quickpanel", "volume_slider", target == QP_LEVEL_VOLUME ? 1 : 0);
 	config_save();
 	level_sync();
+}
+
+void quickpanel_set_volume_slider(bool on) {
+	quickpanel_set_level_target(on ? QP_LEVEL_VOLUME : QP_LEVEL_BRIGHTNESS);
 }
 
 void quickpanel_set_both_sliders(bool on) {
@@ -985,6 +1159,7 @@ static void panel_prepare(void) {
 	refresh_audio_buttons();
 
 	place_sheet();
+	panel_glass_frost_apply();
 
 	// The sheet always comes in on its first page, as Android's does, and never
 	// in edit mode.
@@ -1016,10 +1191,7 @@ static void panel_prepare(void) {
 // which would end the stream, say so instead. A Wi-Fi file server still owns the
 // screen, so the sheet stays shut for that.
 bool quickpanel_blocked(void) {
-	// The transfer answers with the switch rather than with the server: killing
-	// thttpd takes a moment and the answer about the process is cached on top of
-	// that, so asking the process left the control centre refusing to open for
-	// seconds after the page said the transfer was off.
+	// The session holds the screen until its listener and card handles close.
 	return wifitransfer_get_enabled();
 }
 
@@ -1362,16 +1534,24 @@ static void edge_indev_cb(lv_event_t *e) {
 // controls
 // ---------------------------------------------------------------------------
 
-// The row's one slider, in whichever of its two jobs it is doing. The panel
+// The row's one slider, in whichever of its three jobs it is doing. The panel
 // follows the finger either way; what changes is what it is turning up.
 static void level_changed_cb(lv_event_t *e) {
 	lv_obj_t *slider = lv_event_get_target(e);
-	if (slider == volume_slider || level_is_volume) {
+	quickpanel_level_target_t target = level_target_for_slider(slider);
+	if (target == QP_LEVEL_VOLUME) {
 		set_volume_percent((int)lv_slider_get_value(slider));
 		int percent = get_volume_percent();
 		if (lv_slider_get_value(slider) != percent) lv_slider_set_value(slider, percent, LV_ANIM_OFF);
 		level_icon_refresh();
 		topbar_refresh_volume(percent);
+	} else if (target == QP_LEVEL_SOUNDFIELD) {
+		int width = SOUNDFIELD_WIDTH_MIN + (int)lv_slider_get_value(slider) * SOUNDFIELD_WIDTH_STEP;
+		soundfield_set_width(width);
+		// Moving this rail is a request to hear the change: switch the module
+		// on the first time it is used. Its own setter saves the width already.
+		if (!soundfield_get_enabled()) soundfield_set_enabled(true);
+		level_icon_refresh();
 	} else {
 		power_set_brightness(lv_slider_get_value(slider));
 	}
@@ -1379,12 +1559,14 @@ static void level_changed_cb(lv_event_t *e) {
 
 static void level_released_cb(lv_event_t *e) {
 	lv_obj_t *slider = lv_event_get_target(e);
-	if (slider == volume_slider || level_is_volume) {
+	quickpanel_level_target_t target = level_target_for_slider(slider);
+	if (target == QP_LEVEL_VOLUME) {
 		volume_profile_persist();
-	} else {
+	} else if (target == QP_LEVEL_BRIGHTNESS) {
 		config_set_int("screen", "brightness", (int)lv_slider_get_value(slider));
 		config_save();
 	}
+	// Soundfield's setter saved its width on every step of the drag.
 }
 
 static void play_cb(lv_event_t *e) {
@@ -1447,9 +1629,44 @@ static void np_open_player_cb(lv_event_t *e) {
 	}
 }
 
+// A receiver playing in the background is still this player's business. Tap
+// its card to go back to the page that owns it; hold the card to stop it. Both
+// handlers are attached to the two card lines for every mode: the check here
+// is what keeps a local track's card from acquiring a second meaning.
+static void receiver_stop_confirmed(void *user) {
+	(void)user;
+	btreceiversession_end();
+}
+
+static void receiver_card_click_cb(lv_event_t *e) {
+	(void)e;
+	if (long_press_consumed) {
+		long_press_consumed = false;
+		return;
+	}
+	if (press_dragged || !btreceiver_is_active()) {
+		return;
+	}
+	quickpanel_close();
+	if (lv_screen_active() != btreceiverpage_screen) {
+		switch_screen(btreceiverpage_screen);
+	}
+}
+
+static void receiver_card_hold_cb(lv_event_t *e) {
+	(void)e;
+	if (press_dragged || !btreceiver_is_active()) {
+		return;
+	}
+	long_press_consumed = true;
+	quickpanel_close();
+	confirm_show("btreceiver_stop_confirm", "btreceiver_stop_confirm_note", "stop", receiver_stop_confirmed, NULL);
+}
+
 static void repeat_cb(lv_event_t *e) {
 	(void)e;
 	playlist_cycle_mode();
+	device_state_refresh_normalization();
 	refresh_repeat_icon();
 }
 
@@ -1534,6 +1751,22 @@ static void star_cb(lv_event_t *e) {
 	if (tidal_id > 0) {
 		bool want = !tidalsync_is_favorite(tidal_id);
 		tidalsync_favorite_toggle(tidal_id, want, qp_tidal_fav_done, NULL);
+		refresh_now_playing_card();
+		player_refresh_now_playing();
+		return;
+	}
+
+	long long sc_id = soundcloudcache_track_id_of(state.current_file);
+	if (sc_id > 0) {
+		soundcloudpage_toggle_favorite_async(sc_id, qp_tidal_fav_done, NULL);
+		refresh_now_playing_card();
+		player_refresh_now_playing();
+		return;
+	}
+
+	char jf_id[JELLYFIN_ID_MAX];
+	if (jellyfincache_item_id_of(state.current_file, jf_id, sizeof(jf_id))) {
+		jellyfinpage_toggle_favorite_async(jf_id, qp_tidal_fav_done, NULL);
 		refresh_now_playing_card();
 		player_refresh_now_playing();
 		return;
@@ -2325,12 +2558,22 @@ static void make_np_open_line(lv_obj_t *label) {
 	lv_obj_set_event_bubble(label, true);
 	lv_obj_add_event_cb(label, circle_guard_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(label, np_open_player_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(label, receiver_card_click_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(label, receiver_card_hold_cb, LV_EVENT_LONG_PRESSED, NULL);
 }
 
 // One round quick control: a circle in the pressed-surface colour with the
 // glyph centred on it. Callers attach their own handlers. Presses bubble on to
 // the sheet, so a drag that starts on a circle moves the sheet or the card like
 // a drag anywhere else.
+static void place_peq_profile_icon(lv_obj_t *icon) {
+	lv_image_set_scale(icon, qp_compact ? 112 : 192);
+	// This image is used above a profile number. Center its scaled artwork in
+	// the upper part of the circle; a top-edge alignment plus a positive offset
+	// pushed the chart glyph down toward the lower rim, especially on V1.
+	lv_obj_align(icon, LV_ALIGN_CENTER, 0, -circle_button_size / 5);
+}
+
 static lv_obj_t *make_circle_button(lv_obj_t *parent, const lv_image_dsc_t *glyph) {
 	lv_obj_t *btn = lv_btn_create(parent);
 	lv_obj_set_event_bubble(btn, true);
@@ -2365,7 +2608,7 @@ static void circle_button_set_on(lv_obj_t *btn, bool on) {
 
 	if (on) {
 		lv_obj_set_style_bg_color(btn, theme()->accent, 0);
-		lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+		lv_obj_set_style_bg_opa(btn, theme_is_liquid_glass() ? THEME_GLASS_ACCENT_OPA : LV_OPA_COVER, 0);
 		lv_obj_set_style_border_width(btn, 0, 0); // a filled circle needs no ring
 		if (icon) {
 			lv_obj_set_style_image_recolor(icon, theme_on_accent(), 0);
@@ -2438,7 +2681,8 @@ static void refresh_audio_buttons(void) {
 	circle_button_set_on(replaygain_btn, replaygain_mode() != REPLAYGAIN_OFF);
 	circle_button_set_on(mono_btn, mono_get_enabled());
 	circle_button_set_on(keylock_btn, config_get_bool("power", "lock_keys_screen_off", false));
-	circle_button_set_on(led_btn, config_get_bool("power", "led_on", true));
+	circle_button_set_on(led_btn, config_get_bool("power", "led_on", true) &&
+									 !config_get_bool("power", "led_stealth", false));
 	circle_button_set_on(rotate_btn, display_get_rotated());
 	// Screen off and the power menu are not switches: they are never lit.
 }
@@ -2509,24 +2753,25 @@ static void lineout_clicked_cb(lv_event_t *e) {
 //
 // The equaliser's pages -- EQ, MSEB and PEQ -- are the reason the sheet is
 // allowed here at all: the receiver's audio goes through them (btreceiver.c),
-// so they are where the sound it is playing is set. Opening one takes the user
-// off the receiver's page, which would end the mode in the middle of the song,
-// so the receiver is held for it instead and waits behind it
-// (btreceiversession.h). Back out of the equaliser and it is where it was.
+// so they are where the sound it is playing is set. With the page's switch off,
+// opening one of them would end the mode in the middle of the song, so the
+// receiver is held for it and waits behind it (btreceiversession.h). Back out
+// of the equaliser and it is where it was. With the switch on, every page is
+// one the receiver can wait behind.
 //
-// Every other page a hold can open is somewhere the receiver cannot follow --
-// the radio settings would pull out what it plays over, a file server would
-// claim the screen -- so those ask the question the page's own back button
-// asks, and go on once the answer is yes. With nothing playing there is
-// nothing to ask: a page waiting for a phone to connect is simply left.
+// When reception is tied to the page, every other page asks the question the
+// page's own back button asks and goes on once the answer is yes. With nothing
+// playing there is nothing to ask: a page waiting for a phone to connect is
+// simply left. A background session just carries on.
 //
-// And the two switches that would take the radio away from under the stream --
+// The two switches that would take the radio away from under the stream --
 // Bluetooth, and airplane mode -- are not offered at all while it lasts; they
-// say why. Leaving by the page is the way to switch the radio off.
+// say why. Hold the receiver's card to stop it before switching them.
 // ---------------------------------------------------------------------------
 
-// The user is in the receiver: it is playing, or its page is open waiting for a
-// sender, or it is parked behind one of the equaliser's pages.
+// The user is in the receiver: it is playing, its page is open waiting for a
+// sender, it is parked behind one of the equaliser's pages, or it is running in
+// the background.
 static bool receiver_session(void) { return btreceiver_is_active() || btreceiversession_in_use(); }
 
 // The pages the receiver can wait behind: the ones that set what its audio goes
@@ -2568,11 +2813,16 @@ static void receiver_leave_confirmed(void *unused) {
 	lv_async_call(after_receiver_run, NULL);
 }
 
-// Leaves the receiver on the way to somewhere it cannot follow, then runs
-// `then`. While it is playing that is a question first, and `then` waits for
-// the yes -- and is dropped on a no. With nothing playing the session is ended
-// quietly and `then` runs at once.
+// Leaves the receiver on the way to somewhere it would otherwise have to stop,
+// then runs `then`. A background session is not going to stop, so nothing is
+// asked. Otherwise, while it is playing that is a question first, and `then`
+// waits for the yes -- and is dropped on a no. With nothing playing the session
+// is ended quietly and `then` runs at once.
 static void leave_receiver_then(after_receiver_t then, void *user) {
+	if (btreceiversession_background()) {
+		then(user);
+		return;
+	}
 	if (!btreceiver_is_active()) {
 		btreceiversession_end();
 		then(user);
@@ -2590,7 +2840,7 @@ static bool radios_held_by_receiver(void) {
 	if (!receiver_session()) {
 		return false;
 	}
-	gui_notify_popup("btreceiver_radios_held");
+	gui_notify_popup(btreceiversession_background() ? "btreceiver_stop_from_card" : "btreceiver_radios_held");
 	return true;
 }
 
@@ -3061,9 +3311,7 @@ static void replaygain_clicked_cb(lv_event_t *e) {
 		}
 		replaygain_set_mode((replaygain_mode_t)last);
 	}
-	device_state_t state;
-	device_state_get(&state);
-	replaygain_load(&state.metadata);
+	device_state_refresh_normalization();
 	toggled();
 }
 
@@ -3085,6 +3333,11 @@ static void led_clicked_cb(lv_event_t *e) {
 	(void)e;
 	if (long_press_consumed) {
 		long_press_consumed = false;
+		return;
+	}
+	if (config_get_bool("power", "led_stealth", false)) {
+		// Keep the pre-Stealth preference. Long-press still opens Power.
+		gui_notify_popup("power_led_stealth");
 		return;
 	}
 	config_set_bool("power", "led_on", !config_get_bool("power", "led_on", true));
@@ -3166,8 +3419,15 @@ static void open_page(lv_obj_t *screen) {
 	if (!screen) {
 		return;
 	}
-	// Every hold on a button that opens a page comes through here, so this is
-	// the one place the receiver has to be dealt with.
+	// The receiver's own page is always a way back to it, never a page to
+	// leave the receiver for -- including from the card's tap handler. It is
+	// the one page the session does not have to be ended to reach.
+	if (screen == btreceiverpage_screen) {
+		open_page_now(screen);
+		return;
+	}
+	// Every other hold on a button that opens a page comes through here, so
+	// this is the one place the receiver has to be dealt with.
 	if (screen != lv_screen_active() && receiver_session()) {
 		if (page_serves_receiver(screen)) {
 			btreceiversession_hold_for(screen);
@@ -3252,6 +3512,9 @@ static lv_obj_t *make_level_row(lv_obj_t **icon_out, lv_obj_t **slider_out) {
 	// slice the knob down the middle. Keeping the track 13 px short of the row's
 	// right edge gives it room.
 	lv_obj_set_style_pad_right(row, qp_compact ? 12 : 15, 0);
+	// The glyph cell is smaller than the old 30 px bitmap box; this keeps its
+	// centre where it was, so the rail still starts in the same place.
+	lv_obj_set_style_pad_left(row, qp_compact ? 6 : 0, 0);
 	lv_obj_set_style_pad_gap(row, qp_compact ? 6 : 18, 0);
 	lv_obj_set_scrollable(row, false);
 	lv_obj_set_event_bubble(row, true);
@@ -3262,9 +3525,14 @@ static lv_obj_t *make_level_row(lv_obj_t **icon_out, lv_obj_t **slider_out) {
 	lv_image_set_src(icon, &icon_sun);
 	lv_obj_add_style(icon, &theme_style_icon, 0);
 	lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
-	if (qp_compact) {
-		lv_image_set_scale(icon, 160);
-	}
+	// One fixed square cell for every glyph: the sun and the speaker are 30 px
+	// sources, Soundfield is 46 px. CONTAIN scales whichever source is shown to
+	// the same drawn size, and the flex row can no longer give the wider
+	// Soundfield bitmap a wider cell -- which used to push its rail to the
+	// right of the brightness and volume rails.
+	int icon_side = qp_compact ? 19 : 30;
+	lv_obj_set_size(icon, icon_side, icon_side);
+	lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
 
 	lv_obj_t *slider = lv_slider_create(row);
 	// Keep the visual rail slim; the enlarged click area below makes it easier
@@ -3293,13 +3561,43 @@ static lv_obj_t *make_level_row(lv_obj_t **icon_out, lv_obj_t **slider_out) {
 	return row;
 }
 
+// Liquid Glass: the control centre is a sheet over the live page, so a clear
+// pane would show the whole menu straight through it (the shared screen style
+// is zero-opacity under glass). Ground the sheet in the theme wallpaper over
+// the dark ground -- opaque, softly dimmed -- so it reads as its own frosted
+// pane and the page behind never shows. Same treatment as the Now Playing
+// sheet (player_glass_background_apply). Other themes keep the shared style.
+static void panel_glass_frost_apply(void) {
+	if (!panel) {
+		return;
+	}
+	if (theme_is_liquid_glass()) {
+		lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+		lv_obj_set_style_bg_color(panel, theme()->screen_bg, 0);
+		// The same wallpaper and dim the main menu wears (glassbg), so the
+		// control centre is as dark as the page behind it -- opaque, never
+		// see-through, and following the user's chosen background.
+		lv_obj_set_style_bg_image_src(panel, glassbg_source(), 0);
+		lv_obj_set_style_bg_image_recolor(panel, lv_color_black(), 0);
+		lv_obj_set_style_bg_image_recolor_opa(panel, glassbg_dim_opa(), 0);
+		lv_obj_set_style_bg_image_opa(panel, LV_OPA_COVER, 0);
+	} else {
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_IMAGE_SRC, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_IMAGE_OPA, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_IMAGE_RECOLOR, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_IMAGE_RECOLOR_OPA, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_OPA, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_COLOR, 0);
+	}
+}
+
 void quickpanel_init(gui_config_t *cfg) {
 	panel_h = cfg->screen_height;
 	qp_compact = cfg->screen_width < 320;
-	// Which of the slider's two jobs it starts in. The setting is read again
+	// Which of the slider's three jobs it starts in. The setting is read again
 	// when the sheet opens, so this only has to be right before the first pull.
 	level_both = quickpanel_both_sliders();
-	level_is_volume = !level_both && quickpanel_volume_slider();
+	level_is_volume = level_mode() == QP_LEVEL_VOLUME;
 	circle_button_size = qp_compact ? 44 : CIRCLE_BUTTON_SIZE;
 	circle_button_gap = qp_compact ? 4 : CIRCLE_BUTTON_GAP;
 	qp_buttons_per_line = 4;
@@ -3502,8 +3800,7 @@ void quickpanel_init(gui_config_t *cfg) {
 
 	peq_profile_btn = make_circle_button(row, &icon_peq_quick);
 	lv_obj_t *profile_icon = lv_obj_get_child(peq_profile_btn, 0);
-	lv_image_set_scale(profile_icon, qp_compact ? 112 : 192);
-	lv_obj_align(profile_icon, LV_ALIGN_TOP_MID, 0, qp_compact ? 3 : 10);
+	place_peq_profile_icon(profile_icon);
 	lv_obj_t *profile_number = lv_label_create(peq_profile_btn);
 	lv_obj_set_style_text_font(profile_number, qp_compact ? &font_ui_14 : &font_ui_24, 0);
 	lv_obj_align(profile_number, LV_ALIGN_BOTTOM_MID, 0, qp_compact ? -2 : -8);
@@ -3772,6 +4069,10 @@ void quickpanel_init(gui_config_t *cfg) {
 	// The cards and the grabber for the arrangement in force at startup. Every
 	// open asks again, so switching the setting needs no rebuild.
 	place_sheet();
+	panel_glass_frost_apply();
+	// Follow the palette: a theme switch while the sheet is parked must still
+	// drop (or restore) the frosted ground before the next open.
+	theme_register_refresh(panel_glass_frost_apply);
 
 	poll_timer = lv_timer_create(poll_cb, PANEL_POLL_MS, NULL);
 	lv_timer_pause(poll_timer);

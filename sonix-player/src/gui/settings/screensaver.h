@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #include "src/gui/shell/gui.h"
+#include "screensaver_filaments.h"
 
 // The screensaver: what the panel shows for a moment when it lights back up.
 // The loaded track's artwork fills the screen, and underneath it a strip of
@@ -31,13 +32,16 @@ void screensaver_init(gui_config_t *cfg);
 // Off is the default.
 void screensaver_set_enabled(bool enabled);
 bool screensaver_get_enabled(void);
-// Replace album artwork with a live spectrum; folder pictures are unaffected.
+// Show the swipe-up hint (on by default). Does not change the gesture.
+void screensaver_set_show_chevron(bool visible);
+bool screensaver_get_show_chevron(void);
+// Replace album artwork with a live spectrum. With the Album source that is
+// the whole story; with Auto it is half of it -- the spectrum while music
+// plays, a folder picture while it does not. Plain Images is unaffected.
 void screensaver_set_visualizer(bool enabled);
 bool screensaver_get_visualizer(void);
 
-// How that spectrum is drawn. Config-backed
-// ("screen"/"screensaver_visualizer_style"); whichever it is, the track
-// information and the clock stay where they always were.
+// How the visualizer is drawn ("screen"/"screensaver_visualizer_style").
 //
 // Neon is the visualizer as it came: eight wide segmented bars in the theme's
 // accent colour on black, over a matching rail.
@@ -53,10 +57,16 @@ bool screensaver_get_visualizer(void);
 typedef enum {
 	SCREENSAVER_VIZ_STYLE_NEON = 0,
 	SCREENSAVER_VIZ_STYLE_LED,
+	SCREENSAVER_VIZ_STYLE_FILAMENTS,
 } screensaver_viz_style_t;
 
 screensaver_viz_style_t screensaver_visualizer_style(void);
 void screensaver_set_visualizer_style(screensaver_viz_style_t style);
+// Hide the track and clock and extend the drawing to the whole panel.
+bool screensaver_get_visualizer_fullscreen(void);
+void screensaver_set_visualizer_fullscreen(bool fullscreen);
+unsigned screensaver_visualizer_layers(void);
+void screensaver_set_visualizer_layers(unsigned layers);
 
 // Where the picture comes from.
 //
@@ -64,9 +74,16 @@ void screensaver_set_visualizer_style(screensaver_viz_style_t style);
 // Images is the card's own Screensaver folder, and costs a decode at every
 // wake -- which is why it is not the default and why the folder is judged
 // before the option can be chosen at all.
+//
+// Auto is the two together: the visualizer while music plays, a folder
+// picture while it does not. The picture is prepared in the background
+// exactly as for Images, so the switch costs nothing when it happens; the
+// visualizer's style, fullscreen and layers are the ones below. With the
+// visualizer switch off it is Images in all but name.
 typedef enum {
 	SCREENSAVER_SOURCE_ALBUM = 0,
 	SCREENSAVER_SOURCE_IMAGES,
+	SCREENSAVER_SOURCE_AUTO,
 } screensaver_source_t;
 
 screensaver_source_t screensaver_source(void);

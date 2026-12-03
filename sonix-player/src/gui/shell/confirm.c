@@ -38,6 +38,8 @@ void confirm_close(void) {
 	}
 }
 
+bool confirm_visible(void) { return veil && !lv_obj_is_hidden(veil); }
+
 // The action runs one tick after the card is down, so a callback that loads
 // another screen never does it from under the dialog it was opened by.
 static void run_pending_cb(void *unused) {
@@ -118,6 +120,10 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, bool accent, lv
 	lv_obj_set_style_text_color(label, accent ? theme_on_accent() : theme()->text_primary, 0);
 	lv_obj_center(label);
 
+	// Liquid Glass turns the pair into glass buttons (tinted action, dark quiet);
+	// every other theme keeps the flat fill set above.
+	theme_glass_action_button(btn, accent);
+
 	if (label_out) {
 		*label_out = label;
 	}
@@ -192,7 +198,13 @@ void confirm_init(gui_config_t *cfg) {
 // the shared one, so they have to be repainted by hand on every theme change.
 static void refresh_theme(void) {
 	if (ok_btn) {
-		lv_obj_set_style_bg_color(ok_btn, theme()->accent, 0);
+		theme_glass_action_button(ok_btn, true);
+	}
+	if (ok_label) {
+		lv_obj_set_style_text_color(ok_label, theme_on_accent(), 0);
+	}
+	if (cancel_btn) {
+		theme_glass_action_button(cancel_btn, false);
 	}
 	if (cancel_label) {
 		lv_obj_set_style_text_color(cancel_label, theme()->text_primary, 0);
@@ -250,6 +262,7 @@ void confirm_show_with_cancel(const char *title, const char *message, const char
 		lv_obj_set_hidden(cancel_btn, false);
 	}
 
+	theme_glass_dialog(card); // opaque frost under Liquid Glass, never see-through
 	lv_obj_set_hidden(veil, false);
 	lv_obj_move_foreground(veil);
 }

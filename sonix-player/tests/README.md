@@ -9,27 +9,36 @@ make -C sonix-player/tests swvolume
 make -C sonix-player/tests volumereadout
 make -C sonix-player/tests eq
 make -C sonix-player/tests usbdac-eq
+make -C sonix-player/tests usbdac-latency
 make -C sonix-player/tests usbhost
 make -C sonix-player/tests readfile
 make -C sonix-player/tests bluetooth
 make -C sonix-player/tests btafh
 make -C sonix-player/tests wifi
+make -C sonix-player/tests dlnacast
 make -C sonix-player/tests basebuild
 make -C sonix-player/tests stock-prepare
 make -C sonix-player/tests peq-ui
 make -C sonix-player/tests quickpanel-layout
 make -C sonix-player/tests btreceiver-session
 make -C sonix-player/tests power-display
+make -C sonix-player/tests chargerattached
+make -C sonix-player/tests batteryprofile batteryprofile-ui
+make -C sonix-player/tests sdhealth
 make -C sonix-player/tests corners
 make -C sonix-player/tests playbutton
 make -C sonix-player/tests musicsettings-rows
 make -C sonix-player/tests volume-overlay
-make -C sonix-player/tests playerdeck
+make -C sonix-player/tests playerdeck lyrics-size-ui
+make -C sonix-player/tests sleeve-hold-ui
 make -C sonix-player/tests vinylayout
 make -C sonix-player/tests waveform-overlay
 make -C sonix-player/tests edge-lock
+make -C sonix-player/tests home-swipe
+make -C sonix-player/tests switcher-scroll
 make -C sonix-player/tests calculator
 make -C sonix-player/tests notes
+make -C sonix-player/tests tapedeck tools-ui
 make -C sonix-player/tests tagwrite
 make -C sonix-player/tests artsearch
 make -C sonix-player/tests tagdate
@@ -46,11 +55,40 @@ make -C sonix-player/tests statusbar-ui
 make -C sonix-player/tests extractkeys
 make -C sonix-player/tests tidal
 make -C sonix-player/tests tidal-ui
+make -C sonix-player/tests subsonicdl
+make -C sonix-player/tests subsonic-all
 ```
 
-The non-UI suites require only a C compiler, Make and Python 3 (plus standard pthread/dl/math libraries). The `hiresbadge-ui`, `peq-ui`, `quickpanel-layout`, `btreceiver-session`, `power-display`, `corners`, `playbutton`, `musicsettings-rows`, `volume-overlay`, `playerdeck`, `vinylayout`, `waveform-overlay`, `edge-lock`, `tidal-ui` and aggregate `ui` targets also need the LVGL 9.6.0 checkout described below. None requires ALSA, SDL, a MIPS toolchain, a music server, a real account, or downloaded audio.
+The non-UI suites require only a C compiler, Make and Python 3 (plus standard pthread/dl/math libraries). The `hiresbadge-ui`, `peq-ui`, `quickpanel-layout`, `btreceiver-session`, `power-display`, `batteryprofile-ui`, `sdhealth-ui`, `corners`, `playbutton`, `musicsettings-rows`, `volume-overlay`, `playerdeck`, `vinylayout`, `waveform-overlay`, `edge-lock`, `home-swipe`, `switcher-scroll`, `tidal-ui` and aggregate `ui` targets also need the LVGL 9.6.0 checkout described below. None requires ALSA, SDL, a MIPS toolchain, a music server, a real account, or downloaded audio.
 
 `run_subsonic_tests.py` starts a temporary threaded localhost HTTP server plus three HTTPS servers carrying the certificates in `tls_fixtures.py`, runs the C binary with a private temporary config directory, verifies its requests, then shuts down. All account values are synthetic. Build products live in ignored `.build/`; response/PCM fixtures are generated in memory rather than added to Git, and the three test certificates are pasted into that Python file rather than downloaded.
+
+The `subsonicdl` test is the SD-card download worker on its own: a real
+temporary directory stands in for the card and a fake transport serves the
+bytes, so it checks the file names (FAT-forbidden characters, UTF-8-safe
+shortening), that an album shares one folder and one cover, that a truncated
+transfer leaves neither a file nor a `.part`, that a cancel deletes what it had
+written, and that deleting a track removes an emptied album and artist folder
+and nothing else. Link it against `subsonicdl.c` and stubs only — it needs no
+LVGL and no `support.c`. `subsonic-all` runs it together with the bridge
+integration suite and the Subsonic page UI suite, which links the real
+downloads page and opens it from the home page's corner arrow.
+
+The `tapedeck` tests run the recording worker against a fake ALSA capture PCM
+and a temporary card: playback-only hardware is rejected, metering does not
+save, recordings have valid WAV headers and sample data, and stop, unplug, card
+handover and failed saves close the input without publishing an incomplete WAV.
+The sampler test checks 16 distinct factory sounds, manual taps, exact bar
+boundaries, step-quantized overdubs, numbered and unnumbered kit loading,
+resampled stereo WAV streaming, long-clip controls and release of card-backed
+voices before unmount. It round-trips tempo, pattern and sample assignments
+through a real sequence file, rejects missing samples and invalid saves,
+checks the three effects, and compares recorded stereo PCM with the live
+post-FX output. It also covers bounded capture, slow/failed card writes and
+finalizing a factory-only take before card export. `tools-ui` drives Tape Deck
+on the real LVGL renderer, including all 16 touch targets at 240×320, live FX,
+sequence save/reload, and recording and playing back a take. Physical checks
+are described in the [Tape Deck guide](../../docs/tape-deck.md).
 
 The `statusbar-ui` test checks LVGL rendering of the frosted player status bar,
 icon recoloring, layout-background choices, and restoration of status colors.
@@ -59,7 +97,17 @@ The `waveform-overlay` UI test checks that both scrolling text pills stay clear 
 
 The `vinylayout` UI test checks the Vinyl sleeve/record arithmetic at 240×320 across text sizes, the reference-slanted pressing mark in the exposed lower-right arc, the visible even-diameter 2 px grooves, the larger centre label peeking below the sleeve, the tiny-screen fallback, a no-overlap guarantee against the whole deck (including transparent info/seek rows), repeated apply/take-back and sleeve-over-record layering on the real LVGL renderer. It does not link the player's audio/network shell.
 
+The `switcher-scroll` test runs the real `switcher.c` history and chevron against LVGL screens whose list bodies are marked the way `settingsrow_page()`, the ebook reading-bar settings and the GearBoy list mark theirs (issue #398). It checks that a page entered forward -- from a parent, after going home, or after `switch_screen_return_to()` skipped it -- opens at the top, that the page it was entered from keeps its offset meanwhile, that the chevron, the accordion case of `switch_screen()` and `switch_screen_return_to()` all land on the row that was left two levels deep, that a body nested below the screen is found, that a page scrolling to its selected row on `LV_EVENT_SCREEN_LOADED` still wins, and that an unmarked body is left alone.
+
 The `playerdeck` UI test exercises the V1 deck's real LVGL flex layout while switching between Standard and Waveform, including large font metrics and the fallback when waveform allocation fails. It checks row spacing and that every playback button stays clear of the bottom edge.
+
+The `sleeve-hold-ui` test holds a finger still on the album artwork with the real `player.c` compiled in, driving LVGL's own pointer and timer dispatch rather than hand-sent events. It checks the 500 ms hold opening the queue, and that a hold is not armed on a queue of one, while the menu sheet is up, over the words, in a book, while casting, in Album Art Max or under Studio's square. It checks that a finger that wanders, or a press that never reports its end, drops the hold, and that the lift ending a fired hold is neither a tap on the row the queue puts under it nor a swipe that puts the player back over the queue: the real `player_sheet_attach_drag()` is attached alongside the hold, so the two share a press as they do on the device.
+
+The `lyrics-size-ui` test exercises the lyrics text-size and timing popovers on the 240×320 LVGL display. It checks that the three header buttons stay clear of each other, the active size is marked, synced lines stay centred, untimed lyrics retain their scroll position, and the saved lyrics size leaves the UI setting unchanged. It also checks live timing nudges with one save on dismissal (none for a net-zero edit), highlighting and seek targets, reset, and a track change with the menu open. The `mostplayed` database fixture verifies per-track offset persistence across a reopen.
+
+The `batteryprofile` test uses temporary sysfs files and a wrapped I²C adapter to check stock V1 units, missing or invalid readings, read-only charge-limit access, discharge estimates, and same-source deltas. `batteryprofile-ui` drives the production page at 240×320 with fake battery samples. It covers USB and screen-off behavior, charge history, baseline and resample actions, polling off-page, and translated metric layouts. To validate a real cell's load response, follow the [on-device A/B procedure](../../docs/battery-profiler.md).
+
+The `sdhealth` aggregate runs three checks for the [SD card health page](../../docs/sd-card-health.md). `sdbench` injects a fake 4K card and clock to cover rate formatting, healthy and slow cards, bad blocks, 250 ms stalls, identical distant probes as a fake-capacity hint, cancellation, verdict priority and the real `O_DIRECT`/buffered path against a temporary sparse file. `sdhealth-ui` drives the production 240×320 page with a synchronous wrapped worker and covers running/progress, every verdict, USB and missing-card guards before and during a run, cancel, stale-worker isolation, thread-start failure, the 15-second stalled-read watchdog, theme refresh and larger text across all 11 languages. `sdhealth-keys` checks that every `sd_health_*` literal used by the page has a non-empty value in every shipped INI, that there are no stale or duplicate keys, and that the files stay below `lang.c`'s table cap. None needs a real card; physical interpretation of the numbers is described in the guide.
 
 The `musicsettings-rows` UI test checks that NOS does not reuse Filters' waveform bitmap and that the expandable DSD gain card shares the icon/title columns and collapsed midline of ordinary Music settings rows across all 11 shipped languages, all five themes, both switch states and larger text.
 
@@ -222,11 +270,27 @@ with GEQ, PEQ or MSEB enabled, off-state PCM is unchanged, and DSD words remain
 bit-for-bit intact with all three effects enabled. It builds no gadget and
 opens no ALSA device.
 
+`make -C sonix-player/tests usbdac-latency` checks the saved profile is off by
+default, selects the 46 ms request when enabled, survives a simulated restart,
+falls back to 80 ms when the smaller buffer is refused, and leaves the existing
+`dac_output_ms` override and its bounds intact. It also guards the issue #545
+floor: the low-latency buffer and the override floor must keep audio.c's four
+periods at or above the ~350-frame size the AIC is proven to run, even at
+32 kHz (the 20 ms request that stalled a real V1 fails this). It also
+checks the new DAC-page strings in all eleven language files. It does not open
+ALSA or claim a measured end-to-end latency; that still needs a physical V1.
+
 `make -C sonix-player/tests peq-ui` links the real PEQ page and DSP engine to
 LVGL's headless renderer. It checks the profile pills at 240×320 in all eleven
-languages and five themes, selection and back-drag guarding, refresh of an open
-band editor after a quick switch, and profile-scoped reset. The shell and network
-AutoEq browser are stubbed.
+languages and five themes, the translated Automatic Level switch and its
+independence from PEQ enable/profile state, list-offset retention when leaving
+and returning from a child screen, selection and back-drag guarding, refresh of
+an open band editor after a quick switch, and profile-scoped reset. It then
+types a band's frequency (in Hz and in kHz, switching unit both ways), gain and
+Q on the band editor's keypad: whole-Hz values between slider steps, rounding,
+clamping at both limits, the sign key, cancel, an emptied display and leaving
+the page, plus the fit of every key and of the tappable values over the sliders.
+The shell and network AutoEq browser are stubbed.
 
 `make -C sonix-player/tests quickpanel-layout` uses the production Control
 Centre list parser, accessors and move operations with headless LVGL. It checks
@@ -239,7 +303,8 @@ and PEQ open without ending the receiver and ask nothing, that every other page
 asks first and opens only on yes, and that a refused question leaves nothing
 behind; and that the PEQ profile control does not displace
 existing defaults, fills an empty place in a saved v4 layout, waits in Settings
-when the grid is full, and survives a move into the first eight and a reload.
+when the grid is full, and survives a move into the first eight and a reload;
+the profile glyph stays centered inside its circle in compact and normal layouts.
 Unrelated playback/radio handlers are removed by linker section GC; no sheet is
 built, and the radio, player and DAC answers are stand-ins. The full `ui` target
 includes both PEQ-related suites and the receiver session. (On GCC 12 the `ui`
@@ -263,6 +328,21 @@ are stubbed; `tests/stubs/` carries the two LVGL typedefs `power.h` needs so
 this stays a plain-C suite. The Wi-Fi page itself -- the "Add hidden network"
 row and the manual-entry page behind it -- is covered by `test_wifi_pages`
 in the headless UI suite below.
+
+## Wi-Fi file transfer
+
+`make -C sonix-player/tests wifitransfer` runs the embedded HTTP server over
+loopback against a temporary card. It checks pairing and code rotation, nested
+folder uploads and byte-for-byte downloads, refusal to overwrite existing files,
+card-only path resolution, and removal of unfinished uploads on disconnect or
+server stop. The V1's mount and radio are stubbed; stop uses the real function
+called by USB export and hotplug.
+
+`make -C sonix-player/tests wifitransfer-ui` (with the LVGL checkout) runs the
+real 240×320 page with a fake network. It checks that the QR and manual pairing
+code fit on the screen and that link loss, address changes, and screen exit end
+the session. See the [on-device checklist](../../docs/wi-fi-transfer.md#device-check-after-flashing)
+for camera scanning, real Wi-Fi and microSD validation.
 
 ## Tidal's favourite playlists
 
@@ -464,13 +544,19 @@ accents, for example:
 SONIX_PLAYBUTTON_SNAPSHOTS=.build/playbutton- make -C sonix-player/tests playbutton
 ```
 
-## Headless screensaver artwork tests
+## Headless screensaver artwork and visualizer tests
 
 The same `ui` target also builds `test_screensaver`, which links the real
 screensaver, scrolling labels, themes, settings card helpers, language loader
 and configuration store. The player that lends the artwork, the cover loader
 and the device services are substituted. The test drives the loader by hand,
 so it decides when a decode lands, what size it is, or that it found nothing.
+
+The visualizer checks cover Neon and LED’s response to PCM, full-screen
+geometry for all three styles, iTunes’ RGB565 buffer and spark response,
+swipe dismissal, saved settings, and capture/rendering shutdown when the
+screen goes dark. They also check that Pictures still takes precedence and
+that all visualizer labels fit and translate on the V1.
 
 It checks the **Album art: Fill / Framed** choice, default
 and saved:
@@ -585,6 +671,18 @@ a reboot). It is a regression suite for a handle that answered zero rows over a
 table with plays in it: the row-id pass named a `sortkey` column that
 `PLAY_COUNTS` has never had, so the statement failed to prepare and the page
 showed its "nothing to show" note whatever was counted.
+
+## Explicit advisory tag
+
+`make -C sonix-player/tests explicit` links the real `library.c` and SQLite:
+it checks that the advisory flag is stored per track, that one explicit song
+marks its whole album (and only that album when two records share a name), that
+an index written before the column existed still opens with its tracks
+unmarked, and that the marker the lists draw is appended without changing the
+name used to search for or open a record. The tag parsing itself is in
+`make -C sonix-player/tests tags`, which builds small real M4A containers with
+AAC and ALAC sample entries, native `rtng` atoms and freeform
+`----:ITUNESADVISORY` tags.
 
 ## Boot-time playback state and automatic card checks
 
@@ -780,6 +878,36 @@ paths, invalid sizes, missing seeds, cancellation/card invalidation, shorter
 mixes when candidates run out, and failure when only the seed is available.
 No LVGL, database or card is required.
 
+## Smart Mix on large libraries
+
+`make -C sonix-player/tests geniuslarge` links the real builder, the real reader
+and the real mix generator to a synthetic index and a temporary "card" directory
+under `/tmp`. Only the library lookups are stubbed (`library_read_tags`,
+`library_get_indexed`, `library_revision`); the staging database, the BLOB and
+the atomic rename are the production ones, and so is the SQLite copy the tests
+build.
+
+Cases:
+
+- **25,000 and 50,000 tracks**: the build publishes instead of reporting
+  `GENIUSBUILD_LIMIT`, the decoded snapshot stays inside
+  `GENIUSDB_MAX_SNAPSHOT_BYTES`, and a 30-track mix comes back from the middle
+  of the library with no repeats (this is what caught the walker offering the
+  seed again through a mutual edge).
+- **One genre for the whole library** (20,000 tracks): the largest cluster the
+  ranking can meet, which must finish in bounded time rather than be scanned
+  whole for every seed.
+- **Unchanged and changed input**: a second build of the same tags reports
+  `GENIUSBUILD_CURRENT` without rewriting, and a changed tag rebuilds.
+- **Caps**: one row past `GENIUSBUILD_MAX_TRACKS`, and a path pool over
+  `GENIUSBUILD_MAX_TEXT_BYTES`, each report `GENIUSBUILD_LIMIT` and leave any
+  previous graph in place.
+
+It prints the build time, retained peak, blob and snapshot size per case; the
+numbers in `PATCHES.md` come from this run. The times are host times, not V1
+times. A case may also be run alone with an argument (`./.build/test_geniuslarge 2`
+for 50,000 tracks), and the suite takes a few seconds.
+
 ## TempoTec base version in About
 
 Run `make -C sonix-player/tests basebuild` from the repository root. This checks
@@ -796,11 +924,39 @@ threshold, unknown stream metadata, lossy exclusion, DSD handling, the four
 design values and their safe fallback. `make -C sonix-player/tests hiresbadge-ui`
 renders all four designs on LVGL at small sleeve sizes and two font sizes: it
 checks the exact text, the official logo's gold/black pixels, corner fit,
-repeated switching, non-interactive badges and moving between sleeves.
+repeated switching, non-interactive badges, and moving between sleeves and the
+header. Snapshots check the badge's visible size and mirrored chevron inset
+with and without the player status bar.
 
 `make -C sonix-player/tests quickpanel-layout` also exercises the optional
 V1 dual-slider layout using LVGL hit-testing, both gesture positions, page
 counts, DAC status, persistence, volume limits and separate slider callbacks.
+
+## Smart status LED
+
+`make -C sonix-player/tests led-rate led-telemetry` checks the stock
+sample-rate colour bands and runs the real effect worker with a recording I²C
+backend and in-memory sysfs. It covers saved Stealth at boot (no lit frame),
+blackout while charging or blinking, suspend/resume, both fallback LED paths,
+and the red/green notice counts, priority and return to the latest state.
+Synthetic bass and treble exercise the real PCM tap, including stale samples
+and independent screensaver/LED capture. A modest bass attack has to span the
+full dim-to-peak range even over ongoing bass, hold briefly, and settle again
+without a held note retriggering the pulse. The Energy Glow fixture checks
+that the saved style starts up, treble and out-of-phase stereo contribute to
+RMS energy, and the worker smoothly rises, holds, and fades instead of
+flashing. It also checks switching styles while playing and the charging and
+Stealth overrides. The Rainbow Breath fixture checks the six hues, smooth
+colour transitions, the brightness envelope at every setting, and an active
+wheel without PCM capture. It also verifies saved selection and returns to the
+right state after an alert, charging, or Stealth. At brightness 1, only dark
+and the first lit step are available. No physical LED or audio is needed.
+
+`make -C sonix-player/tests wifitransfer wifitransfer-ui` also checks that a real
+upload is confirmed only after publication and a quiet period, that failures,
+aborts and restarts don't signal success, and that the page consumes the
+notification exactly once. The I²C timing, brightness and listening experience
+still need the on-device check in [the LED guide](../../docs/sgm31324-led-control.md).
 
 ## Display power and maximum brightness
 
@@ -878,3 +1034,20 @@ which has no micro sign, so no pixel width other than the 28 px is asserted.
 panel (tilted neon frames behind the opaque sleeve, corner pills and discs in
 front without horizontal overlap, and clean hide/restore).
 
+
+### Network folders (outbound WebDAV / FTP)
+
+`make -C sonix-player/tests networkmusic` uses the host's `libcurl.so.4` (7.66+
+with HTTP and FTP support) and starts isolated loopback WebDAV and FTP fixtures.
+It verifies authentication, directory listing (including MLSD and legacy LIST),
+URL/path scoping, bytes and folders saved on a temporary card, skipping existing
+tracks, transfer limits, and cancellation/USB-release cleanup. When `openssl`
+is installed it also checks HTTPS and implicit FTPS with a temporary certificate.
+No real server, account, or microSD is needed. `networkmusic-ui` checks the
+240×320 LVGL setup, navigation, progress, and Save and play handoff with a stub
+worker. `streaming-preview-ui` exercises the browser versions of the Network
+folders and Listen Together screens on the same renderer, with no native network
+backend linked. It opens them from the grid and list, edits each protocol's
+profile, and checks that Connect, Start Hosting, and Join Stream stay disabled.
+These tests do not substitute for the hardware checklist in
+[`docs/network-folders.md`](../../docs/network-folders.md).

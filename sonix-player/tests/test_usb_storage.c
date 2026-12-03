@@ -11,7 +11,7 @@
 
 static char fake_udcs[256], fake_mounts[256], fake_lun[256], fake_card[256];
 static bool claim_succeeds, claim_unmounts, fail_lun_write, switch_adb_during_claim;
-static bool adb_wanted, adb_running, handover;
+static bool adb_wanted, adb_running, handover, recorder_finished, samples_released;
 static int stop_calls, closes, opens, mount_calls, begin_calls, end_calls, claim_fd = -1;
 
 static void set_mount(bool mounted) {
@@ -42,6 +42,7 @@ bool usbaudio_handover_pending(void) { return handover; }
 bool storage_usb_begin(void) { begin_calls++; return true; }
 void storage_usb_end(void) { end_calls++; }
 int usbexport_detach_and_claim(const char *device, const char *mountpoint, bool *unmounted) {
+	assert(recorder_finished && samples_released); // no Tape Deck descriptors at unmount
 	assert(strcmp(device, "/dev/test-card") == 0 && strcmp(mountpoint, fake_card) == 0);
 	*unmounted = claim_unmounts;
 	if (claim_unmounts) set_mount(false);
@@ -57,7 +58,10 @@ int sysserver_mount(const char *device, const char *mountpoint) {
 	mount_calls++; set_mount(true); return 0;
 }
 void device_state_note_storage_gone(void) {}
+void taperecorder_finish(void) { assert(storage_active); recorder_finished = true; }
+void tapepads_release_card(void) { assert(storage_active); samples_released = true; }
 void wifitransfer_release_card(void) { closes++; }
+void networkmusic_release_card(void) { assert(storage_active); closes++; }
 void audio_stop(void) { stop_calls++; }
 void audio_stop_and_wait(int timeout_ms) { assert(timeout_ms > 0); stop_calls++; }
 void waveform_set_cache_dir(const char *path) { if (path) opens++; else closes++; }
@@ -81,6 +85,11 @@ bool library_card_returned(const char *path) { (void)path; return true; }
 bool gui_post(void (*callback)(void *), void *data) { (void)callback; (void)data; return true; }
 void gui_notify_popup(const char *text) { (void)text; }
 void browser_refresh(void) {}
+long config_get_int(const char *sec, const char *key, long def) { (void)sec; (void)key; return def; }
+void config_set_int(const char *sec, const char *key, long val) { (void)sec; (void)key; (void)val; }
+bool config_save(void) { return true; }
+bool usbdac_start(void) { return true; }
+void usbdac_stop(void) {}
 char *read_file_content(const char *path) {
 	FILE *f = fopen(path, "r"); if (!f) return NULL;
 	char buf[4096]; size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f); buf[n] = 0;
@@ -99,7 +108,7 @@ static void expect(const char *path, const char *text) {
 static void reset(void) {
 	assert(!storage_active && export_mode == EXPORT_NONE && export_claim_fd == -1);
 	claim_succeeds = claim_unmounts = fail_lun_write = switch_adb_during_claim = false;
-	adb_wanted = adb_running = handover = false;
+	adb_wanted = adb_running = handover = recorder_finished = samples_released = false;
 	stop_calls = closes = opens = mount_calls = begin_calls = end_calls = 0;
 	claim_fd = -1;
 	put(fake_lun, "\n"); set_mount(true);
@@ -124,7 +133,7 @@ int main(void) {
 	reset();
 	assert(!storage_export());
 	assert(!storage_active && export_mode == EXPORT_NONE && export_claim_fd == -1);
-	assert(stop_calls == 1 && closes == 10 && opens == 11 && mount_calls == 0);
+	assert(stop_calls == 1 && closes == 11 && opens == 11 && mount_calls == 0);
 	assert(begin_calls == end_calls);
 	expect(fake_lun, "\n");
 

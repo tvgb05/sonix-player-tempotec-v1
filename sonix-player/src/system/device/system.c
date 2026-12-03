@@ -1,4 +1,7 @@
 #include "system.h"
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+#include "webemu.h"
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -23,19 +26,24 @@
 #include "src/gui/settings/screensaver.h"
 #include "src/gui/shell/gui.h"
 #include "src/system/device/bootpic.h"
+#include "src/gui/shell/glassbg.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/bluetooth/btplayer.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/alsa-controls.h"
+#include "src/system/audio/tapepads.h"
+#include "src/system/audio/taperecorder.h"
 #include "src/system/audio/usbhostmode.h"
 #include "src/system/audio/usbhostprobe.h"
 #include "src/system/audio/waveform.h"
+#include "src/system/video/videoplayer.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/audio/eq.h"
 #include "src/system/net/wifitransfer.h"
+#include "src/system/streaming/networkmusic.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/gearboy/gbdb.h"
@@ -46,13 +54,20 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastsubs.h"
 #include "src/system/streaming/podcastplayed.h"
+#include "src/system/streaming/podcastcatcher.h"
+#include "src/system/streaming/podcastbookmark.h"
 #include "src/system/streaming/radio.h"
+#include "src/system/streaming/jellyfincache.h"
+#include "src/system/streaming/soundcloudcache.h"
+#include "src/system/streaming/streamkeys.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/lastfm/lastfm.h"
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/library/playlists.h"
 #include "src/system/device/usb.h"
 #include "src/system/device/power.h"
+#include "src/system/device/volumestep.h"
 #include "src/system/device/screenshot.h"
 #include "src/system/device/sysserver.h"
 #include "src/system/core/utils.h"
@@ -266,7 +281,7 @@ bool battery_read_now(const battery_config_t *cfg, int *percent, bool *charging)
 				// icon and the red LED in their charging state long after the
 				// charge has finished. The cable is still there, and for the
 				// charging screen that is the answer that matters -- see
-				// usb_vbus_present() there.
+				// charger_attached().
 				on_cable = (strcmp(content, "Charging") == 0);
 				free(content);
 			}
@@ -855,6 +870,8 @@ static void card_databases_detach(void) {
 		return;
 	}
 	card_attached = false;
+	taperecorder_finish(); // release the recording file before unmounting
+	tapepads_release_card();
 
 	// The Tidal cache is on the card now, so with the card gone there is
 	// nowhere to download to. Clearing its root also keeps a transfer that was
@@ -862,7 +879,10 @@ static void card_databases_detach(void) {
 	// that is a directory on the player's own UBIFS, which is precisely the
 	// storage the cache must not fill.
 	wifitransfer_release_card();
+	networkmusic_release_card();
 	tidalcache_set_root(NULL);
+	soundcloudcache_set_root(NULL);
+	jellyfincache_set_root(NULL);
 
 	// Playback first. The playback thread keeps the track's descriptor open for
 	// the whole track -- and with "remember track" a track is loaded and paused
@@ -931,6 +951,7 @@ static void card_databases_attach(const char *root) {
 	playlists_init(root);
 	screensaver_set_card_root(root);
 	bootpic_set_root(root);
+	glassbg_set_root(root);
 	cover_set_cache_dir(root);
 	waveform_set_cache_dir(root);
 	eq_presets_set_dir(root);
@@ -941,9 +962,16 @@ static void card_databases_attach(const char *root) {
 	// does not fit the internal data partition, so the card has to be the
 	// storage that is measured and filled.
 	tidalcache_set_root(root);
+	soundcloudcache_set_root(root);
+	jellyfincache_set_root(root);
 	podcastcache_set_root(root);
 	podcastsubs_set_root(root);
 	podcastplayed_set_root(root);
+	podcastbookmark_set_root(root);
+	// A card that arrived while Wi-Fi was already up carries its own
+	// feeds.txt; without this it would wait for the next disconnect and
+	// reconnect before the catcher read it.
+	podcastcatcher_card_changed();
 	dlna_set_root(root);
 	gbdb_set_root(root);
 
@@ -952,6 +980,11 @@ static void card_databases_attach(const char *root) {
 	// logging_attach_sd() re-derives the path and honours the setting.
 	logging_attach_sd(root);
 	btlog_card_attach(root);
+
+	// A card that mounts late or arrives via hot-insert can carry streaming
+	// keys (or simply bring back the card that holds .local/lastfm.queue).
+	(void)streamkeys_load_card(root);
+	lastfm_reload_keys();
 
 	printf("storage: card databases reopened on %s\n", root);
 }
@@ -995,6 +1028,31 @@ bool storage_usb_begin(void) {
 }
 
 void storage_usb_end(void) { pthread_mutex_unlock(&card_lock); }
+
+int storage_card_file_job_begin(bool writable) {
+	// The file jobs start on the UI thread. Don't block on a mount or a
+	// USB handover in progress; the user can retry once the card is available.
+	if (pthread_mutex_trylock(&card_lock) != 0) return -1;
+	int fd = -1;
+	if (g_storage_cfg && g_storage_cfg->manage_mount && !getenv("SONIX_NO_MOUNT") &&
+		!card_released && card_attached && !usb_storage_active() && sd_root[0] &&
+		is_mounted(sd_root) && mount_is_alive(sd_root)) {
+		// sd_root can be a trusted firmware alias. Descendants are opened
+		// without following symlinks by the caller.
+		fd = open(sd_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	}
+	if (fd >= 0 && writable) {
+		struct statvfs fs;
+		if (fstatvfs(fd, &fs) != 0 || (fs.f_flag & ST_RDONLY)) {
+			close(fd);
+			fd = -1;
+		}
+	}
+	if (fd < 0) pthread_mutex_unlock(&card_lock);
+	return fd;
+}
+
+void storage_card_file_job_end(void) { pthread_mutex_unlock(&card_lock); }
 
 void storage_recheck_card(void) {
 	if (!g_storage_cfg || !g_storage_cfg->manage_mount || getenv("SONIX_NO_MOUNT")) {
@@ -1133,6 +1191,13 @@ static void log_open_on_card(void) {
 }
 
 void storage_release_for_shutdown(void) {
+	pthread_mutex_lock(&card_lock);
+	bool already = card_released;
+	card_released = true;
+	taperecorder_finish(); // finalize before the USB input or the card goes away
+	tapepads_finish();
+	pthread_mutex_unlock(&card_lock);
+
 	// This common exit path also runs for reboot and firmware recovery. End a
 	// manual USB host override while the process can still retry or leave its
 	// persistent recovery journal intact, even when no SD card is configured.
@@ -1147,8 +1212,8 @@ void storage_release_for_shutdown(void) {
 	}
 
 	pthread_mutex_lock(&card_lock);
-	bool already = card_released;
-	card_released = true;
+	wifitransfer_release_card();
+	networkmusic_release_card();
 
 	// A card handed to a computer is already off this device's hands.
 	if (already || !sd_root[0] || !is_mounted(sd_root) || usb_storage_active()) {
@@ -1160,7 +1225,6 @@ void storage_release_for_shutdown(void) {
 	// The card lifecycle may already be detached even though logging was
 	// reopened independently. Always release these idempotent handles before
 	// attempting the unmount, including in that case.
-	wifitransfer_release_card();
 	waveform_set_cache_dir(NULL);
 	sonixlink_set_thumbs_path(NULL);
 	logging_suspend_for_usb();
@@ -1360,11 +1424,11 @@ static void log_key_event(const char *node, const struct input_event *ev) {
 // ---------------------------------------------------------------------------
 
 // How long a volume key waits before it starts repeating, and how fast it goes
-// once it does. One step is small enough that a quick tap is a fine adjustment
-// and a hold sweeps the whole range in a few seconds.
+// once it does. The physical-button step is chosen in Settings > More;
+// remote headset requests retain their original one-percent step.
 #define VOLUME_REPEAT_DELAY_MS 400
 #define VOLUME_REPEAT_PERIOD_MS 70
-#define VOLUME_STEP_PERCENT 1
+#define REMOTE_VOLUME_STEP_PERCENT 1
 
 // Hold the power key this long and it stops being a screen toggle: what the
 // hold does then is the power menu, or the power-off itself -- see
@@ -1381,7 +1445,7 @@ static uint32_t now_ms(void) {
 // reaches the stream itself, so synchronised, bluealsa passes it on to the
 // headphones, and separate, bluealsa attenuates on this side.
 static void apply_volume_step(int code) {
-	device_state_change_volume_percent(code == KEY_VOLUMEUP ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT);
+	device_state_change_volume_percent(volumestep_delta(code == KEY_VOLUMEUP));
 	gui_notify_volume(device_state_get_volume_percent());
 
 	// And the same press, to whatever wants to see it. The pet is the only
@@ -1719,6 +1783,44 @@ static void run_mapped_action(keymap_button_t button) {
 }
 
 static void handle_key_press(const char *node, int code, bool headset) {
+	// Video player active: next/prev seek, play/pause toggles. Volume keys
+	// fall through to normal volume handling.
+	if (videoplayer_is_active()) {
+		switch (code) {
+		case KEY_PLAYPAUSE:
+			videoplayer_toggle_pause();
+			return;
+		case KEY_NEXTSONG:
+			videoplayer_seek(30.0);
+			return;
+		case KEY_PREVIOUSSONG:
+			videoplayer_seek(-30.0);
+			return;
+		default:
+			break;
+		}
+		// Side buttons mapped through keymap: check for play/seek actions.
+		if (!headset) {
+			keymap_button_t button = keymap_button_for_code(code);
+			if (button != KEYMAP_BTN_COUNT) {
+				switch (effective_action(button)) {
+				case KEYMAP_ACTION_PLAY_PAUSE:
+					videoplayer_toggle_pause();
+					return;
+				case KEYMAP_ACTION_NEXT:
+					videoplayer_seek(30.0);
+					return;
+				case KEYMAP_ACTION_PREV:
+					videoplayer_seek(-30.0);
+					return;
+				default:
+					break;
+				}
+			}
+		}
+		// Fall through for unhandled keys (volume, power, etc.)
+	}
+
 	// The side buttons, translated from kernel code to the button as held (see
 	// keymap_button_for_code() for the R3 Pro II's swapped media keys).
 	if (!headset) {
@@ -1822,6 +1924,16 @@ static void *input_thread_func(void *arg) {
 	const char *node = info->node;
 
 	int fd = info->preopened_fd;
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+	const bool wasm_queue = (fd == -2);
+	if (!wasm_queue && fd < 0) {
+		fd = open(node, O_RDONLY);
+	}
+	if (!wasm_queue && fd < 0) {
+		fprintf(stderr, "input: cannot open %s: %s\n", node, strerror(errno));
+		return NULL;
+	}
+#else
 	if (fd < 0) {
 		fd = open(node, O_RDONLY);
 	}
@@ -1829,6 +1941,7 @@ static void *input_thread_func(void *arg) {
 		fprintf(stderr, "input: cannot open %s: %s\n", node, strerror(errno));
 		return NULL;
 	}
+#endif
 
 	int held = -1;			   // key currently down, or -1
 	uint32_t held_since = 0;   // when it went down
@@ -1837,6 +1950,15 @@ static void *input_thread_func(void *arg) {
 	// A power press on a dark screen starts waking on key-down. Remember that
 	// here so the matching release does not toggle the screen straight back off.
 	bool power_wake_started_on_press = false;
+	// Whether this thread ever saw the matching press. A bare power release
+	// with no press is not a short press: it is the tail of a hold another
+	// reader owned. The charging screen reads the same evdev node for the
+	// hold that starts the player, closes it on the way out, and the
+	// release arrives here afterwards -- after this thread has opened its
+	// own fd but long after it could have seen the press. Toggling the
+	// screen on that orphan toggles a panel the player has only just lit:
+	// the screen goes dark at the exact moment the boot finishes.
+	bool power_press_seen = false;
 	// Next and previous do their work on the way up, so that holding them can
 	// mean something else. `deferred` says the press left a job for the release;
 	// `seeked` says the hold took it over and there is no longer one.
@@ -1879,8 +2001,24 @@ static void *input_thread_func(void *arg) {
 			}
 		}
 
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+		struct input_event wasm_ev;
+		int ready;
+		if (wasm_queue) {
+			int wcode = 0, wval = 0;
+			ready = webemu_wasm_wait_key_event(&wcode, &wval, timeout);
+			memset(&wasm_ev, 0, sizeof(wasm_ev));
+			wasm_ev.type = EV_KEY;
+			wasm_ev.code = (uint16_t)wcode;
+			wasm_ev.value = wval;
+		} else {
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			ready = poll(&pfd, 1, timeout);
+		}
+#else
 		struct pollfd pfd = {.fd = fd, .events = POLLIN};
 		int ready = poll(&pfd, 1, timeout);
+#endif
 
 		if (ready < 0) {
 			if (errno == EINTR) {
@@ -1951,9 +2089,17 @@ static void *input_thread_func(void *arg) {
 		}
 
 		struct input_event ev;
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+		if (wasm_queue) {
+			ev = wasm_ev;
+		} else if (read(fd, &ev, sizeof(ev)) != sizeof(ev)) {
+			break;
+		}
+#else
 		if (read(fd, &ev, sizeof(ev)) != sizeof(ev)) {
 			break;
 		}
+#endif
 
 		if (ev.type != EV_KEY) {
 			continue;
@@ -2003,6 +2149,7 @@ static void *input_thread_func(void *arg) {
 			// consumed so it cannot immediately blank the screen again.
 			if (ev.code == KEY_POWER) {
 				power_wake_started_on_press = false;
+				power_press_seen = true;
 				if (!combo && !power_screen_is_on()) {
 					power_wake_started_on_press = true;
 					power_notify_power_button();
@@ -2086,7 +2233,14 @@ static void *input_thread_func(void *arg) {
 			bool combo = !info->headset && combo_release(ev.code);
 
 			if (ev.code == KEY_POWER) {
-				if (!long_press_done && !combo && !power_wake_started_on_press) {
+				// Had this thread seen the press? An orphaned release -- the
+				// tail of the hold that left the charging screen, delivered
+				// after this thread opened the node but with the press itself
+				// read elsewhere -- is the end of that gesture, not a short
+				// press, and must not put the panel down.
+				bool had_press = power_press_seen;
+				power_press_seen = false;
+				if (had_press && !long_press_done && !combo && !power_wake_started_on_press) {
 					// Short press: the screen toggle. A wake from the dark
 					// screen was already queued on key-down.
 					power_notify_power_button();
@@ -2125,7 +2279,9 @@ static void *input_thread_func(void *arg) {
 		}
 	}
 
-	close(fd);
+	if (fd >= 0) {
+		close(fd);
+	}
 	return NULL;
 }
 
@@ -2158,14 +2314,21 @@ static void start_input_thread(const char *node, bool headset) { start_input_thr
 static int host_key_pipe[2] = {-1, -1};
 
 static void start_host_input_thread(void) {
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+	start_input_thread_fd("keyboard", false, -2);
+#else
 	if (pipe(host_key_pipe) != 0) {
 		perror("input: pipe");
 		return;
 	}
 	start_input_thread_fd("keyboard", false, host_key_pipe[0]);
+#endif
 }
 
 void input_host_button(int code, bool down) {
+#if defined(HOST_WEB_EMU) && defined(__EMSCRIPTEN__)
+	webemu_wasm_push_key_event(code, down);
+#else
 	if (host_key_pipe[1] < 0) {
 		return;
 	}
@@ -2173,6 +2336,7 @@ void input_host_button(int code, bool down) {
 	if (write(host_key_pipe[1], &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
 		perror("input: write");
 	}
+#endif
 }
 #endif
 
@@ -2504,7 +2668,7 @@ static void handle_bt_remote_key(const char *node, int code, bool usb) {
 	// here the headphones themselves are asking, so it is carried out.
 	case KEY_VOLUMEUP:
 	case KEY_VOLUMEDOWN:
-		device_state_change_volume_percent(code == KEY_VOLUMEUP ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT);
+		device_state_change_volume_percent(code == KEY_VOLUMEUP ? REMOTE_VOLUME_STEP_PERCENT : -REMOTE_VOLUME_STEP_PERCENT);
 		gui_notify_volume(device_state_get_volume_percent());
 		break;
 

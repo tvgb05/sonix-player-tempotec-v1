@@ -11,13 +11,17 @@
 
 lv_style_t theme_style_card, theme_style_card_pressed, theme_style_text, theme_style_icon;
 lv_font_t font_ui_18, font_ui_14;
-const lv_image_dsc_t icon_music2 = {0};
+lv_image_dsc_t icon_music2 = {0};
 static theme_palette_t palette;
 const theme_palette_t *theme(void) { return &palette; }
 int bp_pick(int compact, int regular) { (void)regular; return compact; }
 int bp_tile_radius(void) { return 10; }
 static int clicked = -1;
 static void click_cb(lv_event_t *e) { clicked = (int)(intptr_t)lv_event_get_user_data(e); }
+
+// Dialog frost is a no-op here: these suites substitute the theme engine.
+void theme_glass_dialog(lv_obj_t *obj) { (void)obj; }
+void theme_glass_action_button(lv_obj_t *btn, bool accent) { (void)btn; (void)accent; }
 
 int main(void) {
     lv_init();

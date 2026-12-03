@@ -21,11 +21,19 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/system/streaming/podcast.h"
 #include "src/gui/settings/appearance.h"
+#include "src/gui/settings/volumesteprow.h"
+#include "src/system/device/volumestep.h"
 #include "src/gui/settings/bootpicpage.h"
+#include "src/gui/settings/glassbgpage.h"
+#include "src/gui/shell/glassbg.h"
+#include "src/gui/settings/iconsetpage.h"
+#include "src/gui/settings/themefilepage.h"
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/shell/corners.h"
+#include "src/gui/shell/glassicons.h"
 #include "src/gui/shell/gridpage.h"
+#include "src/gui/shell/iconset.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/main_menu_icons.h"
@@ -47,10 +55,15 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 
+// music.c's compact header opens Stats from the Music page. The page itself
+// is exercised by test_stats; here it only has to exist for the link.
+lv_obj_t *stats_screen;
+void stats_refresh(void) {}
+
 static void check_custom_theme(void) {
 	char root[] = "/tmp/sonix-theme-XXXXXX";
 	assert(mkdtemp(root));
-	char dir[256], path[256];
+	char dir[256], path[512];
 	snprintf(dir, sizeof(dir), "%s/Themes", root);
 	snprintf(path, sizeof(path), "%s/custom.ini", dir);
 	assert(mkdir(dir, 0700) == 0);
@@ -78,6 +91,35 @@ static void check_custom_theme(void) {
 	assert(fclose(f) == 0);
 	assert(theme_reload_custom());
 	assert(theme()->screen_bg.red == 4);
+	// Multiple named palettes can coexist; selection remembers the basename.
+	char other[512];
+	snprintf(other, sizeof(other), "%s/rose-pine.ini", dir);
+	f = fopen(other, "w");
+	assert(f);
+	fputs("[theme]\nscreen_bg = #070809\nsurface = #101112\nsurface_pressed = #202122\n"
+		"panel = #303132\ncover_bg = #404142\ntext_primary = #f0f1f2\n"
+		"text_secondary = #a0a1a2\naccent = #123456\n", f);
+	assert(fclose(f) == 0);
+	char names[4][256];
+	assert(theme_custom_files(names, 4) == 2);
+	assert(strcmp(names[0], "custom.ini") == 0);
+	assert(strcmp(names[1], "rose-pine.ini") == 0);
+	assert(!theme_select_custom_file("../rose-pine.ini"));
+	assert(theme_select_custom_file("rose-pine.ini"));
+	assert(strcmp(theme_custom_file(), "rose-pine.ini") == 0);
+	assert(strcmp(config_get("ui", "theme_file", ""), "rose-pine.ini") == 0);
+	assert(theme()->screen_bg.red == 7);
+	assert(theme_select_custom_file("custom.ini"));
+	assert(theme()->screen_bg.red == 4);
+	// The Appearance switch dresses a selected custom palette with the
+	// Tokyo-style function-matched layout; off keeps the classic artwork.
+	theme_set_kind(THEME_KIND_CUSTOM);
+	assert(theme_get_kind() == THEME_KIND_CUSTOM);
+	assert(!theme_uses_function_glyphs());
+	theme_set_custom_tokyo_layout(true);
+	assert(theme_uses_function_glyphs());
+	theme_set_custom_tokyo_layout(false);
+	assert(!theme_uses_function_glyphs());
 	// Invalid edits must not partially repaint or change the saved choice.
 	f = fopen(path, "w");
 	assert(f);
@@ -88,6 +130,7 @@ static void check_custom_theme(void) {
 	theme_set_kind(THEME_KIND_DARK);
 	theme_set_kind(THEME_KIND_CUSTOM);
 	assert(theme_get_kind() == THEME_KIND_DARK);
+	assert(unlink(other) == 0);
 	assert(unlink(path) == 0);
 	assert(rmdir(dir) == 0);
 	assert(rmdir(root) == 0);
@@ -223,12 +266,29 @@ const char *bootpic_result_key(bootpic_result_t result) {
 	(void)result;
 	return "bootpic_unreadable";
 }
+
+/* ---- the wallpaper codecs, substituted ------------------------------------
+ * The background picker's rows, threads and choice are what this test checks;
+ * the JPEG/PNG decoders have their own tests and are not linked here. A decode
+ * that finds nothing leaves the supplied art in place, the same as a picture
+ * that has left the card. */
+uint8_t *jpeg_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h,
+							int *src_w, int *src_h) {
+	(void)data; (void)size; (void)min_box; (void)out_w; (void)out_h; (void)src_w; (void)src_h;
+	return NULL;
+}
+uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h) {
+	(void)data; (void)size; (void)min_box; (void)out_w; (void)out_h;
+	return NULL;
+}
+/* jpeg_planes_decode is the real one from stb_image_impl.c, linked here. */
 void topbar_set_battery_percent(bool shown) { (void)shown; }
 void topbar_set_clock_position(int pos) { (void)pos; }
 void switch_screen(lv_obj_t *screen) { lv_screen_load(screen); }
 void switch_screen_cb(lv_event_t *e) { switch_screen(lv_event_get_user_data(e)); }
 void ebookpage_open(void) { switch_screen(ebookpage_screen); }
 void switcher_attach_back_gesture(lv_obj_t *obj) { (void)obj; }
+void switcher_mark_fresh_start(lv_obj_t *obj) { (void)obj; }
 bool switcher_back_drag_active(void) { return false; }
 void player_sheet_attach_drag(lv_obj_t *obj, bool opening) { (void)obj; (void)opening; }
 bool player_sheet_drag_active(void) { return false; }
@@ -282,12 +342,15 @@ bool device_state_play_queue_index(int index) { (void)index; return false; }
 void device_state_play_file(const char *path) { (void)path; }
 bool musicsettings_playlists_first(void) { return false; }
 
+// The page's own arrangement, as the real one now reads it: "Most played" is
+// no longer among them (issue #494 -- it is Music > Stats' Top tracks card),
+// and the test below is about the tiles that are still there.
 static music_tile_id_t test_active_tiles[MUSIC_TILE_COUNT] = {
 	MUSIC_TILE_ALL_TRACKS, MUSIC_TILE_ALBUMS, MUSIC_TILE_ARTISTS,
 	MUSIC_TILE_ALBUM_ARTISTS, MUSIC_TILE_GENRES, MUSIC_TILE_YEARS,
-	MUSIC_TILE_PLAYLISTS, MUSIC_TILE_MOST_PLAYED, MUSIC_TILE_BROWSE,
+	MUSIC_TILE_PLAYLISTS, MUSIC_TILE_BROWSE,
 };
-static int test_active_tile_count = MUSIC_TILE_COUNT;
+static int test_active_tile_count = MUSIC_TILE_COUNT - 1;
 
 int musicsettings_main_tiles(music_tile_id_t *out, int max) {
 	int n = test_active_tile_count < max ? test_active_tile_count : max;
@@ -306,6 +369,73 @@ static lv_obj_t *child_of_type(lv_obj_t *obj, const lv_obj_class_t *type) {
 	}
 	assert(!"missing child");
 	return NULL;
+}
+
+static bool test_icon_glyphs(void) { return true; }
+
+static bool test_icon_palette(theme_semantic_t role, lv_color_t *out) {
+	if (role != THEME_SEMANTIC_MUTED) return false;
+	*out = lv_color_make(9, 8, 7);
+	return true;
+}
+
+static void check_custom_home_settings(lv_obj_t *grid) {
+	char root[] = "/tmp/sonix-home-theme-XXXXXX";
+	assert(mkdtemp(root));
+	char dir[256], path[512];
+	snprintf(dir, sizeof(dir), "%s/Themes", root);
+	snprintf(path, sizeof(path), "%s/custom.ini", dir);
+	assert(mkdir(dir, 0700) == 0);
+	FILE *f = fopen(path, "w");
+	assert(f);
+	fputs("[theme]\nscreen_bg = #010203\nsurface = #101112\nsurface_pressed = #202122\n"
+		"panel = #303132\ncover_bg = #404142\ntext_primary = #f0f1f2\n"
+		"text_secondary = #a0a1a2\naccent = #123456\n", f);
+	assert(fclose(f) == 0);
+	theme_set_card_root(root);
+	theme_set_custom_tokyo_layout(true);
+	theme_set_kind(THEME_KIND_CUSTOM);
+	assert(theme_uses_function_glyphs());
+	theme_set_original_layout(true);
+	assert(theme_uses_function_glyphs());
+	assert(!theme_uses_compact_layout());
+	assert(theme_custom_tokyo_layout());
+	theme_set_original_layout(false);
+	assert(theme_uses_function_glyphs());
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	main_menu_set_hide_heading(true);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	main_menu_set_hide_heading(false);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	for (int icons_only = 0; icons_only <= 1; icons_only++) {
+		main_menu_set_icons_only(icons_only);
+		lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 5), &lv_image_class);
+		lv_color_t color = lv_obj_get_style_image_recolor(icon, 0);
+		assert(color.red == 0x12 && color.green == 0x34 && color.blue == 0x56);
+		assert(lv_obj_get_style_image_recolor_opa(icon, 0) == LV_OPA_COVER);
+	}
+	theme_set_custom_accent(lv_color_make(0x65, 0x43, 0x21));
+	lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 5), &lv_image_class);
+	lv_color_t color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == 0x65 && color.green == 0x43 && color.blue == 0x21);
+	// An icon set's explicit palette retains precedence over the theme.
+	theme_set_icon_sources(NULL, test_icon_palette);
+	theme_repaint();
+	color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == 9 && color.green == 8 && color.blue == 7);
+	theme_set_icon_sources(NULL, NULL);
+	theme_set_accent(0);
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == theme()->text_secondary.red && color.green == theme()->text_secondary.green &&
+		color.blue == theme()->text_secondary.blue);
+	theme_set_kind(THEME_KIND_DARK);
+	theme_set_custom_tokyo_layout(false);
+	theme_set_card_root(NULL);
+	assert(unlink(path) == 0);
+	assert(rmdir(dir) == 0);
+	assert(rmdir(root) == 0);
 }
 
 static lv_obj_t *find_label(lv_obj_t *obj, const char *text) {
@@ -374,7 +504,69 @@ static void set_icons_only(bool enabled) {
  * but LVGL still enlarged a tiny antialiased toolbar bitmap inside it. Verify
  * the real software renderer preserves the new source's pixels one-for-one,
  * including its alpha edges and theme tint, in ARGB8888 and the panel's RGB565. */
+/* Liquid Glass replaces the tinted mask with a pre-composited iOS app badge.
+ * Verify the widget draws exactly that badge: one ARGB8888 picture at the
+ * requested size, unscaled, with its squircle alpha edges and baked colours
+ * preserved in both ARGB8888 and the panel's RGB565. */
+static void check_glass_badge(lv_obj_t *icon, int tile, int size) {
+	const lv_image_dsc_t *source = lv_image_get_src(icon);
+	const lv_image_dsc_t *glyph = main_menu_icon_native(tile, true, size);
+	assert(glyph);
+	const lv_image_dsc_t *expected = NULL;
+	for (int tone = THEME_SEMANTIC_BLUE; tone <= THEME_SEMANTIC_MUTED; tone++) {
+		const lv_image_dsc_t *badge = glass_icon_badge_find(glyph, size, theme_semantic_color((theme_semantic_t)tone));
+		if (badge && badge == source) {
+			expected = badge;
+			break;
+		}
+	}
+	assert(expected && expected != glyph);
+	assert(source->header.cf == LV_COLOR_FORMAT_ARGB8888);
+	assert(source->header.w == size && source->header.h == size);
+	assert(lv_image_get_scale_x(icon) == LV_SCALE_NONE);
+	assert(lv_image_get_scale_y(icon) == LV_SCALE_NONE);
+	assert(lv_image_get_rotation(icon) == 0);
+	assert(lv_obj_get_style_image_recolor_opa(icon, 0) == LV_OPA_TRANSP);
+	lv_draw_buf_t *rgba = lv_snapshot_take(icon, LV_COLOR_FORMAT_ARGB8888);
+	lv_draw_buf_t *rgb565 = lv_snapshot_take(icon, LV_COLOR_FORMAT_RGB565);
+	assert(rgba && rgb565);
+	assert(rgba->header.w == size && rgba->header.h == size);
+	int opaque_pixels = 0;
+	for (int y = 0; y < size; y++) {
+		const uint8_t *src = source->data + y * source->header.stride;
+		const uint8_t *out = rgba->data + y * rgba->header.stride;
+		const uint8_t *panel = rgb565->data + y * rgb565->header.stride;
+		for (int x = 0; x < size; x++) {
+			int alpha = src[x * 4 + 3];
+			assert(abs(out[x * 4 + 3] - alpha) <= 3);
+			if (alpha != 255) {
+				continue;
+			}
+			opaque_pixels++;
+			uint8_t b = src[x * 4], g = src[x * 4 + 1], r = src[x * 4 + 2];
+			assert(out[x * 4] == b && out[x * 4 + 1] == g && out[x * 4 + 2] == r);
+			uint16_t actual;
+			memcpy(&actual, panel + x * 2, sizeof(actual));
+			uint16_t expected565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+			assert(actual == expected565);
+		}
+	}
+	assert(opaque_pixels > 0);
+	lv_draw_buf_destroy(rgba);
+	lv_draw_buf_destroy(rgb565);
+}
+
 static void check_native_icon(lv_obj_t *icon, int tile, int size) {
+	// Some reflowed sizes have no pre-rasterized art; the menu deliberately
+	// falls back to its original scalable source in that case.
+	if (!main_menu_icon_native(tile, theme_uses_function_glyphs(), size)) {
+		assert(lv_image_get_src(icon));
+		return;
+	}
+	if (theme_is_liquid_glass() && theme_uses_function_glyphs()) {
+		check_glass_badge(icon, tile, size);
+		return;
+	}
 	const lv_image_dsc_t *source = lv_image_get_src(icon);
 	assert(source == main_menu_icon_native(tile, theme_uses_function_glyphs(), size));
 	assert(source && source->header.w == size && source->header.h == size);
@@ -463,7 +655,8 @@ static void check_grid(lv_obj_t *grid, bool icons_only) {
 					visible_halos++;
 				}
 			}
-			bool glow_expected = !icons_only && bp_is_tempotec_v1() && theme_uses_function_glyphs() && (i % 2 == 0);
+			bool glow_expected = !icons_only && bp_is_tempotec_v1() && theme_uses_compact_layout() &&
+								 !theme_is_liquid_glass() && (i % 2 == 0);
 			assert(visible_halos == (glow_expected ? 1 : 0));
 		}
 		if (!icons_only) {
@@ -471,12 +664,12 @@ static void check_grid(lv_obj_t *grid, bool icons_only) {
 		}
 		lv_obj_t *icon = child_of_type(tile, &lv_image_class);
 		int long_side = LV_MAX(lv_obj_get_width(icon), lv_obj_get_height(icon));
-		int default_size = theme_uses_function_glyphs() ? bp_pick(22, 46) : bp_pick(46, 128);
+		int default_size = theme_uses_compact_layout() ? bp_pick(22, 46) : bp_pick(46, 128);
 		assert(long_side > default_size);
 		/* Preserve OLED's earlier reduction, then shrink every theme's
 		 * current icon-only size by 5%, rounded to the nearest pixel. */
 		int available = LV_MAX(1, LV_MIN(lv_obj_get_width(tile), lv_obj_get_height(tile)) - bp_pick(12, 24));
-		int previous_size = theme_is_oled() ? LV_MAX(1, available * 80 / 100) : available;
+		int previous_size = theme_is_oled() && theme_uses_compact_layout() ? LV_MAX(1, available * 80 / 100) : available;
 		int expected_size = LV_MAX(1, (previous_size * 95 + 50) / 100);
 		assert(long_side == expected_size);
 		check_native_icon(icon, (int)i, expected_size);
@@ -563,7 +756,10 @@ int main(int argc, char **argv) {
 	char config[256];
 	snprintf(config, sizeof(config), "%s/device_config.ini", dir);
 	config_init(config);
+	volumestep_init();
+	assert(volumestep_get() == 1);
 	assert(!main_menu_icons_only()); // no key: preserve the existing menu
+	assert(!main_menu_hide_heading());
 	if (saved_icons_only) {
 		config_set_bool("ui", "main_menu_icons_only", true);
 		assert(config_save());
@@ -589,12 +785,30 @@ int main(int argc, char **argv) {
 	browser_screen = lv_obj_create(NULL);
 	morepage_screen = lv_obj_create(NULL);
 	settings_screen = lv_obj_create(NULL);
+	volumesteprow_build(settings_screen);
+	lv_obj_t *step_label = find_label(settings_screen, tr("settings_volume_button_step"));
+	assert(step_label);
+	lv_obj_t *step_row = lv_obj_get_sibling(step_label, 1);
+	assert(step_row && lv_obj_get_child_count(step_row) == 3);
+	for (int i = 0; i < 3; i++) {
+		int steps[] = {1, 5, 10};
+		lv_obj_send_event(lv_obj_get_child(step_row, i), LV_EVENT_CLICKED, NULL);
+		assert(volumestep_get() == steps[i]);
+		assert(volumestep_delta(true) == steps[i] && volumestep_delta(false) == -steps[i]);
+		assert(config_get_int("other", "volume_button_step", 0) == steps[i]);
+	}
+	assert(config_init(config));
+	volumestep_init();
+	assert(volumestep_get() == 10);
+	lv_obj_send_event(lv_obj_get_child(step_row, 0), LV_EVENT_CLICKED, NULL);
 	player_screen = lv_obj_create(NULL);
 	main_menu_screen = lv_obj_create(NULL);
 	main_menu_init(&cfg);
 	lv_screen_load(main_menu_screen);
 	lv_obj_t *grid = lv_obj_get_child(main_menu_screen, 0);
 	check_grid(grid, saved_icons_only);
+	check_custom_home_settings(grid);
+	main_menu_set_icons_only(saved_icons_only);
 
 	/* The compact home footer (Tokyo Night / Amber / OLED only): the placeholder
 	 * line must be centred on the glyph beside it, and a playing track must keep
@@ -633,12 +847,35 @@ int main(int argc, char **argv) {
 
 	bootpicpage_screen = lv_obj_create(NULL); // the page the boot screen's Custom pill opens
 	bootpicpage_init(&cfg);
+	glassbg_init();
+	glassbgpage_screen = lv_obj_create(NULL); // the page the glass Background row opens
+	glassbgpage_init(&cfg);
+	iconsetpage_screen = lv_obj_create(NULL);
+	themefilepage_screen = lv_obj_create(NULL);
+	iconsetpage_init(&cfg);
+	themefilepage_init(&cfg);
 	appearance_screen = lv_obj_create(NULL); // after the page: its row points at it
 	appearance_init(&cfg);
 	lv_obj_t *toggle_label = find_label(appearance_screen, tr("appearance_main_menu_icons_only"));
 	assert(toggle_label);
 	menu_toggle = child_of_type(lv_obj_get_parent(toggle_label), &lv_switch_class);
 	assert(lv_obj_has_state(menu_toggle, LV_STATE_CHECKED) == saved_icons_only);
+
+	/* The background picture and its dim belong to Liquid Glass alone: the
+	 * rows are there under glass and hidden on every other theme, and the
+	 * picker page lists the Default choice even with no card folder. */
+	lv_obj_t *glass_bg_label = find_label(appearance_screen, tr("appearance_glass_background"));
+	assert(glass_bg_label);
+	lv_obj_t *glass_bg_row = lv_obj_get_parent(glass_bg_label);
+	lv_obj_t *glass_dim_label = find_label(appearance_screen, tr("appearance_glass_dim"));
+	assert(glass_dim_label);
+	lv_obj_t *glass_dim_row = lv_obj_get_parent(glass_dim_label);
+	theme_set_kind(THEME_KIND_LIQUID_GLASS);
+	assert(!lv_obj_is_hidden(glass_bg_row) && !lv_obj_is_hidden(glass_dim_row));
+	assert(glassbg_dim_percent() == GLASSBG_DIM_DEFAULT);
+	theme_set_kind(THEME_KIND_DARK);
+	assert(lv_obj_is_hidden(glass_bg_row) && lv_obj_is_hidden(glass_dim_row));
+	assert(find_label(glassbgpage_screen, tr("glassbg_default")));
 
 	assert(!main_menu_books());
 	assert(find_label(lv_obj_get_child(grid, 3), tr("audiobooks")));
@@ -649,6 +886,20 @@ int main(int argc, char **argv) {
 	assert(gesture_label);
 	lv_obj_t *gesture_toggle = child_of_type(lv_obj_get_parent(gesture_label), &lv_switch_class);
 	assert(gesture_toggle && !lv_obj_has_state(gesture_toggle, LV_STATE_CHECKED));
+
+	assert(gestures_swipe_up_home());
+	lv_obj_t *swipe_home_label = find_label(appearance_screen, tr("appearance_swipe_up_home"));
+	assert(swipe_home_label);
+	lv_obj_t *swipe_home_toggle = child_of_type(lv_obj_get_parent(swipe_home_label), &lv_switch_class);
+	assert(swipe_home_toggle && lv_obj_has_state(swipe_home_toggle, LV_STATE_CHECKED));
+	lv_obj_set_state(swipe_home_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(swipe_home_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!gestures_swipe_up_home());
+	assert(!config_get_bool("ui", "swipe_up_home", true));
+	lv_obj_set_state(swipe_home_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(swipe_home_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(gestures_swipe_up_home());
+	assert(config_get_bool("ui", "swipe_up_home", false));
 
 	lv_obj_t *books_label = find_label(appearance_screen, tr("appearance_home_books"));
 	assert(books_label);
@@ -787,6 +1038,13 @@ int main(int argc, char **argv) {
 	/* And the Appearance page says which one, on the way back in. */
 	lv_obj_send_event(appearance_screen, LV_EVENT_SCREEN_LOADED, NULL);
 	assert(find_label(appearance_screen, "a.jpg"));
+	assert(strcmp(tr("appearance_boot_picture"), "Custom bootlogo") == 0);
+	lv_obj_t *boot_light_note = find_label(appearance_screen, tr("appearance_boot_brightness_note"));
+	lv_obj_t *boot_picture_label = find_label(appearance_screen, tr("appearance_boot_picture"));
+	lv_obj_t *clock_label = find_label(appearance_screen, tr("appearance_clock_position"));
+	assert(boot_light_note && boot_picture_label && clock_label);
+	assert(lv_obj_get_sibling(boot_light_note, 1) == lv_obj_get_parent(boot_picture_label));
+	assert(lv_obj_get_sibling(lv_obj_get_parent(boot_picture_label), 1) == lv_obj_get_parent(clock_label));
 
 	/* Custom is only an answer while the copy is there. */
 	assert(theme_boot_screen() == BOOTLOGO_CUSTOM);
@@ -813,16 +1071,18 @@ int main(int argc, char **argv) {
 	musicsettings_screen = lv_obj_create(NULL);
 	music_init(&cfg);
 	lv_obj_t *music_tile_grid = lv_obj_get_child(music_screen, 0);
-	assert(lv_obj_get_child_count(music_tile_grid) == MUSIC_TILE_COUNT);
+	assert(lv_obj_get_child_count(music_tile_grid) == (uint32_t)test_active_tile_count);
 	assert(find_label(music_tile_grid, tr("music_years")));
-	assert(find_label(music_tile_grid, tr("music_most_played")));
+	/* "Most played" is not a tile any more: what it showed is Music > Stats'
+	   Top tracks card (issue #494), and the page has one tile the fewer. */
+	assert(!find_label(music_tile_grid, tr("music_most_played")));
 	if (bp_is_tempotec_v1()) {
 		lv_obj_t *tokyo_panel = lv_obj_get_child(music_screen, lv_obj_get_child_count(music_screen) - 1);
 		assert(find_label(tokyo_panel, tr("music_years")));
-		assert(find_label(tokyo_panel, tr("music_most_played")));
+		assert(!find_label(tokyo_panel, tr("music_most_played")));
 	}
 
-	/* Rearrange and disable Years and Most played; verify both tile_grid and tokyo_music_panel update. */
+	/* Rearrange and disable Years; verify both tile_grid and tokyo_music_panel update. */
 	test_active_tiles[0] = MUSIC_TILE_PLAYLISTS;
 	test_active_tiles[1] = MUSIC_TILE_ALBUMS;
 	test_active_tiles[2] = MUSIC_TILE_ARTISTS;
@@ -856,13 +1116,198 @@ int main(int argc, char **argv) {
 	gridpage_set_tile_label_hidden(section_grid, -1, true);
 	gridpage_set_tile_label_hidden(section_grid, 99, true);
 
+	/* The global original-layout switch reflows the home and section grids
+	 * immediately for every built-in palette, without changing that palette. */
+	lv_obj_t *original_label = find_label(appearance_screen, tr("appearance_original_layout"));
+	assert(original_label);
+	lv_obj_t *original_toggle = child_of_type(lv_obj_get_parent(original_label), &lv_switch_class);
+	assert(!theme_original_layout());
+	set_icons_only(false);
+	theme_set_kind(THEME_KIND_DARK);
+	lv_obj_update_layout(main_menu_screen);
+	lv_obj_update_layout(streaming_screen);
+	tile_metrics_t classic_home = tile_metrics(lv_obj_get_child(grid, 0));
+	tile_metrics_t classic_section = tile_metrics(lv_obj_get_child(section_grid, 2));
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(theme_original_layout() && config_get_bool("ui", "original_layout", false));
+	assert(config_init(config));
+	assert(theme_original_layout());
+	theme_set_icon_sources(test_icon_glyphs, NULL);
+	assert(theme_uses_function_glyphs());
+	assert(!theme_uses_compact_layout());
+	theme_set_icon_sources(NULL, NULL);
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(theme_get_kind() == (theme_kind_t)kind);
+		assert(!theme_uses_compact_layout());
+		assert(theme_uses_function_glyphs() == (kind >= THEME_KIND_TOKYO_NIGHT));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 3)));
+		lv_obj_update_layout(main_menu_screen);
+		lv_obj_update_layout(streaming_screen);
+		tile_metrics_t home = tile_metrics(lv_obj_get_child(grid, 0));
+		tile_metrics_t section = tile_metrics(lv_obj_get_child(section_grid, 2));
+		assert(home.tile_w == classic_home.tile_w && home.tile_h == classic_home.tile_h);
+		assert(home.icon_w == classic_home.icon_w && home.icon_h == classic_home.icon_h);
+		assert(section.tile_w == classic_section.tile_w && section.tile_h == classic_section.tile_h);
+		assert(section.icon_w == classic_section.icon_w && section.icon_h == classic_section.icon_h);
+		if (kind == THEME_KIND_TOKYO_NIGHT || kind == THEME_KIND_AMBER_ON_BLACK || kind == THEME_KIND_OLED) {
+			assert(home.source == &icon_music2);
+			assert(section.source == &icon_year);
+		} else if (kind == THEME_KIND_LIQUID_GLASS) {
+			assert(home.source == glass_icon_badge(&icon_music2, 46, theme_semantic_color(THEME_SEMANTIC_CYAN)));
+		} else {
+			assert(home.source == classic_home.source && section.source == classic_section.source);
+		}
+		set_icons_only(true);
+		check_grid(grid, true);
+		set_icons_only(false);
+	}
+	// A real SD set must retain its own descriptor and colours in the classic
+	// layout, including icons-only and Liquid Glass's otherwise baked badges.
+	char iconroot[] = "/tmp/sonix-home-icons-XXXXXX";
+	assert(mkdtemp(iconroot));
+	char icons_dir[256], set_path[512];
+	snprintf(icons_dir, sizeof(icons_dir), "%s/Icons", iconroot);
+	snprintf(set_path, sizeof(set_path), "%s/gruvbox", icons_dir);
+	assert(mkdir(icons_dir, 0700) == 0);
+	char *example = realpath("../examples/icon-sets/gruvbox", NULL);
+	assert(example && symlink(example, set_path) == 0);
+	free(example);
+	iconset_set_card_root(iconroot);
+	iconset_init();
+	const void *built_in_music = icon_music2.data;
+	assert(iconset_select("gruvbox"));
+	assert(icon_music2.data != built_in_music && theme_icon_has_art(&icon_music2));
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(theme_uses_function_glyphs() && !theme_uses_compact_layout());
+		lv_obj_t *section_icon = child_of_type(lv_obj_get_child(section_grid, 2), &lv_image_class);
+		assert(theme_icon_has_art(&icon_year));
+		assert(lv_image_get_src(section_icon) == &icon_year);
+		assert(lv_obj_get_style_image_recolor_opa(section_icon, 0) == LV_OPA_TRANSP);
+		for (int only = 0; only <= 1; only++) {
+			set_icons_only(only);
+			lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 0), &lv_image_class);
+			assert(lv_image_get_src(icon) == &icon_music2);
+			assert(lv_obj_get_style_image_recolor_opa(icon, 0) == LV_OPA_TRANSP);
+		}
+	}
+	set_icons_only(false);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(theme_uses_compact_layout());
+	assert(lv_image_get_src(child_of_type(lv_obj_get_child(grid, 0), &lv_image_class)) == &icon_music2);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!theme_uses_compact_layout());
+	assert(iconset_select(""));
+	theme_set_icon_sources(NULL, NULL);
+	theme_set_icon_art_source(NULL);
+	iconset_set_card_root(NULL);
+	assert(unlink(set_path) == 0 && rmdir(icons_dir) == 0 && rmdir(iconroot) == 0);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!theme_original_layout() && !config_get_bool("ui", "original_layout", true));
+	assert(theme_uses_function_glyphs()); // Liquid Glass's own layout returns.
+
+	/* Hide the home heading through the real Appearance toggle. The setting
+	 * persists across reloads and themes; OLED and classic layouts already
+	 * have no heading, while compact layouts give its space to the grid. */
+	lv_obj_t *heading_label = find_label(appearance_screen, tr("appearance_hide_home_heading"));
+	assert(heading_label);
+	lv_obj_t *heading_toggle = child_of_type(lv_obj_get_parent(heading_label), &lv_switch_class);
+	assert(!lv_obj_has_state(heading_toggle, LV_STATE_CHECKED));
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	lv_obj_update_layout(main_menu_screen);
+	int with_heading_y = lv_obj_get_y(grid);
+	int with_heading_height = lv_obj_get_height(grid);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	lv_obj_set_state(heading_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(heading_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(main_menu_hide_heading());
+	assert(config_init(config) && main_menu_hide_heading());
+	lv_obj_update_layout(main_menu_screen);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	assert(lv_obj_get_y(grid) < with_heading_y);
+	assert(lv_obj_get_height(grid) > with_heading_height);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 3))); // footer remains
+	set_icons_only(true);
+	check_grid(grid, true);
+	set_icons_only(false);
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(main_menu_hide_heading());
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	}
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	lv_obj_set_state(heading_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(heading_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_update_layout(main_menu_screen);
+	assert(!main_menu_hide_heading());
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	assert(lv_obj_get_y(grid) == with_heading_y);
+	assert(lv_obj_get_height(grid) == with_heading_height);
+	theme_set_kind(THEME_KIND_OLED);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	theme_set_original_layout(true);
+	theme_repaint();
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	theme_set_original_layout(false);
+	theme_repaint();
+
+	/* The Icon set row follows Custom theme; the preview cards still lead
+	   directly to Accent colour, then the tint card. */
+	lv_obj_t *glyph_label = find_label(appearance_screen, tr("appearance_function_glyphs"));
+	lv_obj_t *accent_label = find_label(appearance_screen, tr("appearance_accent_colour"));
+	lv_obj_t *tint_label = find_label(appearance_screen, tr("appearance_dynamic_tint"));
+	lv_obj_t *iconset_label = find_label(appearance_screen, tr("appearance_icon_set"));
+	lv_obj_t *custom_theme_label = find_label(appearance_screen, tr("appearance_custom_theme"));
+	lv_obj_t *iconset_caption = find_label(iconsetpage_screen, tr("appearance_icon_set_note"));
+	assert(glyph_label && accent_label && tint_label && iconset_label && custom_theme_label && iconset_caption);
+	assert(!find_label(appearance_screen, tr("appearance_icon_set_note")));
+	assert(find_label(themefilepage_screen, tr("appearance_custom_note")));
+	assert(!find_label(appearance_screen, tr("appearance_custom_note")));
+	lv_obj_t *glyph_card = lv_obj_get_parent(glyph_label);
+	lv_obj_t *accent_card = lv_obj_get_parent(accent_label);
+	lv_obj_t *custom_theme_card = lv_obj_get_parent(custom_theme_label);
+	lv_obj_t *iconset_card = lv_obj_get_parent(iconset_label);
+	assert(lv_obj_get_sibling(custom_theme_card, 1) == iconset_card);
+	assert(lv_obj_get_sibling(glyph_card, 1) == accent_card);
+	assert(lv_obj_get_sibling(accent_card, 1) == lv_obj_get_parent(tint_label));
+	/* With no card mounted the row still offers Default. */
+	assert(find_label(iconsetpage_screen, tr("appearance_icon_set_default")));
+	assert(find_label(themefilepage_screen, tr("appearance_custom_theme_empty")));
+	assert(find_label(appearance_screen, tr("appearance_custom_theme")));
+	char pretty[128];
+	theme_item_label("catppuccin-mocha.ini", pretty, sizeof(pretty));
+	assert(strcmp(pretty, "Catppuccin") == 0);
+	theme_item_label("rose-pine.ini", pretty, sizeof(pretty));
+	assert(strcmp(pretty, "Rose Pine") == 0);
+	lv_obj_t *accent_row = lv_obj_get_sibling(accent_label, 1);
+	assert(accent_row && lv_obj_get_child_count(accent_row) == 6);
+
 	for (int kind = 0; kind < THEME_KIND_COUNT; kind++) {
 		set_icons_only(false);
 		theme_set_kind((theme_kind_t)kind);
+		assert(lv_obj_is_hidden(glyph_card) == !theme_uses_function_glyphs());
+		assert(!lv_obj_is_hidden(accent_card));
 		tile_metrics_t year_tile = tile_metrics(lv_obj_get_child(section_grid, 2));
 		tile_metrics_t most_tile = tile_metrics(lv_obj_get_child(section_grid, 3));
 		tile_metrics_t play_tile = tile_metrics(lv_obj_get_child(section_grid, 4));
-		if (theme_uses_function_glyphs()) {
+		if (theme_is_liquid_glass()) {
+			/* The same function glyphs, dressed as iOS app badges at the compact
+			 * menu size with each destination's semantic hue. */
+			int sz = bp_is_tempotec_v1() ? 22 : 42;
+			assert(year_tile.source == glass_icon_badge(&icon_year, sz, theme_semantic_color(THEME_SEMANTIC_AMBER)));
+			assert(most_tile.source == glass_icon_badge(&icon_most_played, sz, theme_semantic_color(THEME_SEMANTIC_PURPLE)));
+			assert(play_tile.source == glass_icon_badge(&icon_list_music, sz, theme_semantic_color(THEME_SEMANTIC_CYAN)));
+		} else if (theme_uses_function_glyphs()) {
 			assert(year_tile.source == &icon_year);
 			assert(most_tile.source == &icon_most_played);
 			assert(play_tile.source == &icon_list_music);
@@ -889,7 +1334,9 @@ int main(int argc, char **argv) {
 		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 3)) == footer_hidden);
 		dump_menu_snapshot(kind);
 
-		theme_set_accent(3);
+		lv_obj_send_event(lv_obj_get_child(accent_row, 3), LV_EVENT_CLICKED, NULL);
+		assert(theme_get_accent() == 6);
+		assert(config_get_int("ui", "accent", -1) == 6);
 		theme_set_dynamic_tint(true);
 		check_grid(grid, true);
 		check_grid(section_grid, false);

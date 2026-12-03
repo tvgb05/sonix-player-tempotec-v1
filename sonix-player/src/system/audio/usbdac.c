@@ -6,6 +6,7 @@
 #include "src/system/audio/eq.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/core/utils.h"
 #include "src/system/device/power.h"
 #include "src/system/device/system.h"
 #include "src/system/device/usb.h"
@@ -14,6 +15,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,29 +72,27 @@ struct uac_format {
 // time, and the only thing between the cable and the DAC is one read and one
 // write.
 //
-// Lower is tighter and closer to an underrun, which on this path is a click
-// rather than a stall. [usb] dac_output_ms moves it.
+// Lower is tighter, but not without a floor: audio.c divides whatever buffer is
+// asked for into four periods, and the AIC on this board cannot run periods
+// much below the size the stock player uses. The first low-latency profile
+// asked for 20 ms, which is four 5 ms periods -- about 240 frames at 48 kHz --
+// and on a real V1 the output stalled as soon as the host started streaming:
+// the worker then sat forever in snd_pcm_writei() holding the external-output
+// lock, which froze the interface and stopped draining the gadget, so the
+// computer's music stopped too (issue #545). It was not the click we expected.
+//
+// The floor is therefore the smallest buffer whose quarter is still a period
+// this hardware is known to run. Every other external source on the device
+// stays at or above ~350-frame periods (tapepads 32 ms, gearboy/flappy 46 ms);
+// 46 ms keeps four ~11.5 ms periods, which is >= ~368 frames even at the
+// gadget's lowest advertised rate of 32 kHz. That is still well under the
+// standard 80 ms, so the profile keeps most of its latency benefit while
+// staying on the safe side of the DMA. [usb] dac_output_ms remains an explicit
+// per-device override, clamped to the same floor.
 #define OUTPUT_MS_DEFAULT 80
-#define OUTPUT_MS_MIN 40
+#define OUTPUT_MS_MIN 46
 #define OUTPUT_MS_MAX 500
-
-static int output_ms(void) {
-	int ms = (int)config_get_int("usb", "dac_output_ms", OUTPUT_MS_DEFAULT);
-	return ms < OUTPUT_MS_MIN ? OUTPUT_MS_MIN : (ms > OUTPUT_MS_MAX ? OUTPUT_MS_MAX : ms);
-}
-
-int usbdac_get_output_ms(void) {
-	return output_ms();
-}
-
-void usbdac_set_output_ms(int ms) {
-	if (ms < OUTPUT_MS_MIN) ms = OUTPUT_MS_MIN;
-	if (ms > OUTPUT_MS_MAX) ms = OUTPUT_MS_MAX;
-	int old = (int)config_get_int("usb", "dac_output_ms", OUTPUT_MS_DEFAULT);
-	if (old != ms) {
-		config_set_int("usb", "dac_output_ms", ms);
-	}
-}
+#define OUTPUT_MS_LOW_LATENCY OUTPUT_MS_MIN
 
 // Ten milliseconds of audio, sized the way the stock player sizes it:
 // rate * 8 / 100 bytes, eight bytes per frame -- stereo, 32 bits a sample --
@@ -103,6 +103,8 @@ static int frame_buffer_bytes(int rate) {
 }
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t node_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static usbdac_state_t state;
 static unsigned serial;
 
@@ -113,6 +115,92 @@ static int node_fd = -1;
 
 static void touch(void) {
 	serial++;
+}
+
+// Read the latency preferences once, then keep the values used by the audio
+// thread behind `lock`. In particular, the DAC page can change the profile
+// while audio is arriving; the worker must not race config.c's mutable table.
+static bool latency_settings_loaded;
+static bool low_latency_enabled;
+static bool output_ms_override_present;
+static long output_ms_override;
+
+static void latency_settings_load_locked(void) {
+	if (latency_settings_loaded) {
+		return;
+	}
+	low_latency_enabled = config_get_bool("usb", "dac_low_latency", false);
+	const char *configured_ms = config_get("usb", "dac_output_ms", NULL);
+	if (configured_ms && configured_ms[0]) {
+		output_ms_override_present = true;
+		output_ms_override = config_get_int("usb", "dac_output_ms", OUTPUT_MS_DEFAULT);
+	}
+	latency_settings_loaded = true;
+}
+
+bool usbdac_low_latency_enabled(void) {
+	pthread_mutex_lock(&lock);
+	latency_settings_load_locked();
+	bool enabled = low_latency_enabled;
+	pthread_mutex_unlock(&lock);
+	return enabled;
+}
+
+void usbdac_set_low_latency(bool enabled) {
+	pthread_mutex_lock(&lock);
+	latency_settings_load_locked();
+	bool changed = low_latency_enabled != enabled;
+	if (changed) {
+		low_latency_enabled = enabled;
+		state.low_latency_fallback = false;
+		touch();
+	}
+	pthread_mutex_unlock(&lock);
+
+	if (!changed) {
+		return;
+	}
+
+	config_set_bool("usb", "dac_low_latency", enabled);
+	if (!config_save()) {
+		fprintf(stderr, "usbdac: could not save low-latency preference\n");
+	}
+	fprintf(stderr, "usbdac: low-latency mode %s\n", enabled ? "enabled" : "disabled");
+}
+
+static int output_ms_for_mode(bool *low_latency_out) {
+	pthread_mutex_lock(&lock);
+	latency_settings_load_locked();
+	bool low_latency = low_latency_enabled;
+	long ms = output_ms_override_present ? output_ms_override
+										 : (low_latency ? OUTPUT_MS_LOW_LATENCY : OUTPUT_MS_DEFAULT);
+	pthread_mutex_unlock(&lock);
+	if (low_latency_out) {
+		*low_latency_out = low_latency;
+	}
+	return ms < OUTPUT_MS_MIN ? OUTPUT_MS_MIN : (ms > OUTPUT_MS_MAX ? OUTPUT_MS_MAX : (int)ms);
+}
+
+int usbdac_get_output_ms(void) {
+	return output_ms_for_mode(NULL);
+}
+
+void usbdac_set_output_ms(int ms) {
+	if (ms < OUTPUT_MS_MIN) ms = OUTPUT_MS_MIN;
+	if (ms > OUTPUT_MS_MAX) ms = OUTPUT_MS_MAX;
+
+	pthread_mutex_lock(&lock);
+	latency_settings_load_locked();
+	bool changed = !output_ms_override_present || output_ms_override != ms;
+	output_ms_override_present = true;
+	output_ms_override = ms;
+	if (changed) {
+		state.low_latency_fallback = false;
+		touch();
+	}
+	pthread_mutex_unlock(&lock);
+
+	config_set_int("usb", "dac_output_ms", ms);
 }
 
 static void set_error(const char *fmt, ...) {
@@ -315,6 +403,11 @@ static bool gadget_build(void) {
 		write_file(UAC_FUNC "/c_srate", "48000");
 	}
 
+	// Stock UAC2 identity (distinct from Mass Storage 0x32BB:0x0101 and never
+	// left at 0x0000:0x0000 when booted straight into DAC mode).
+	write_noted(GADGET "/idVendor", "0x32BB");
+	write_noted(GADGET "/idProduct", "0x0004");
+
 	// 239/2/1: misc, common class, interface association -- how a composite
 	// audio device announces itself.
 	write_file(GADGET "/bDeviceClass", "239");
@@ -478,19 +571,73 @@ static void process_usb_dac_audio(int32_t *frames, int frame_count, int sample_r
 	}
 }
 
+static void audio_thread_priority(bool low_latency) {
+	if (low_latency) {
+		// Match the local playback thread: the USB node must be drained before
+		// its next ten-millisecond packet arrives. This is requested only for
+		// the opt-in profile, so default DAC mode keeps its old scheduling.
+		thread_be_realtime("usbdac", 10);
+		return;
+	}
+
+	struct sched_param normal = {0};
+	int err = pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
+	if (err != 0) {
+		fprintf(stderr, "usbdac: could not restore normal audio-thread scheduling: %s\n", strerror(err));
+	} else {
+		fprintf(stderr, "thread: usbdac runs at normal priority\n");
+	}
+}
+
+static bool open_output_pcm(int sample_rate, int bits, bool dsd, bool low_latency, int requested_buffer_ms,
+							int *active_buffer_ms, bool *low_latency_fallback) {
+	int active_ms = requested_buffer_ms;
+	bool fallback = false;
+	bool opened = audio_external_begin_latency(sample_rate, 2, dsd ? 32 : bits, active_ms);
+	if (!opened && low_latency && requested_buffer_ms < OUTPUT_MS_DEFAULT) {
+		// Some kernel/codec combinations cannot run with the smaller buffer.
+		// Keep the stream useful: retry at the standard depth instead of
+		// leaving this optional mode with no sound.
+		fprintf(stderr, "usbdac: %d ms output buffer refused at %d Hz; retrying with %d ms\n", requested_buffer_ms,
+				sample_rate, OUTPUT_MS_DEFAULT);
+		active_ms = OUTPUT_MS_DEFAULT;
+		opened = audio_external_begin_latency(sample_rate, 2, dsd ? 32 : bits, active_ms);
+		fallback = opened;
+	}
+	if (active_buffer_ms) {
+		*active_buffer_ms = active_ms;
+	}
+	if (low_latency_fallback) {
+		*low_latency_fallback = fallback;
+	}
+	return opened;
+}
+
 static void *audio_main(void *arg) {
 	(void)arg;
 
 	char *buffer = NULL;
 	int buffer_size = 0;
-	int open_rate = 0, open_bits = 0, open_ms = 0;
+	int open_rate = 0, open_bits = 0, open_buffer_ms = 0;
 	bool output_open = false;
-
-	struct uac_format current = {0};
+	bool priority_initialized = false;
+	bool realtime_priority = false;
 
 	int idle_us = 0;
 
 	while (running) {
+		bool low_latency = false;
+		int requested_buffer_ms = output_ms_for_mode(&low_latency);
+		if (!priority_initialized || low_latency != realtime_priority) {
+			if (low_latency) {
+				audio_thread_priority(true);
+			} else if (priority_initialized && realtime_priority) {
+				audio_thread_priority(false);
+			}
+			realtime_priority = low_latency;
+			priority_initialized = true;
+		}
+
 		int host_state = 0;
 		if (ioctl(node_fd, UAC_IOCTL_STATE, &host_state) != 0) {
 			// The driver went away, or the host pulled the cable. Not fatal on
@@ -515,9 +662,10 @@ static void *audio_main(void *arg) {
 				}
 				audio_external_end();
 				output_open = false;
-				open_rate = open_bits = open_ms = 0;
+				open_rate = open_bits = open_buffer_ms = 0;
 				pthread_mutex_lock(&lock);
 				state.streaming = false;
+				state.low_latency_fallback = false;
 				touch();
 				pthread_mutex_unlock(&lock);
 				printf("usbdac: host stopped; DAC released\n");
@@ -558,14 +706,19 @@ static void *audio_main(void *arg) {
 			buffer_size = want;
 		}
 
-		int want_ms = output_ms();
-		if (!output_open || fmt.rate != open_rate || bits != open_bits || want_ms != open_ms) {
+		if (!output_open || fmt.rate != open_rate || bits != open_bits || requested_buffer_ms != open_buffer_ms) {
 			if (output_open) {
 				audio_external_end();
 				output_open = false;
 			}
+
 			// DSD is handed to the DAC as it comes; the chip does the rest.
-			output_open = audio_external_begin_latency(fmt.rate, 2, dsd ? 32 : bits, want_ms);
+			// A live change of the latency switch reopens the PCM on this next
+			// input block, rather than waiting for the host to start a new stream.
+			int active_buffer_ms = requested_buffer_ms;
+			bool low_latency_fallback = false;
+			output_open = open_output_pcm(fmt.rate, bits, dsd, low_latency, requested_buffer_ms, &active_buffer_ms,
+										  &low_latency_fallback);
 			if (!output_open) {
 				// Say so, but keep reading: the gadget's OUT endpoint has to
 				// go on being drained or the host sees a device that stopped
@@ -575,27 +728,30 @@ static void *audio_main(void *arg) {
 			}
 			open_rate = fmt.rate;
 			open_bits = bits;
-			open_ms = want_ms;
+			open_buffer_ms = requested_buffer_ms;
 
 			// fmt.format is logged because it is the only field left that could
 			// carry the host's own bit depth. The driver always hands over
 			// 32-bit words -- that is why the page says 32 whatever the Mac is
 			// set to -- but if this number moves when the host setting changes,
 			// it is the one to map.
-			printf("usbdac: host is sending %d Hz, %s (format=%d flags=%d), output buffer %d ms\n", fmt.rate,
-				   dsd ? "DSD" : "32 bit PCM", fmt.format, fmt.flags, want_ms);
+			const char *buffer_note = low_latency_fallback ? " (standard-buffer fallback)"
+										 : (low_latency && active_buffer_ms < OUTPUT_MS_DEFAULT ? " (low-latency)" : "");
+			printf("usbdac: host is sending %d Hz, %s (format=%d flags=%d), output buffer %d ms%s\n", fmt.rate,
+				   dsd ? "DSD" : "32 bit PCM", fmt.format, fmt.flags, active_buffer_ms, buffer_note);
 			pthread_mutex_lock(&lock);
 			state.streaming = true;
 			state.sample_rate = fmt.rate;
 			state.bits = bits;
 			state.channels = 2;
 			state.dsd = dsd;
-			state.error[0] = '\0';
+			state.low_latency_fallback = low_latency_fallback;
+			if (output_open) {
+				state.error[0] = '\0';
+			}
 			touch();
 			pthread_mutex_unlock(&lock);
-			current = fmt;
 		}
-		(void)current;
 
 		ssize_t got = read(node_fd, buffer, (size_t)buffer_size);
 		if (got <= 0) {
@@ -625,10 +781,20 @@ static void *audio_main(void *arg) {
 
 	pthread_mutex_lock(&lock);
 	state.streaming = false;
+	state.low_latency_fallback = false;
 	touch();
 	pthread_mutex_unlock(&lock);
 	printf("usbdac: audio thread finished\n");
 	return NULL;
+}
+
+static void close_node_fd(void) {
+	pthread_mutex_lock(&node_fd_lock);
+	if (node_fd >= 0) {
+		close(node_fd);
+		node_fd = -1;
+	}
+	pthread_mutex_unlock(&node_fd_lock);
 }
 
 // Background supervisor thread for DAC mode: builds UAC gadget, stays active,
@@ -640,20 +806,22 @@ static void *start_main(void *arg) {
 	// anything of its own.
 	audio_stop();
 
+	if (!running) {
+		goto failed;
+	}
+
 	// Tell usb.c to keep off the controller first
 	if (!usb_set_dac_mode(true)) {
 		set_error(tr("usbdac_usb_busy"));
 		goto failed;
 	}
 
-	if (!gadget_build()) {
+	if (!running || !gadget_build()) {
 		usb_set_dac_mode(false);
 		goto failed;
 	}
 
 	apply_charging();
-
-	running = true;
 
 	pthread_mutex_lock(&lock);
 	state.starting = false;
@@ -669,19 +837,24 @@ static void *start_main(void *arg) {
 			continue;
 		}
 
-		node_fd = open(UAC_NODE, O_RDWR);
-		if (node_fd < 0) {
+		int fd = open(UAC_NODE, O_RDWR);
+		if (fd < 0) {
 			usleep(250 * 1000);
 			continue;
 		}
+		pthread_mutex_lock(&node_fd_lock);
+		if (!running) {
+			pthread_mutex_unlock(&node_fd_lock);
+			close(fd);
+			break;
+		}
+		node_fd = fd;
+		pthread_mutex_unlock(&node_fd_lock);
 
 		printf("usbdac: opened %s, running audio_main\n", UAC_NODE);
 		audio_main(NULL);
 
-		if (node_fd >= 0) {
-			close(node_fd);
-			node_fd = -1;
-		}
+		close_node_fd();
 		printf("usbdac: audio_main exited\n");
 	}
 
@@ -689,7 +862,6 @@ static void *start_main(void *arg) {
 
 failed:
 	running = false;
-	start_thread_valid = false;
 	pthread_mutex_lock(&lock);
 	state.starting = false;
 	state.active = false;
@@ -699,7 +871,9 @@ failed:
 }
 
 bool usbdac_start(void) {
+	pthread_mutex_lock(&lifecycle_lock);
 	if (running || usbdac_is_active()) {
+		pthread_mutex_unlock(&lifecycle_lock);
 		return true;
 	}
 	if (start_thread_valid) {
@@ -722,19 +896,23 @@ bool usbdac_start(void) {
 		state.starting = false;
 		touch();
 		pthread_mutex_unlock(&lock);
+		pthread_mutex_unlock(&lifecycle_lock);
 		return false;
 	}
 	start_thread_valid = true;
+	pthread_mutex_unlock(&lifecycle_lock);
 	return true;
 }
 
 void usbdac_stop(void) {
-	running = false;
-
-	if (node_fd >= 0) {
-		close(node_fd);
-		node_fd = -1;
+	pthread_mutex_lock(&lifecycle_lock);
+	if (!running && !start_thread_valid && !usbdac_is_active()) {
+		pthread_mutex_unlock(&lifecycle_lock);
+		return;
 	}
+
+	running = false;
+	close_node_fd();
 
 	if (start_thread_valid) {
 		pthread_join(start_thread, NULL);
@@ -755,6 +933,7 @@ void usbdac_stop(void) {
 	touch();
 	pthread_mutex_unlock(&lock);
 	printf("usbdac: DAC mode off\n");
+	pthread_mutex_unlock(&lifecycle_lock);
 }
 
 bool usbdac_is_active(void) {

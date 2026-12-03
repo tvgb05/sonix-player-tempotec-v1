@@ -1,7 +1,7 @@
 /*
  * Headless LVGL layout and workflow regression checks for the LRCLIB lyrics
  * search & preview screen (lyricsearch.c) on the TempoTec V1 240x320 panel:
- * - all 20 lyrics_* translation keys across all 11 shipped V1 languages
+ * - all lyrics_* translation keys across all 11 shipped V1 languages
  * - list + preview + Apply pill bounds within the 240x320 panel across all 11
  *   languages and all 5 V1 themes (Dark, Light, Tokyo Night, Amber on Black,
  *   OLED), including OLED's dark-on-white Apply pill contrast
@@ -115,6 +115,7 @@ static bool (*peek_fn)(void);
 void switch_screen(lv_obj_t *screen) { lv_screen_load(screen); }
 void switch_screen_cb(lv_event_t *e) { switch_screen(lv_event_get_user_data(e)); }
 void switcher_attach_back_gesture(lv_obj_t *screen) { (void)screen; }
+void switcher_mark_fresh_start(lv_obj_t *screen) { (void)screen; }
 void switcher_set_player_return(lv_obj_t *screen) {
 	if (screen == lyricsearch_screen) {
 		player_return_calls++;
@@ -259,6 +260,7 @@ static void check_all_languages_and_themes(const char *language_dir, gui_config_
 		"lyrics_no_tags",		  "lyrics_not_saved",	   "lyrics_download_failed", "lyrics_no_wifi",
 		"lyrics_wifi_off_note",	  "lyrics_enable_wifi",	   "lyrics_wifi_connecting", "lyrics_wifi_failed",
 		"lyrics_results",		  "lyrics_synced",		   "lyrics_plain",		   "lyrics_apply",
+		"lyrics_search_title_only",
 	};
 
 	DIR *dir = opendir(language_dir);

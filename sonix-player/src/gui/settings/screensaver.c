@@ -24,6 +24,7 @@
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/bluetooth/btreceiver.h"
 #include "src/system/audio/usbdac.h"
+#include "src/gui/video/videoplayer_ui.h"
 
 // Movement that turns a press into a drag, and how long the slide that follows
 // the release lasts. The dismiss threshold itself is a quarter of the screen,
@@ -41,11 +42,14 @@ static lv_obj_t *frame_box;	 // what cover_img sits in: all of cover_box, or the
 static lv_obj_t *title_label;
 static lv_obj_t *artist_label;
 static lv_obj_t *clock_label;
-static lv_obj_t *chevron_icon;
+static lv_obj_t *chevron_btn, *chevron_icon;
 static lv_timer_t *clock_timer;
 
 static bool enabled;
-static bool visualizer_selected;
+static bool show_chevron;
+static bool visualizer_selected, viz_fullscreen;
+static unsigned viz_layers;
+static int spectrum_h;
 static lv_obj_t *spectrum, *spectrum_segments[VISUALIZER_BANDS][24];
 static lv_obj_t *spectrum_rail; // the baseline the Neon bars rise from
 static lv_obj_t *idle_note;		// the note shown in the field when nothing plays
@@ -138,8 +142,32 @@ static int strip_h;
 // ---------------------------------------------------------------------------
 
 static screensaver_source_t source;
-static bool spectrum_now(void) { return visualizer_selected && source == SCREENSAVER_SOURCE_ALBUM; }
-// Whether the spectrum up is the LED one rather than Neon.
+// Whether music is playing right now; defined with the spectrum below.
+static bool spectrum_music_playing(void);
+// Whether the source draws a folder picture at all: Images always, Auto when
+// nothing plays. The decode and the pixels it owns are shared by both.
+static bool source_uses_pictures(void) {
+	return source == SCREENSAVER_SOURCE_IMAGES || source == SCREENSAVER_SOURCE_AUTO;
+}
+// Whether the visualizer can be shown: the switch on, and a source that
+// carries one -- Album always, Auto while music plays.
+static bool viz_available(void) {
+	return visualizer_selected && (source == SCREENSAVER_SOURCE_ALBUM || source == SCREENSAVER_SOURCE_AUTO);
+}
+// Whether the spectrum is the layer on screen right now. Album shows it
+// whenever it is available, idle note and all; Auto only while music plays,
+// and a folder picture otherwise.
+static bool spectrum_now(void) {
+	if (!viz_available()) {
+		return false;
+	}
+	if (source == SCREENSAVER_SOURCE_AUTO) {
+		return spectrum_music_playing();
+	}
+	return true;
+}
+static bool fullscreen_now(void) { return spectrum_now() && viz_fullscreen; }
+static bool filaments_now(void) { return spectrum_now() && viz_style == SCREENSAVER_VIZ_STYLE_FILAMENTS; }
 static bool led_now(void) { return spectrum_now() && viz_style == SCREENSAVER_VIZ_STYLE_LED; }
 
 // The largest picture the folder is read for. Elsewhere that is the panel
@@ -240,7 +268,7 @@ static void set_strip_height(int height) {
 		lv_obj_set_height(info_strip, strip_h);
 		lv_obj_align(info_strip, LV_ALIGN_BOTTOM_MID, 0, 0);
 	}
-	bool over_art = !framed_now() && (source == SCREENSAVER_SOURCE_IMAGES || metadata_over_art());
+	bool over_art = !framed_now() && (source_uses_pictures() || metadata_over_art());
 	int want = over_art ? screen_h : screen_h - strip_h;
 	if (want != cover_box_h) {
 		cover_box_h = want;
@@ -251,12 +279,21 @@ static void set_strip_height(int height) {
 bool screensaver_is_visible(void) { return saver && !lv_obj_is_hidden(saver); }
 bool screensaver_get_enabled(void) { return enabled; }
 
+bool screensaver_get_show_chevron(void) { return show_chevron; }
+void screensaver_set_show_chevron(bool visible) {
+	show_chevron = visible;
+	config_set_bool("screen", "screensaver_chevron", visible);
+	config_save();
+	if (chevron_btn) lv_obj_set_hidden(chevron_btn, !visible);
+}
+
 static void refresh_content(void);
 static void spectrum_reset(void);
 static void led_build(void);
+static void led_layout(void);
+static void spectrum_layout(void);
 static void spectrum_apply_backdrop(void);
 static void spectrum_apply_idle(bool idle);
-static bool spectrum_music_playing(void);
 screensaver_source_t screensaver_source(void) { return source; }
 bool screensaver_get_visualizer(void) { return visualizer_selected; }
 void screensaver_set_visualizer(bool on) {
@@ -264,17 +301,38 @@ void screensaver_set_visualizer(bool on) {
 	config_set_bool("screen", "screensaver_visualizer", on);
 	config_save();
 	if (screensaver_is_visible()) {
-		bool spec = spectrum_now() && spectrum_music_playing();
-		visualizer_enable(spec && power_screen_is_on());
-		if (spec) lv_timer_resume(spectrum_timer); else { lv_timer_pause(spectrum_timer); spectrum_reset(); }
+		visualizer_enable(VISUALIZER_SCREENSAVER, on && spectrum_now() && power_screen_is_on());
+		if (spectrum_now()) lv_timer_resume(spectrum_timer); else { lv_timer_pause(spectrum_timer); spectrum_reset(); }
 		refresh_content();
 	}
 }
 
 screensaver_viz_style_t screensaver_visualizer_style(void) { return viz_style; }
 
+static screensaver_viz_style_t valid_viz_style(int chosen) {
+	return chosen >= SCREENSAVER_VIZ_STYLE_NEON && chosen <= SCREENSAVER_VIZ_STYLE_FILAMENTS
+			   ? (screensaver_viz_style_t)chosen : SCREENSAVER_VIZ_STYLE_NEON;
+}
+
+bool screensaver_get_visualizer_fullscreen(void) { return viz_fullscreen; }
+void screensaver_set_visualizer_fullscreen(bool fullscreen) {
+	viz_fullscreen = fullscreen;
+	config_set_bool("screen", "screensaver_viz_fullscreen", fullscreen);
+	config_save();
+	if (screensaver_is_visible()) refresh_content();
+}
+
+unsigned screensaver_visualizer_layers(void) { return viz_layers; }
+void screensaver_set_visualizer_layers(unsigned layers) {
+	layers &= FILAMENTS_ALL;
+	if (!layers || layers == viz_layers) return; // keep at least one layer on
+	viz_layers = layers;
+	config_set_int("screen", "screensaver_visualizer_layers", layers);
+	config_save();
+}
+
 void screensaver_set_visualizer_style(screensaver_viz_style_t chosen) {
-	viz_style = chosen == SCREENSAVER_VIZ_STYLE_LED ? SCREENSAVER_VIZ_STYLE_LED : SCREENSAVER_VIZ_STYLE_NEON;
+	viz_style = valid_viz_style(chosen);
 	config_set_int("screen", "screensaver_visualizer_style", (int)viz_style);
 	config_save();
 	// The bars are only built once the style is wanted, so the first switch
@@ -284,7 +342,6 @@ void screensaver_set_visualizer_style(screensaver_viz_style_t chosen) {
 	}
 	if (screensaver_is_visible()) {
 		spectrum_reset();
-		spectrum_apply_backdrop();
 		refresh_content();
 	}
 }
@@ -295,21 +352,30 @@ static void drop_next(void);
 static void drop_frame(void);
 static void refresh_content(void);
 
+static screensaver_source_t valid_source(int chosen) {
+	if (chosen == SCREENSAVER_SOURCE_IMAGES) {
+		return SCREENSAVER_SOURCE_IMAGES;
+	}
+	if (chosen == SCREENSAVER_SOURCE_AUTO) {
+		return SCREENSAVER_SOURCE_AUTO;
+	}
+	return SCREENSAVER_SOURCE_ALBUM;
+}
+
 void screensaver_set_source(screensaver_source_t chosen) {
-	source = chosen == SCREENSAVER_SOURCE_IMAGES ? SCREENSAVER_SOURCE_IMAGES : SCREENSAVER_SOURCE_ALBUM;
+	source = valid_source((int)chosen);
 	config_set_int("screen", "screensaver_source", (int)source);
 	config_save();
-	if (source == SCREENSAVER_SOURCE_IMAGES) {
+	if (source_uses_pictures()) {
 		// The framed copy belongs to the album source; a folder picture never
-		// needs it.
+		// needs it. Auto needs one too, for the moments nothing plays.
 		drop_frame();
 	}
 	// Request the next picture: folder slideshow in Images, or lock wallpaper in Album
 	request_next();
 	if (screensaver_is_visible()) {
-		bool spec = spectrum_now() && spectrum_music_playing();
-		visualizer_enable(spec && power_screen_is_on());
-		if (spec) lv_timer_resume(spectrum_timer); else { lv_timer_pause(spectrum_timer); spectrum_reset(); }
+		visualizer_enable(VISUALIZER_SCREENSAVER, spectrum_now() && power_screen_is_on());
+		if (spectrum_now()) lv_timer_resume(spectrum_timer); else { lv_timer_pause(spectrum_timer); spectrum_reset(); }
 		refresh_content();
 	}
 }
@@ -513,6 +579,20 @@ static unsigned shown_bt_track_serial;
 static bool shown_dac_active;
 static bool shown_dac_streaming;
 static unsigned shown_dac_serial;
+// Whether music was playing when refresh_content() last drew. Auto swaps its
+// layer on this, so the tick watches it as well as the track.
+static bool shown_playing;
+
+static void spectrum_sync(void) {
+	bool wanted = spectrum_now() && power_screen_is_on();
+	visualizer_enable(VISUALIZER_SCREENSAVER, wanted);
+	if (wanted) {
+		lv_timer_resume(spectrum_timer);
+	} else {
+		lv_timer_pause(spectrum_timer);
+		spectrum_reset();
+	}
+}
 
 // Runs while the screensaver is up. The clock is the obvious reason, but the
 // important one is the track: the player frees its artwork at every track
@@ -536,6 +616,19 @@ static void clock_timer_cb(lv_timer_t *timer) {
 
 	device_state_t state;
 	device_state_get(&state);
+	bool playing = spectrum_music_playing();
+
+	// Auto swaps between the visualizer and a folder picture on this alone,
+	// and it has to be seen even in full screen, where the clock below is
+	// hidden and the early return would otherwise swallow it.
+	if (source == SCREENSAVER_SOURCE_AUTO && playing != shown_playing) {
+		spectrum_sync();
+		refresh_content(); // refreshes the clock on its way through
+		return;
+	}
+
+	if (fullscreen_now()) return;
+
 	const void *cover = player_cover_image();
 
 	bool bt_active = btreceiver_is_active();
@@ -646,6 +739,11 @@ static void set_page_backdrop(const lv_image_dsc_t *backdrop) {
 // accent blue for the time. Dark and Light have no
 // field of their own: they keep the light type they have always worn over the
 // blurred strip, whatever the page behind them is.
+static lv_color_t chevron_ink(void) {
+	return metadata_over_art() && !fullscreen_now() ? theme_player_chrome_color(THEME_PLAYER_CHROME_CHEVRON)
+												  : lv_color_white();
+}
+
 static void screensaver_refresh_theme(void) {
 	if (!saver) {
 		return;
@@ -674,13 +772,11 @@ static void screensaver_refresh_theme(void) {
 	lv_color_t ink_title = lv_color_white();
 	lv_color_t ink_artist = lv_color_make(200, 200, 200);
 	lv_color_t ink_clock = lv_color_white();
-	lv_color_t ink_chevron = lv_color_white();
 	if (field) {
 		ink_title = theme_player_chrome_color(THEME_PLAYER_CHROME_PRIMARY);
 		ink_artist = tokyo ? theme_semantic_color(THEME_SEMANTIC_CYAN)
 						   : theme_player_chrome_color(THEME_PLAYER_CHROME_SECONDARY);
 		ink_clock = theme()->accent;
-		ink_chevron = theme_player_chrome_color(THEME_PLAYER_CHROME_CHEVRON);
 	}
 
 	if (cover_placeholder) {
@@ -702,7 +798,7 @@ static void screensaver_refresh_theme(void) {
 		lv_obj_set_style_text_color(clock_label, ink_clock, 0);
 	}
 	if (chevron_icon) {
-		lv_obj_set_style_image_recolor(chevron_icon, ink_chevron, 0);
+		lv_obj_set_style_image_recolor(chevron_icon, chevron_ink(), 0);
 	}
 	if (idle_note) {
 		// The note shown while nothing plays wears the accent, like the rail
@@ -855,6 +951,26 @@ static void format_bt_codec_rate(const btreceiver_state_t *st, char *out, size_t
 // and freed here -- and so is the Framed style's copy of the artwork, which
 // the player's sleeve only stands in for until it lands.
 static void refresh_content(void) {
+	bool viz = spectrum_now();
+	bool full = fullscreen_now();
+	shown_playing = spectrum_music_playing();
+	lv_obj_set_hidden(info_strip, full);
+	lv_obj_set_style_bg_opa(chevron_btn, full ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+	lv_obj_set_style_image_recolor(chevron_icon, chevron_ink(), 0);
+	spectrum_layout();
+	lv_obj_set_hidden(spectrum, !viz);
+	lv_obj_set_hidden(cover_box, viz);
+	if (viz) {
+		spectrum_sync(); // the layer going up is the one being fed: start or stop the tick with it
+		set_page_backdrop(NULL);
+		lv_obj_set_style_bg_color(saver, lv_color_black(), 0);
+		lv_obj_set_style_bg_image_src(info_strip, NULL, 0);
+		lv_obj_set_style_bg_opa(info_strip, LV_OPA_TRANSP, 0);
+		spectrum_apply_idle(!spectrum_music_playing());
+		spectrum_apply_backdrop();
+		if (full) return;
+	}
+
 	device_state_t state;
 	device_state_get(&state);
 	shown_status = state.status;
@@ -948,29 +1064,24 @@ static void refresh_content(void) {
 		snprintf(shown_file, sizeof(shown_file), "%s",
 				 state.live ? state.metadata.title : state.current_file);
 
-		if (is_playing) {
-			if (state.live) {
-				scrolltext_set(title_label, state.metadata.title);
-				scrolltext_set(artist_label, state.metadata.artist);
-			} else if (state.current_file[0]) {
-				const char *slash = strrchr(state.current_file, '/');
-				scrolltext_set(title_label, state.metadata.title[0] ? state.metadata.title
-																	: (slash ? slash + 1 : state.current_file));
-				// A podcast episode has the show's own name in its artist field, because
-				// that is the line the player and the queue want under the episode. Here
-				// the line names the podcast's author instead, which only the sidecar
-				// knows -- and the player already reads it for its own star. Anything
-				// else, or an episode from a hand-copied file with no sidecar, keeps the
-				// artist the tags give.
-				podcast_feed_t feed;
-				const char *artist = player_current_podcast_feed(NULL, &feed) && feed.author[0]
-										? feed.author
-										: metadata_shown_artist(&state.metadata);
-				scrolltext_set(artist_label, artist);
-			} else {
-				scrolltext_set(title_label, "");
-				scrolltext_set(artist_label, "");
-			}
+		if (state.live) {
+			scrolltext_set(title_label, state.metadata.title);
+			scrolltext_set(artist_label, state.metadata.artist);
+		} else if (state.current_file[0]) {
+			const char *slash = strrchr(state.current_file, '/');
+			scrolltext_set(title_label, state.metadata.title[0] ? state.metadata.title
+																: (slash ? slash + 1 : state.current_file));
+			// A podcast episode has the show's own name in its artist field, because
+			// that is the line the player and the queue want under the episode. Here
+			// the line names the podcast's author instead, which only the sidecar
+			// knows -- and the player already reads it for its own star. Anything
+			// else, or an episode from a hand-copied file with no sidecar, keeps the
+			// artist the tags give.
+			podcast_feed_t feed;
+			const char *artist = player_current_podcast_feed(NULL, &feed) && feed.author[0]
+									? feed.author
+									: metadata_shown_artist(&state.metadata);
+			scrolltext_set(artist_label, artist);
 		} else {
 			scrolltext_set(title_label, "");
 			scrolltext_set(artist_label, "");
@@ -982,29 +1093,13 @@ static void refresh_content(void) {
 	// title -- it just must not change the picture.
 	shown_cover = player_cover_image();
 
-	bool show_spectrum = spectrum_now() && is_playing;
-
-	if (!show_spectrum) {
-		lv_color_t page = (theme_is_monochrome() || theme_is_tokyo_night()) ? theme()->screen_bg : lv_color_black();
-		lv_obj_set_style_bg_color(saver, page, 0);
-	}
-	lv_obj_set_hidden(spectrum, !show_spectrum);
-	lv_obj_set_hidden(cover_box, show_spectrum);
-	if (show_spectrum) {
-		set_page_backdrop(NULL);
-		lv_obj_set_style_bg_color(saver, lv_color_black(), 0);
-		spectrum_apply_backdrop();
-		spectrum_apply_idle(false);
+	if (viz) {
 		set_strip_height(DEFAULT_STRIP_H);
-		lv_obj_set_style_bg_image_src(info_strip, NULL, 0);
-		lv_obj_set_style_bg_opa(info_strip, LV_OPA_TRANSP, 0);
 		refresh_clock();
 		return;
-	} else if (spectrum_now()) {
-		visualizer_enable(false);
-		spectrum_reset();
 	}
-	if (source == SCREENSAVER_SOURCE_IMAGES) {
+	lv_obj_set_style_bg_color(saver, metadata_over_art() ? theme()->screen_bg : lv_color_black(), 0);
+	if (source_uses_pictures()) {
 		draw_from_folder();
 		refresh_clock();
 		return;
@@ -1088,7 +1183,7 @@ void screensaver_show(void) {
 	lv_obj_set_hidden(saver, false);
 	lv_obj_move_foreground(saver);
 	lv_timer_resume(clock_timer);
-	if (spectrum_now() && spectrum_music_playing()) { visualizer_enable(power_screen_is_on()); lv_timer_resume(spectrum_timer); }
+	if (spectrum_now()) { visualizer_enable(VISUALIZER_SCREENSAVER, power_screen_is_on()); lv_timer_resume(spectrum_timer); }
 }
 
 // Everything that has to happen once it is really gone, whether it was
@@ -1098,7 +1193,7 @@ static void finish_hide(void) {
 	lv_obj_set_y(saver, 0);
 	lv_timer_pause(clock_timer);
 	lv_timer_pause(spectrum_timer);
-	visualizer_enable(false);
+	visualizer_enable(VISUALIZER_SCREENSAVER, false);
 	spectrum_reset();
 	// Let go of the player's pixels: it frees them at the next track change,
 	// and nothing here may still be pointing at them by then. The picture owned
@@ -1115,6 +1210,11 @@ static void finish_hide(void) {
 	// before the next screen-off, which asks for its own.
 	drop_frame();
 	power_notify_activity(); // dismissing it counts as using the device
+
+	// Resume video if it was paused for the screensaver/screen-off.
+	if (videoplayer_ui_is_suspended()) {
+		videoplayer_ui_resume();
+	}
 }
 
 static void anim_y_cb(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
@@ -1160,8 +1260,8 @@ bool screensaver_prepare(void) {
 	// is waiting. Lighting up is when it is collected and swapped in -- no card,
 	// no decode, nothing between the button and the backlight.
 	bool waking = power_screen_is_on();
-	if (!waking) { visualizer_enable(false); spectrum_reset(); }
-	else if (spectrum_now() && spectrum_music_playing()) visualizer_enable(true);
+	if (!waking) { visualizer_enable(VISUALIZER_SCREENSAVER, false); spectrum_reset(); }
+	else spectrum_sync();
 
 	if (screensaver_is_visible()) {
 		collect_next();
@@ -1187,10 +1287,11 @@ void screensaver_release_artwork(void) {
 	if (!cover_img) {
 		return;
 	}
-	if (source == SCREENSAVER_SOURCE_IMAGES) {
+	if (source_uses_pictures()) {
 		// Nothing here is the player's: it can free its artwork without this
 		// screen losing anything, and blanking the picture would put a black
-		// screen up for no reason.
+		// screen up for no reason. Auto is the same while it shows a picture,
+		// and while it shows the spectrum there is no artwork to blank either.
 		return;
 	}
 
@@ -1198,18 +1299,18 @@ void screensaver_release_artwork(void) {
 	// so it puts the new track's picture up rather than leaving black.
 	shown_cover = NULL;
 	shown_file[0] = '\0';
+	// Whatever happens next, nothing here may still be pointing at the
+	// player's buffers when it frees them -- the page behind a framed sleeve
+	// included, which is the player's blurred copy.
+	lv_image_set_src(cover_img, NULL);
+	lv_obj_set_hidden(cover_img, true);
+	lv_obj_set_hidden(cover_placeholder, false);
+	set_info_strip_backdrop(NULL);
+	set_page_backdrop(NULL);
+	// The player only lets go of a picture that is changing, so the framed
+	// copy of it is out of date, and so is any copy still on its way. Both go;
+	// the redraw asks for the next one once the player has it.
 	drop_frame();
-
-	if (spectrum_music_playing()) {
-		// Whatever happens next, nothing here may still be pointing at the
-		// player's buffers when it frees them -- the page behind a framed sleeve
-		// included, which is the player's blurred copy.
-		lv_image_set_src(cover_img, NULL);
-		lv_obj_set_hidden(cover_img, true);
-		lv_obj_set_hidden(cover_placeholder, false);
-		set_info_strip_backdrop(NULL);
-		set_page_backdrop(NULL);
-	}
 }
 
 void screensaver_hide(void) {
@@ -1234,6 +1335,11 @@ static void drag_cb(lv_event_t *e) {
 
 	lv_event_code_t code = lv_event_get_code(e);
 	if (code == LV_EVENT_PRESSED) {
+		// Count the start of the swipe once. power.c deliberately does not
+		// trust LVGL's continuously refreshed pointer timestamp while this
+		// lock screen is visible, so a held touch in a pocket cannot keep
+		// the backlight on indefinitely.
+		power_notify_activity();
 		lv_indev_get_point(indev, &start);
 		lv_anim_delete(saver, anim_y_cb);
 		tracking = true;
@@ -1287,6 +1393,7 @@ static void spectrum_apply_backdrop(void) {
 		lv_obj_set_style_bg_color(spectrum, lv_color_black(), 0);
 		lv_obj_set_style_bg_grad_dir(spectrum, LV_GRAD_DIR_NONE, 0);
 	}
+	lv_obj_set_hidden(spectrum_rail, spectrum_idle || led_now() || filaments_now());
 	// The LED grid is one layer so it can be swapped for Neon's whole: its
 	// segments are never hidden one by one, only recoloured between lit and
 	// the dark red of an unlit slot. It goes with the rest of the bars when
@@ -1343,26 +1450,13 @@ static void led_build(void) {
 	}
 	led_built = true;
 
-	int area_h = screen_h - DEFAULT_STRIP_H;
-	int bottom = screen_h / 40;
-	led_base_y = area_h - bottom;
-	led_cell = screen_w / VISUALIZER_LED_BANDS;
-	if (led_cell < 4) {
-		led_cell = 4;
-	}
-	// The slot edges as their share of the baseline: slot 23's top is
-	// exactly the top of the spectrum area, slot 0's bottom the floor.
-	for (int y = 0; y < LED_SEGMENTS; y++) {
-		led_row_top[y] = (long)(LED_SEGMENTS - 1 - y) * led_base_y / LED_SEGMENTS;
-		led_row_h[y] = (long)(LED_SEGMENTS - y) * led_base_y / LED_SEGMENTS - led_row_top[y];
-	}
+	led_cell = LV_MAX(4, screen_w / VISUALIZER_LED_BANDS);
 
 	led_layer = lv_obj_create(spectrum);
 	// Right after the rail and Neon's bars, before the idle note, so the
 	// spectrum's first children keep their places whatever order the two
 	// grids were built in.
 	lv_obj_move_to_index(led_layer, 1 + VISUALIZER_BANDS * 24);
-	lv_obj_set_size(led_layer, screen_w, area_h);
 	lv_obj_set_pos(led_layer, 0, 0);
 	lv_obj_set_style_bg_opa(led_layer, LV_OPA_TRANSP, 0);
 	lv_obj_set_style_border_width(led_layer, 0, 0);
@@ -1378,8 +1472,6 @@ static void led_build(void) {
 	for (int b = 0; b < VISUALIZER_LED_BANDS; b++) {
 		lv_obj_t *glow = lv_obj_create(led_layer);
 		led_glow[b] = glow;
-		lv_obj_set_pos(glow, b * led_cell + 1, led_base_y);
-		lv_obj_set_size(glow, led_cell - 2, 0);
 		lv_obj_set_style_bg_color(glow, lv_color_make(255, 56, 2), 0);
 		lv_obj_set_style_bg_grad_color(glow, lv_color_make(255, 16, 0), 0);
 		lv_obj_set_style_bg_grad_dir(glow, LV_GRAD_DIR_VER, 0);
@@ -1397,9 +1489,6 @@ static void led_build(void) {
 		for (int y = 0; y < LED_SEGMENTS; y++) {
 			lv_obj_t *segment = lv_obj_create(led_layer);
 			led_segments[b][y] = segment;
-			int gap = led_row_h[y] >= 6 ? 2 : 1;
-			lv_obj_set_pos(segment, b * led_cell + 1, led_row_top[y]);
-			lv_obj_set_size(segment, led_cell - 2, led_row_h[y] - gap);
 			lv_obj_set_style_bg_color(segment, LED_UNLIT, 0);
 			lv_obj_set_style_bg_opa(segment, LED_UNLIT_OPA, 0);
 			lv_obj_set_style_border_width(segment, 0, 0);
@@ -1412,8 +1501,8 @@ static void led_build(void) {
 		// the board casts, not the grey fog a bright shadow leaves.
 		lv_obj_t *cap = lv_obj_create(led_layer);
 		led_peak_obj[b] = cap;
-		lv_obj_set_pos(cap, b * led_cell + 1, led_row_top[LED_SEGMENTS - 1]);
-		lv_obj_set_size(cap, led_cell - 2, led_row_h[LED_SEGMENTS - 1] - 1);
+		lv_obj_set_width(cap, led_cell - 2);
+		lv_obj_set_x(cap, b * led_cell + 1);
 		lv_obj_set_style_bg_color(cap, lv_color_make(255, 232, 165), 0);
 		lv_obj_set_style_bg_opa(cap, LV_OPA_COVER, 0);
 		lv_obj_set_style_border_width(cap, 0, 0);
@@ -1422,6 +1511,50 @@ static void led_build(void) {
 		lv_obj_set_hidden(cap, true);
 		led_peak_shown[b] = -1;
 	}
+	if (spectrum_h) led_layout();
+}
+
+static void led_layout(void) {
+	led_base_y = spectrum_h - screen_h / 40;
+	lv_obj_set_size(led_layer, screen_w, spectrum_h);
+	// Divide the baseline into 24 slots; the top one touches the panel edge.
+	for (int y = 0; y < LED_SEGMENTS; y++) {
+		led_row_top[y] = (LED_SEGMENTS - 1 - y) * led_base_y / LED_SEGMENTS;
+		led_row_h[y] = (LED_SEGMENTS - y) * led_base_y / LED_SEGMENTS - led_row_top[y];
+	}
+	for (int b = 0; b < VISUALIZER_LED_BANDS; b++) {
+		int x = b * led_cell + 1;
+		lv_obj_set_pos(led_glow[b], x, led_base_y);
+		lv_obj_set_size(led_glow[b], led_cell - 2, 0);
+		for (int y = 0; y < LED_SEGMENTS; y++) {
+			int gap = led_row_h[y] >= 6 ? 2 : 1;
+			lv_obj_set_pos(led_segments[b][y], x, led_row_top[y]);
+			lv_obj_set_size(led_segments[b][y], led_cell - 2, led_row_h[y] - gap);
+		}
+	}
+}
+
+static void spectrum_layout(void) {
+	int height = fullscreen_now() ? screen_h : screen_h - DEFAULT_STRIP_H;
+	if (spectrum_h == height) return;
+	spectrum_reset();
+	spectrum_h = height;
+	lv_obj_set_size(spectrum, screen_w, height);
+	int margin = screen_w / 40;
+	int rail_h = LV_MAX(2, screen_h / 80);
+	int rail_y = height - screen_h / 40 - rail_h;
+	int step = LV_MAX(2, (rail_y - screen_h / 12) / 24);
+	int cell = (screen_w - 2 * margin) / VISUALIZER_BANDS;
+	lv_obj_set_pos(spectrum_rail, margin, rail_y);
+	lv_obj_set_size(spectrum_rail, screen_w - 2 * margin, rail_h);
+	for (int b = 0; b < VISUALIZER_BANDS; b++) {
+		for (int y = 0; y < 24; y++) {
+			lv_obj_set_pos(spectrum_segments[b][y], margin + b * cell + 1, rail_y - (y + 1) * step);
+			lv_obj_set_size(spectrum_segments[b][y], cell - 2, step - 1);
+		}
+	}
+	lv_image_set_scale(idle_note, LV_SCALE_NONE * LV_MAX(48, height / 2) / 128);
+	if (led_built) led_layout();
 }
 
 // The LED bars: the same attack and release Neon eases with, plus the caps
@@ -1527,7 +1660,7 @@ static void spectrum_apply_idle(bool idle) {
 		spectrum_reset(); // the bars drop at once rather than decaying under the note
 	}
 	spectrum_idle = idle;
-	lv_obj_set_hidden(spectrum_rail, idle);
+	lv_obj_set_hidden(spectrum_rail, idle || led_now() || filaments_now());
 	lv_obj_set_hidden(idle_note, !idle);
 	if (led_built) {
 		lv_obj_set_hidden(led_layer, idle || !led_now());
@@ -1537,7 +1670,12 @@ static void spectrum_apply_idle(bool idle) {
 static void spectrum_tick(lv_timer_t *timer) {
     (void)timer;
     if (!screensaver_is_visible() || !spectrum_now() || !power_screen_is_on()) return;
-	spectrum_apply_idle(!spectrum_music_playing());
+    spectrum_apply_idle(!spectrum_music_playing());
+    if (spectrum_idle) return;
+    if (filaments_now()) {
+        filaments_draw(spectrum, screen_w, spectrum_h, viz_layers);
+        return;
+    }
     if ((spectrum_frame++ & 1u) == 0) {
         if (led_now()) visualizer_led_levels(led_target);
         else visualizer_levels(spectrum_target);
@@ -1561,6 +1699,7 @@ static void spectrum_tick(lv_timer_t *timer) {
 }
 
 static void spectrum_reset(void) {
+    filaments_release();
     for (int b = 0; b < VISUALIZER_BANDS; b++) {
         for (int y = 0; y < spectrum_height[b]; y++) lv_obj_set_hidden(spectrum_segments[b][y], true);
         spectrum_level[b] = spectrum_height[b] = 0;
@@ -1588,7 +1727,7 @@ static void spectrum_reset(void) {
     // Back to the at-rest drawing: rail up, note away.
     spectrum_idle = false;
     if (spectrum_rail) {
-        lv_obj_set_hidden(spectrum_rail, false);
+        lv_obj_set_hidden(spectrum_rail, led_now() || filaments_now());
     }
     if (idle_note) {
         lv_obj_set_hidden(idle_note, true);
@@ -1604,14 +1743,13 @@ void screensaver_init(gui_config_t *cfg) {
 
 	screensaver_set_card_root(cfg->sd_root_path);
 	enabled = config_get_bool("screen", "screensaver", false);
+	show_chevron = config_get_bool("screen", "screensaver_chevron", true);
 	visualizer_selected = config_get_bool("screen", "screensaver_visualizer", false);
-	viz_style = config_get_int("screen", "screensaver_visualizer_style", SCREENSAVER_VIZ_STYLE_NEON) ==
-						SCREENSAVER_VIZ_STYLE_LED
-					? SCREENSAVER_VIZ_STYLE_LED
-					: SCREENSAVER_VIZ_STYLE_NEON;
-	source = config_get_int("screen", "screensaver_source", SCREENSAVER_SOURCE_ALBUM) == SCREENSAVER_SOURCE_IMAGES
-				 ? SCREENSAVER_SOURCE_IMAGES
-				 : SCREENSAVER_SOURCE_ALBUM;
+	viz_style = valid_viz_style(config_get_int("screen", "screensaver_visualizer_style", SCREENSAVER_VIZ_STYLE_NEON));
+	viz_fullscreen = config_get_bool("screen", "screensaver_viz_fullscreen", false);
+	viz_layers = config_get_int("screen", "screensaver_visualizer_layers", FILAMENTS_ALL) & FILAMENTS_ALL;
+	if (!viz_layers) viz_layers = FILAMENTS_ALL;
+	source = valid_source(config_get_int("screen", "screensaver_source", SCREENSAVER_SOURCE_ALBUM));
 	style = config_get_int("screen", "screensaver_style", SCREENSAVER_STYLE_FILL) == SCREENSAVER_STYLE_FRAMED
 				? SCREENSAVER_STYLE_FRAMED
 				: SCREENSAVER_STYLE_FILL;
@@ -1735,7 +1873,9 @@ void screensaver_init(gui_config_t *cfg) {
 	// does nothing, since the screensaver is only dismissed by dragging -- so it
 	// is not clickable and a finger landing on it talks to the saver underneath,
 	// where the drag gesture lives.
-	lv_obj_t *chevron_btn = lv_obj_create(saver);
+	chevron_btn = lv_obj_create(saver);
+	lv_obj_set_style_bg_color(chevron_btn, lv_color_black(), 0);
+	lv_obj_set_style_radius(chevron_btn, LV_RADIUS_CIRCLE, 0);
 	lv_obj_set_size(chevron_btn, bp_pick(48, 80), bp_pick(30, 52));
 	lv_obj_align(chevron_btn, LV_ALIGN_BOTTOM_MID, 0, -4);
 	lv_obj_set_style_bg_opa(chevron_btn, LV_OPA_TRANSP, 0);
@@ -1744,6 +1884,7 @@ void screensaver_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_all(chevron_btn, 0, 0);
 	lv_obj_set_clickable(chevron_btn, false);
 	lv_obj_set_scrollable(chevron_btn, false);
+	lv_obj_set_hidden(chevron_btn, !show_chevron);
 
 	chevron_icon = lv_image_create(chevron_btn);
 	lv_image_set_src(chevron_icon, &icon_chevron_up);
@@ -1753,14 +1894,11 @@ void screensaver_init(gui_config_t *cfg) {
 
 	// The reference uses a black field, segmented bars and a rail. Both use
 	// the shared accent style so theme and accent changes take effect immediately.
-	// Keep it wholly above the metadata strip, so the clock is never covered.
-	// The LED style keeps the same container and strip clearance: its own
-	// dark red field, twice the bars and no rail (see led_build).
+	// All styles share this field. Its height leaves room for the clock unless
+	// the full-screen setting is active (see spectrum_layout).
 	spectrum = lv_obj_create(saver);
-	int spectrum_h = screen_h - DEFAULT_STRIP_H;
-	lv_obj_set_size(spectrum, screen_w, spectrum_h);
 	lv_obj_set_pos(spectrum, 0, 0);
-	spectrum_apply_backdrop();
+	lv_obj_move_foreground(chevron_btn); // remains visible over the full-screen field
 	lv_obj_set_style_bg_opa(spectrum, LV_OPA_COVER, 0);
 	lv_obj_set_style_border_width(spectrum, 0, 0);
 	lv_obj_set_style_radius(spectrum, 0, 0);
@@ -1768,15 +1906,7 @@ void screensaver_init(gui_config_t *cfg) {
 	lv_obj_set_scrollable(spectrum, false);
 	lv_obj_set_clickable(spectrum, false);
 	lv_obj_set_hidden(spectrum, true);
-	int margin = screen_w / 40, rail_h = screen_h / 80;
-	if (rail_h < 2) rail_h = 2;
-	int rail_y = spectrum_h - screen_h / 40 - rail_h;
-	int step = (rail_y - screen_h / 12) / 24;
-	if (step < 2) step = 2;
-	int cell = (screen_w - 2 * margin) / VISUALIZER_BANDS;
 	spectrum_rail = lv_obj_create(spectrum);
-	lv_obj_set_pos(spectrum_rail, margin, rail_y);
-	lv_obj_set_size(spectrum_rail, screen_w - 2 * margin, rail_h);
 	lv_obj_add_style(spectrum_rail, &theme_style_accent_bg, 0);
 	lv_obj_set_style_bg_opa(spectrum_rail, LV_OPA_COVER, 0);
 	lv_obj_set_style_border_width(spectrum_rail, 0, 0);
@@ -1785,8 +1915,6 @@ void screensaver_init(gui_config_t *cfg) {
 	for (int b = 0; b < VISUALIZER_BANDS; b++) for (int y = 0; y < 24; y++) {
 		lv_obj_t *segment = lv_obj_create(spectrum);
 		spectrum_segments[b][y] = segment;
-		lv_obj_set_pos(segment, margin + b * cell + 1, rail_y - (y + 1) * step);
-		lv_obj_set_size(segment, cell - 2, step - 1);
 		lv_obj_add_style(segment, &theme_style_accent_bg, 0);
 		lv_obj_set_style_bg_opa(segment, LV_OPA_COVER, 0);
 		lv_obj_set_style_border_width(segment, 0, 0);
@@ -1797,8 +1925,7 @@ void screensaver_init(gui_config_t *cfg) {
 	spectrum_timer = lv_timer_create(spectrum_tick, 50, NULL);
 	lv_timer_pause(spectrum_timer);
 	power_pause_in_standby(spectrum_timer);
-	// A saved LED choice gets its bars now, so the first wake is already the
-	// analyzer rather than Neon for one screensaver.
+	// A saved LED choice gets its grid before the first wake.
 	if (viz_style == SCREENSAVER_VIZ_STYLE_LED) {
 		led_build();
 	}
@@ -1810,15 +1937,12 @@ void screensaver_init(gui_config_t *cfg) {
 	// places as the spectrum's first children.
 	idle_note = lv_image_create(spectrum);
 	lv_image_set_src(idle_note, &icon_music_note);
-	int note_side = spectrum_h / 2;
-	if (note_side < 48) {
-		note_side = 48;
-	}
-	lv_image_set_scale(idle_note, (uint32_t)(LV_SCALE_NONE * note_side / 128));
 	lv_obj_set_style_image_recolor_opa(idle_note, LV_OPA_COVER, 0);
 	lv_obj_center(idle_note);
 	lv_obj_set_clickable(idle_note, false);
 	lv_obj_set_hidden(idle_note, true);
+	spectrum_layout();
+	spectrum_apply_backdrop();
 
 	// One second, not ten: the clock only needs a minute's resolution, but the
 	// same tick is what notices a track change, and a screensaver that shows

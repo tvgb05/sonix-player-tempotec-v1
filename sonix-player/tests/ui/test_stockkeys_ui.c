@@ -98,6 +98,7 @@ static char last_success_toast[128];
 static int hold_screen_depth;
 static int qobuz_init_calls;
 static int tidal_init_calls;
+static int lastfm_init_calls;
 static int ready_calls;
 static bool stub_wifi_on;
 static char stub_card_dir[512];
@@ -118,6 +119,7 @@ bool switcher_back_drag_active(void) { return false; }
 void switch_screen(lv_obj_t *screen) { lv_screen_load(screen); }
 void switch_screen_cb(lv_event_t *e) { switch_screen(lv_event_get_user_data(e)); }
 void switcher_attach_back_gesture(lv_obj_t *screen) { (void)screen; }
+void switcher_mark_fresh_start(lv_obj_t *screen) { (void)screen; }
 void back_btn_cb(lv_event_t *e) { (void)e; }
 
 void power_hold_screen_on(bool hold) { hold_screen_depth += hold ? 1 : -1; }
@@ -137,6 +139,7 @@ void wifi_get_status(wifi_status_t *out) {
 
 void qobuz_init(void) { qobuz_init_calls++; }
 void tidal_init(void) { tidal_init_calls++; }
+void lastfm_init(void) { lastfm_init_calls++; }
 
 /* Unused HTTP symbols in this offline/card UI binary */
 const char *http_last_error(void) { return ""; }

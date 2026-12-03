@@ -4,7 +4,153 @@
 |---|---|---|
 | Touchscreen multitouch | `tools/gt9xx_multitouch_patch.py` | the panel reports five fingers, the driver lets one out |
 | Touchscreen multitouch, R1 | `tools/cst8xx_multitouch_patch.py` | the panel reports two fingers, the driver lets one out |
+| Touchscreen wake glitch, V1 / R1 | `tools/cst8xx_wake_patch.py` | spurious post-wake contact swallows the first tap or slide |
 
+
+## First touch after waking the screen (issue #325)
+
+On the TempoTec V1 -- and on the official V1 firmware for the same reason -- the
+first tap or slide after waking the panel with the power button did nothing, no
+matter which page was up or how long after wake the finger landed, while every
+touch after it behaved normally.
+
+The sequence sits across `pinctrl-ingenic`, `cst8xx_touch.ko` (`hyn_ts`, CST836U
+on `i2c1` `0x15`, `PA16` falling-edge IRQ, `PA17` reset, `aldo2` supply) and
+LVGL's `lv_evdev`:
+
+1. Blanking `/sys/class/graphics/fb0` runs `cst8xx_touch.ko`'s framebuffer
+   notifier, which calls `disable_irq_nosync(PA16)` and then turns `aldo2` off
+   and drives `PA17` low. Because `pinctrl-ingenic` leaves `irq_disable` NULL,
+   Linux disables `PA16` lazily: the falling edge as the controller loses power
+   latches `IRQS_PENDING` on the descriptor.
+2. Unblanking queues `hyn_resume_work`, which sends an empty `SYN_MT_REPORT` +
+   `BTN_TOUCH 0`, restores `aldo2`, holds reset for 20 ms + 200 ms (by which
+   point the CST836U has cleared its XDATA report buffer and returned `PA16`
+   high), verifies chip ID `0xA7`, and calls `enable_irq(PA16)`.
+   `check_irq_resend()` immediately replays `hyn_irq_handler`.
+3. `hyn_irq_handler` reads nine zero bytes from register `0x00` (`point_num = 0`,
+   `buf[3..8] = 0`). The loop was ported from FocalTech's driver, where an idle
+   slot reads back as `0xFF` (`id = 15`, `flag = 3`) and terminates parsing; the
+   CST836U only `0xFF`-fills slots 1 and up, leaving slot 0 at zero (`id = 0`,
+   `flag = 0`, which is `FTS_TOUCH_DOWN` at `(0, 0)`). Never checking
+   `point_num == 0`, the handler emits `ABS_MT_TRACKING_ID 0`, pressure, touch
+   major and `(0, 0)` while `input_handle_event()` drops `BTN_TOUCH 0` as
+   unchanged, and leaves the driver's per-contact scan toggle at `1`.
+4. `lv_evdev` treats `ABS_MT_TRACKING_ID != -1` as `LV_INDEV_STATE_PRESSED`
+   (protocol B semantics). When `panel_touch_flush()` drained that packet and
+   armed `lv_indev_wait_release()`, the pointer stayed permanently `PRESSED`:
+   `indev_proc_press()` discarded every tick and the entire first touch until
+   lifting a real finger finally delivered an undeduped `BTN_TOUCH 0` (and
+   meanwhile stamped `disp->last_activity_time` on every frame). Stock
+   `hiby_player`'s `hgl_ts_read` latches press on `ABS_MT_POSITION_X/Y` and
+   clears only on `BTN_TOUCH 0`, which is why the stock firmware fails the same
+   way.
+
+Fixed at both ends:
+
+- **`tools/cst8xx_wake_patch.py`** (run automatically on
+  `module_driver/cst8xx_touch.ko` by `sonix_firmware_packer.sh`, and checked by
+  `verify_upt.sh --sonix-v1`) folds `if (point_num == 0) event->flag |= 1` into
+  the contact parse loop at `.text + 0x06d8..0x0738` by reusing the two redundant
+  byte reloads GCC emitted and the loop branch's empty delay slot. A zero-point
+  frame sends `flag` 0 -> 1 (`UP`) and 2 -> 3 (`NO_EVENT`), leaves genuine
+  `TOUCH_UP` frames (`flag = 1`) intact, clears the scan toggle and `touchs`,
+  emits no `ABS_MT_*` events, still releases `BTN_TOUCH` if one was held, and
+  coexists in either order with `cst8xx_multitouch_patch.py`.
+- **`src/system/device/touch_evdev.c`** replaces `lv_evdev` for the touch
+  pointer: frames packets at `SYN_REPORT`, takes `BTN_TOUCH` as authoritative on
+  protocol-A panels (waiting for a full `(x, y)` before opening a press so even
+  an unpatched driver's toggled-off scan 0 never flashes a stale coordinate),
+  resynchronises via `EVIOCGKEY` on open, `SYN_DROPPED` and
+  `panel_touch_flush()`, suppresses any finger still physically on the glass
+  across a flush until it lifts, and yields across press/release boundaries so a
+  tap shorter than one refresh period is kept intact.
+
+
+## Smart Mix on large libraries (issue #285)
+
+A 25,000-track library on firmware 1.6.1.1 (TempoTec V1, MP3/FLAC/WAV, complete
+tags) reports "No Smartmix data for this track" for every track while the
+ordinary scan and shuffle are fine. Its log has
+
+    geniusbuild: result 3, 4096 tracks, retained peak 1212416 bytes
+    library: Smart Mix build failed (3); library scan outcome is unchanged
+
+and the reporter confirmed the split: 100 tracks work, the full library does
+not. `result 3` is `GENIUSBUILD_LIMIT`, and 4096 was the builder's row cap; the
+1,212,416-byte peak in the same line is under a quarter of the 4 MiB budget it
+was measured against, so this was never out of memory and no workaround with
+smaller cards was needed. The cap was a design choice, and the three budgets
+behind it (a 4 MiB builder, a 4 MiB decoded snapshot and a 2 MiB BLOB) could
+not simply be multiplied: the old builder held a path and four tag strings per
+track, sorted the whole library twice, and assembled the entire graph in RAM,
+which is about 12 MiB of builder memory for 25,000 tracks before the blob.
+
+What changed, in `geniusbuild.c`:
+
+- **Two streaming walks of the index.** The first counts rows, measures the path
+  pool and interns each *distinct* artist, album and genre string; sorting those
+  distinct values gives the dense ids the old whole-library sort produced,
+  because they are the ranks of the same strings in the same UTF-8 byte order.
+  The second walk writes one path and one 24-byte record per track, with the tags
+  already reduced to their ranks. Tag text is therefore held once per distinct
+  value rather than once per track. Both walks report the revision they saw and
+  the build fails as `GENIUSBUILD_CHANGED` if the index moved between them.
+- **A streaming encoder.** The seven sections are rendered in 16 KiB pieces into
+  the staging BLOB, and the same renderer feeds the SHA-256 graph digest, so the
+  whole blob is never in RAM. Offsets, the generation string, `quick_check`, the
+  fsync and the atomic rename are unchanged.
+- **A bounded neighbour array.** The reader keeps a fixed amount per path (sorted
+  pointer, 40-byte metadata, adjacency range and one membership bit) plus the
+  path pool, so the edge array is what a mounted graph costs. The builder picks
+  the neighbours per track from that budget and from a 2 MiB edge budget: 32 per
+  track for small libraries, scaling down (never below 4) as the library grows.
+  25,000 tracks keep 10 each, 50,000 keep 5.
+- **Bounded ranking.** One pass per seed instead of eight, filling seven score
+  groups in path order, with the per-artist (2) and per-album (3) caps in small
+  fixed hash tables instead of a `memset` of the whole library per seed. A genre
+  larger than 4,096 tracks is sampled with a fixed stride rather than scanned
+  whole, so one enormous genre cannot turn the build into hours; genres at or
+  under that size are ranked exactly as before. For libraries that fit the old
+  cap the published database is **byte for byte identical** to the previous
+  builder's (checked with a 4,000-track fixture), so an existing graph is
+  recognised as current and a graph from the PC exporter still matches.
+- **The reader's per-request metadata became one bit per path.** It used to keep
+  a second 40-byte metadata array per mount; membership is now a bitmap of
+  `paths/8` bytes, which is where the room for the larger libraries comes from.
+  `GENIUSDB_MAX_SNAPSHOT_BYTES` rises from 4 to 12 MiB.
+- **A mix no longer repeats its seed.** Edges are not one-way: another track can
+  list the starting track as similar, the walker offered it as a candidate, and
+  after enough tracks the spacing rules let it in -- a 25,000-track graph put the
+  seed back at position 24 of a 30-track mix. `genius_mix_build()` now marks the
+  seed as used.
+
+New limits: 65,535 rows (up from 4,096), 6 MiB of path and tag text (up from
+1 MiB), 12 MiB of builder allocations, a 12 MiB decoded snapshot and a 2 MiB
+neighbour array; 4,096 bytes per field is unchanged. Reaching any of them still
+reports `GENIUSBUILD_LIMIT` (3), keeps the previous graph and leaves the scan
+outcome alone.
+
+Host numbers, from `make -C sonix-player/tests geniuslarge` (a synthetic index of
+`/music/<dir>/Artist <n> - Track <n>.flac`, 40 genres, one tag set per track):
+
+| library | build | retained peak | blob | decoded snapshot | neighbours each |
+|---|---|---|---|---|---|
+| 4,000 | 0.03 s | 0.3 MiB | 1.4 MiB | 1.5 MiB | 32 |
+| 25,000 | 0.18 s | 3.5 MiB | 4.3 MiB | 4.7 MiB | 10 |
+| 50,000 | 0.53 s | 6.4 MiB | 6.7 MiB | 7.5 MiB | 5 |
+| 20,000, one genre | 0.38 s | 2.9 MiB | 3.9 MiB | 4.3 MiB | 13 |
+
+Those are host seconds and host peaks; they are not V1 timings. The same suite
+builds each library, mounts the result through the real reader, and walks a
+30-track mix from the middle of it, and it checks the row cap, the text cap, the
+generation being reused for unchanged input and rebuilt for a changed tag.
+
+Not verified on hardware: how long the two walks and the ranking take on the V1,
+card write time for a 5-10 MiB staging file, and the player's memory headroom
+with a graph of that size mounted. Check with a 25,000-track card: the log should
+show `geniusbuild: published <n> tracks, ...` once per scan and no
+`Smart Mix build failed`, and a mix should start from any track.
 
 ## Bluetooth RX: a freeze, the phone's volume, aptX stutter, and the control centre over the receiver
 
@@ -3415,10 +3561,27 @@ here that no code in the player can observe. Both are rare, and both are
 answered by holding power for a moment, which is what the screen would have
 asked for anyway.
 
+The cable half of that decision is deliberately generous. `charger_attached()`
+-- shared by the boot and by the screen watching for an unplug -- does not ask
+for one `online` bit: the two VBUS nodes are the same PMIC the panel's rails go
+through, so their reading wobbles around a panel event, and with the charge
+limit holding the cell at its ceiling the charger does nothing at all, which is
+precisely when the answer matters most. So all of it is consulted: any
+non-battery supply reporting `online`, any non-battery supply holding a
+USB-sized voltage (about five volts; a battery is 4.35 V at best), or the
+battery itself in any state other than discharging or unknown -- "Full" or
+"Not charging" with a cable in is the charge limit doing its job. The marker is
+checked before any of it, so an ordinary boot pays one `access()` and no sysfs.
+A candidate charger boot asks the question a couple of times with a brief pause
+between, because the first read lands microseconds after the panel's rails open
+and close at the PMIC; and whichever way it goes, the log says what was decided
+and why -- the marker's path when it is what sent the boot to the library, the
+unlink's error when the marker could not be removed.
+
 ### The screen
 
 `chargescreen.c` runs before the services start, on purpose: it reads the gauge
-through `battery_read_now()`, the cable through `usb_vbus_present()`, and the
+through `battery_read_now()`, the cable through `charger_attached()`, and the
 power key off its own evdev node, so no input thread is running to answer a key
 it is using. A hold would otherwise open the power menu of a player that has not
 been built yet.
@@ -3431,12 +3594,55 @@ long press waits for, and the player starts. With the cable taken out while the
 screen is dark it switches the player off instead: a device that was off, was
 woken by a cable and no longer has one has nowhere to be.
 
+The screen belongs to the theme, with two exceptions: Dark and Light draw the
+black screen they always had, and the added palettes draw from the active one
+-- the background and the percentage and the outline take the palette's colours
+(the outline what the type wears, tinted like the rest when Dynamic tint is on),
+the state line the accent, the hold hint the palette's secondary text. The bar
+itself keeps the semantic ladder on Dark and Light, unchanged. The added
+palettes wear the accent there instead -- the bar's fill is the accent over a
+fingerprint-lighter accent -- above the two low rungs, which are amber and red
+on every palette, so a nearly flat battery reads as red behind any theme. The
+palette is resolved before the screen is
+built (`theme_resolve_boot_palette()`), which reads only the config: a Custom
+inherently needs the card, which is not mounted at this point in the boot, so
+the charging screen falls back to Dark for it and the pages pick the Custom
+up when `gui_init()` runs the full `theme_init()` a moment later. The first
+frame the backlight comes up over already carries the reading -- the gauge and
+the cable are read before the panel lights, not after.
+
 The panel is blanked and woken the way `power.c` does it, which on this board is
 not optional: the SLCD leaves its memory white on reset and loses a frame pushed
 before it is listening, so the backlight is held at zero across the unblank and
 the settle, and brought up over a frame that is already in the framebuffer. The
 code is short and repeats `power_screen_on()`'s order deliberately; the long note
 on that function is the reason for each step.
+
+The way out of the screen holds the same rule. On a hold, the last charge frame
+stays on the glass until the interface puts its own first frame there: the
+exit no longer deletes the screen's contents and flushes the empty result
+(which put the framebuffer pages in front of a lit backlight and read as a
+white screen while the player started -- the library, TLS and the caches all
+load before the main menu exists), and `power_init()` skips its own unconditional
+unblank when the charging screen left the panel up (`chargescreen_panel_lit()`,
+carried into `power_config_t.panel_up`) -- that second UNBLANK write is a panel
+reset, and a panel reset behind a lit backlight is white. The menu is loaded
+over the charging screen's page by the ordinary `lv_screen_load()` in
+`gui_init()`; the charge frame is what shows until that first frame is on the
+glass, and the charging screen's objects (a dozen, once per boot) are left in
+memory with it.
+
+The hold itself had a tail of its own, and it put the panel down at the exact
+moment the boot finished. The charging screen reads the power key from its own
+evdev node and goes away a moment before the player does; the user is still
+lifting their thumb, and that release is delivered to the input thread the
+player starts for the same node — which never saw the press. The thread read it
+as a short press and toggled the screen off. The panel is lit by the boot, the
+hold ends it, the screen is dark a heartbeat later, and the power key wakes
+it. The player's button thread now tracks whether it saw the matching press
+(`power_press_seen` in `system.c`); a release with no press is the tail of
+somebody else's gesture, and does nothing. It pre-dates the work above — the
+white screen only made the hold look like the whole story.
 
 Every line on the screen is given the panel's width and told to wrap. The three
 states are short in English and not in every language -- the Ukrainian for
@@ -3458,7 +3664,15 @@ glass, the fill within a pixel of the reading it was given and never past the
 box at 100%, `--` and an empty bar for a gauge that answered nothing (never
 `0%`), and the three state lines in each of the ten languages -- stepped through
 one reading at a time, because the screen only repaints a line that has
-changed.
+changed. The pass runs twice: once in Dark, checking the black screen is what
+it has always been, and once in Tokyo Night, checking the palette is picked up
+-- background, outline, percentage, state line and hint all redrawn from the
+active palette, the bar wearing the accent above the low rungs (amber and red
+kept, as on every palette). `make -C sonix-player/tests chargerattached` checks the cable probe
+against fake supplies in a temporary directory -- the `Full` / `Not charging`
+readings the 80% charge limit produces with the cable in, an `online` bit that
+reads `0` with a USB-sized voltage behind it, and the garbage each node is
+allowed to hold.
 
 ## The last five percent
 
@@ -4056,8 +4270,9 @@ are not evidence of what the V1 actually does.
 - `geniusbuild: result 3, 4096 tracks` is the existing intentional Smart Mix
   input limit, not proof of out-of-memory. Supporting this 26k-track library
   requires a separate bounded large-library design; this patch does not change
-  that limit. The logged Bluetooth underruns predate the separate coexistence
-  changes and still need on-device verification.
+  that limit. That design is now in "Smart Mix on large libraries" above. The
+  logged Bluetooth underruns predate the separate coexistence changes and still
+  need on-device verification.
 
 Host tests: `make -C sonix-player/tests usbhost readfile`, using private mocked
 sysfs, mount/claim and LUN fixtures, and real non-seekable procfs/pipe reads,
@@ -4693,3 +4908,506 @@ or the bound is reached, the device is left to bluez.
 
 Tests: `test_bluetooth` refuses the profile for a linked car and checks the
 retry spacing, the bound, and that a disconnect and reconnect asks again.
+
+## Screen timeout with the lock-screen screensaver (issue #286)
+
+LVGL counts a pointer that remains pressed as ongoing activity. On the
+screensaver lock screen, pressure against the player in a pocket could keep
+refreshing that pointer timestamp and prevent the configured screen-off timeout
+from ever expiring.
+
+While the screensaver is visible, the timeout now uses the explicit user
+activity clock instead of LVGL's repeated pointer timestamp. A real swipe still
+counts: its initial press refreshes that clock, as do physical keys, and waking
+by touch starts a fresh interval. The existing LVGL touch-idle behavior remains
+unchanged on the rest of the interface.
+
+`test_power_display` simulates a held pointer refreshing LVGL's timestamp and
+checks that it cannot hold the screensaver lit indefinitely, that a swipe
+restarts the idle window, and that ordinary pages still respect LVGL activity.
+
+## Subsonic downloads on the SD card
+
+**Streaming → Subsonic** could play a server's music but never keep it: with no
+Wi-Fi, the music was gone. A track, or the rest of the album it sits on, can now
+be saved to the card as an ordinary file and played from there afterwards.
+
+Long-pressing a track in a Subsonic list opens a three-item menu: save this
+track, save the rest of the page (which is the whole album on an album page, the
+whole directory on a folder page) and open the saved-music list. The same list
+is one tap from the arrow now in the corner of the Subsonic home page, and the
+settings page carries a paragraph explaining both. A track already on the card
+is drawn with a tick.
+
+What is saved is what would have been streamed, in the **Quality** in force:
+MP3 or Opus transcoded by the server, or the original file when Raw is chosen;
+Raw entries that are not FLAC/MP3/Opus are refused, exactly as for playback.
+Files land in `Music/Subsonic Downloads/<artist>/<album>/<artist> - <title>` —
+the `Music` folder the podcast and Qobuz downloaders already use — so the
+library, playlists and the queue treat them as local tracks, and one album
+folder holds one `cover.jpg`/`cover.png` with a hidden marker naming the album
+it belongs to, so two albums of the same name do not collide.
+
+`subsonicdl.c` follows the shape the Qobuz and podcast downloaders already use,
+because the constraints are the player's, not the service's: one detached
+low-priority worker with a 256 KiB stack (not the GUI thread, whose stack is
+shared with everything else), one job at a time, reads of 32 KiB through a
+bounded `.part` file that is renamed only once its length matches the server's
+`Content-Length`, a `.tags` sidecar for the title/artist/album the list shows,
+and no half-written track left by a cut connection, a cancellation or a card
+that went away mid-transfer. The card is re-checked on every read, `Wi-Fi` is
+kept awake for the duration through `wifi_in_use()`, and a cancel closes the
+socket from the GUI thread so a stalled read returns at once.
+
+The downloads page is a progress card (track, bar, percentage, Cancel) above
+the files already on the card, newest first; its rows play the local file and
+long-press to delete it. Deleting removes the `.tags` sidecar, and an album
+folder left holding only its cover and marker is removed, then the artist
+folder if that is empty too — nothing outside the download folder is ever
+deleted. A once-a-second timer repaints the numbers only while the page is the
+loaded screen, and it does no I/O; the page re-reads the card on load, when a
+download ends and after a delete.
+
+Files are permanent and nothing prunes them; storage is the user's budget, not
+the app's. Downloads are per quality: a track saved as MP3 256 is not treated as
+present at Opus 320, and re-downloading an album after adding a track fetches
+only the new one.
+
+Tests: `make subsonicdl` runs the worker against a real temporary card and a
+fake transport — FAT-forbidden characters and UTF-8-safe shortening, one album
+folder and one cover for four tracks, a truncated transfer leaving neither a
+file nor a `.part`, a cancelled transfer, and a delete that empties the album
+and artist folders but never anything outside them. `make subsonic-ui` now
+links the real downloads page and checks that the corner arrow opens it, that
+an empty card says so in a translated sentence, and that the page has no
+overlaps in the shipped languages.
+
+## Japanese text in MP3 tags showing as mojibake
+
+An MP3 whose artist and title are Japanese showed them as something like
+`© ä Þ Ý - é`, and filed the artist under `©`. FLAC files with the same names
+were fine, and so were Japanese folder names — so the defect was confined to
+text read out of MP3 tags, which is exactly where the two readers disagree
+about encodings.
+
+The cause is a byte the format does not honour. An ID3v2 text frame names its
+encoding in a byte of its own, and ID3v1 has no such byte at all; both are
+specified as Latin-1. A tagger on a Japanese Windows wrote Shift-JIS into that
+frame and left the byte at `0x00`, because on its own machine the text looked
+right. Read as Latin-1 the bytes become C1 and Latin-1 characters, the artist
+is filed under a punctuation mark, and the title cannot be searched for at all.
+EUC-JP, from a tagger on an older Unix, lands in the same place.
+
+`metadata.c` already knew two of the three cases: text that is really UTF-8 in
+a frame that claims Latin-1, and Windows-1251 Cyrillic written the same way
+(the machine of the person who wrote the tag, again). Japanese is the third,
+and it is the one that cannot be decided from a table: Shift-JIS, EUC-JP,
+Windows-1251 and Latin-1 all use bytes above `0x7F`, and a Japanese name, a
+Russian one and a French one look alike until the bytes are decoded.
+
+So the bytes are decoded, and the result is what decides. Shift-JIS is the one
+that can be recognised outright — its first byte is in `0x81..0x9F` for most
+of the character set, which Latin-1 never draws and Windows-1251 never uses —
+and then whichever of Shift-JIS and EUC-JP comes out as a text made of kana and
+kanji wins. Text that decodes cleanly but into Latin letters is left to
+Latin-1, so `Müller`, `Été` and `Motörhead` keep their accents and are not
+mistaken for Japanese; Cyrillic words written in Windows-1251 are still not
+kana, so Russian stays Russian.
+
+Both encodings address one character set, JIS X 0208: 94 rows of 94 cells.
+`tools/gen_jis_table.py` writes that grid once, as a UTF-8 string pool
+(`jisx0208.c`, 6878 characters in 27 KB) with one 16-bit offset per cell, so a
+reader needs a single lookup for either encoding instead of two tables. The
+generator takes the grid from Python's own EUC-JP codec and cross-checks the
+Shift-JIS arithmetic against the CP932 codec for every pair, with the six
+cells where the two standards disagree on the character named in the tool; a
+`--check` run fails if the checked-in table has drifted from the generator.
+
+The decoding itself moved out of `metadata.c` into `tagtext.c`, because it was
+already used from three places and the fourth — `id3chap.c`, which reads the
+chapter titles of an audiobook's MP3 — had a private copy that would otherwise
+have been left behind. That copy also read UTF-16 as its low bytes, so a
+chapter title above `U+00FF` came out as `?`; it now decodes UTF-16 properly
+and passes encoding-3 text through as the UTF-8 it is. Two smaller faults came
+out of the move: the Latin-1 fallback could write two bytes of a character into
+a buffer with room for only one, and the UTF-16 decoder did not consume a
+byte-order mark that the readers above it were expected to have stripped.
+
+ID3v1 (title, artist, album), ID3v2 frames in every metadata reader, WAV RIFF
+INFO, AIFF NAME/AUTH/ANNO, DSD DIAR/DITI and the audiobook chapter titles all
+read text through the one function, so a fix in one of them is a fix in all.
+Half-width katakana, which Shift-JIS writes as single bytes in `0xA1..0xDF` and
+which a rule that only looks for `0x81..0x9F` would miss, are decoded too.
+
+Nothing changes for text that was already right: UTF-8 in a Latin-1 frame,
+UTF-16 with a byte-order mark and without, Windows-1251, and Latin-1 accents
+all come out exactly as before, and FLAC/OGG tags are UTF-8 by definition and
+never take this path.
+
+Tests: `make -C sonix-player/tests tags` now covers ID3v2.3 and ID3v1 Japanese
+titles in Shift-JIS, the same name in EUC-JP, half-width katakana, ASCII mixed
+with Shift-JIS in one field, Shift-JIS and UTF-16 chapter titles read through
+`id3chap.c`, and the non-regressions — Latin-1 accents, UTF-8 in an encoding-0
+frame, Windows-1251 Cyrillic, and UTF-16 both byte orders. `python3
+tools/gen_jis_table.py --check` verifies the table against the generator, and
+`make -C sonix-player/tests sanitize` runs the whole suite under ASan and UBSan.
+The decoder was also fuzzed against 4 million exact-size output buffers, every
+one of which came back NUL-terminated with nothing written past it.
+
+## Roboto dropped from the image
+
+The 478 KB Roboto that Settings → Appearance → Font offered beside MiSans and
+Neon 80s is gone from both font trees — `sonix-player/assets/fonts` for the
+simulator and `sonix-packer/assets/V1/usr/resource/sonix/fonts` for the image —
+together with the `FONT-LICENSES.txt` beside them, which existed only to carry
+its SIL OFL notice. Nothing else used the file: the interface has always drawn
+from MiSans, and Roboto sat at the end of its own chain with MiSans behind it
+anyway, so a device that had chosen it now comes up on MiSans, the face that was
+drawing its letters it had no glyphs for.
+
+`roboto` is out of the family table in `fonts.c`, and a stored `[ui] font` of
+`roboto` — or the older `roboto_mono` the table used to translate — resolves to
+MiSans instead of logging a choice the build can no longer honour. Fonts from
+the card's `Fonts` folder are untouched, so anyone who wants Roboto back can
+drop a `.ttf` there and pick it like any other family.
+
+## The status bar over the lyrics (issue #372)
+
+Music → Display options has a status bar above the player, off by default and
+off for the reporter of this issue, so the artwork on the now-playing page ran
+to the top edge. Swiping left for the words brought the bar back: a 24 px band
+of clock, volume and battery across the top of a page that had asked for none,
+pushing the first lines down and putting the chevron under it.
+
+The words were being treated as a reason to keep the bar rather than as part of
+the same player. Three places in `player.c` OR-ed `lyrics_progress > 0` into the
+expression that hides it -- `lyrics_progress_apply()`, the sheet-open block in
+`apply_layout()` and `player_sheet_open()` -- so the bar appeared the moment the
+overlay slid in and went away again when it slid out, whatever the setting said.
+The chevron's inset followed the same term, lifting it to the bar's height over
+the words alone.
+
+The overlay now follows the same setting as the sleeve it covers: with the bar
+off the words run to the top edge exactly as the artwork does, with it on the
+bar stands above them as it does above the player, and the chevron keeps the
+inset `player_content_top()` gives it either way. Album Art Max still keeps the
+bar whatever the setting, on both pages, and the bar's backdrop and tint were
+already reading the setting alone, so nothing else moved.
+
+The device suite's player, lyrics, status bar, layout and settings pages all
+still pass, and `FEATURES.md` now says which of the two arrangements the words
+follow.
+
+## The web emulator build, and a missing include (issue #374)
+
+The TempoTec V1 web emulator stopped building the day after the DLNA casting
+controls landed: the `Compile sonix-player to WebAssembly` step failed on every
+branch, `main` included, while the cross-compiled `.v1.upt` went on passing.
+
+`dlna_cast.c` sets `SO_RCVTIMEO` and `SO_SNDTIMEO` on the socket a renderer
+fetches from, and both take a `struct timeval`. The file included
+`<sys/socket.h>` and `<sys/stat.h>`, and glibc pulls `<sys/time.h>` in
+transitively through those, so the host and target builds never asked the
+question. Emscripten's musl headers do not: `timeval` is a forward declaration
+there, and the build stopped at
+
+    dlna_cast.c:610:17: error: variable has incomplete type 'struct timeval'
+
+on both timeouts. `<sys/time.h>` is now included where it is used, which is all
+the file was assuming. The bundle compiles, packs and boots in Chrome again, and
+nothing changes on the device: the include was already reaching the compiler
+there.
+
+The cast feature itself needed no change, and the rest of the file compiles
+under emcc as it stands.
+
+## A held sleeve opens the queue (issue #379)
+
+The playback queue was two taps into the ellipsis menu, and the issue asks for
+the artwork itself to be the way in. The page already carries four gestures on
+that picture -- the sheet drag, the lyric swipe, Album Art Max's double tap and
+the tap that brings the overlay back -- so the new one had to be a gesture none
+of them use: a press held still for half a second.
+
+It is a 500 ms `lv_timer` of the player's own rather than `LV_EVENT_LONG_PRESSED`.
+That event needs the object it lands on to be the pressed one when it comes due,
+and the sleeve frame is deliberately not clickable: it is part of the panel the
+sheet is dragged by, so the press has to be watched on that panel and the sleeve
+asked separately, by rectangle, whether the finger was on the picture. `PRESSING`
+drops the hold once the finger moves 12 px or the panel hands the gesture to a
+scroll or to the sheet drag, so a swipe is never mistaken for one. The release
+cancels an unfired hold, `PRESS_LOST` and `INDEV_RESET` do the same for a press
+that never reports its end -- the screen going dark under the finger, the words
+coming up over it -- and a fired hold swallows the rest of the gesture with
+`lv_indev_wait_release()`, so the lift cannot land as a tap on a queue row.
+
+The gesture asks the question the menu's **Queue** row already asks before it
+opens anything: not in a book, not while the phone holds the queue over DLNA,
+and not on a queue of one. Album Art Max, Studio and Poster are each answered by
+the picture they actually draw -- Studio's square, Poster's panel clipped at the
+deck, Album Art Max left alone because it double-taps the same picture -- and
+the words, the scrub bar and the open sheet all keep their presses.
+
+`tests/ui/test_sleeve_hold.c` compiles the real `player.c` and drives LVGL's own
+pointer and timer dispatch rather than hand-sent events: the hold firing, the
+slop dropping a wandering finger, each of the guards holding, and the release
+after a fired hold leaving the row under it alone. `FEATURES.md` and the tests
+README describe the gesture.
+
+### The player came back over the queue
+
+On the device the hold did two things at once: the queue opened, and the player
+slid back over it, so the queue was only visible for an instant. Both came from
+the finger still being down when the hold fired, through two different routes.
+
+The player's panel is watched by the swipe that puts the sheet away, and that
+handler had been following the same press from the start. `trackmenu_open_queue()`
+takes the sheet down itself, and the press then ended -- so the swipe handler saw
+the end of a press it was still tracking and took it for a completed swipe,
+which is exactly the gesture that closes the player and puts it back. And the
+hold's own `lv_indev_wait_release()`, which exists to stop the lift landing on a
+queue row, was called through `lv_indev_active()`: a timer callback runs outside
+LVGL's input processing, where that is NULL, so the call never happened at all.
+The flag was there; the guard it was meant to set was not.
+
+The device the finger went down on is now remembered at press time and told to
+wait for a release when the hold fires, and the swipe handler stands down for
+that one press: `sheet_leaving_for_queue` makes it drop the end of the gesture
+rather than read it as a swipe, and it clears the flag itself, since an end of
+press is what it was waiting for.
+
+`tests/ui/test_sleeve_hold.c` now attaches the real `player_sheet_attach_drag()`
+alongside the hold, so the two share a press the way they do on the device, and
+every hold it fires asserts that the sheet is still down afterwards.
+
+## The notes page's create key
+
+On the V1, the new-note dialog's keyboard gave its accent key the word
+"create", and the shared 44 px the bottom row draws for "ok". At the panel's
+text size the word is about 53 px wide, so it hung out of the key on both
+sides.
+
+The width cannot be a constant that fits: the word is drawn at whatever
+Settings → Appearance → Text size maps 26 to, so a key that clears it at
+normal does not at large, and one that clears large is needlessly wide at
+small.
+
+`keyboard_fit_accept_text()` measures the word in the font the key is drawn
+in and gives the accept key that and 6 px of air either side, on both the
+QWERTY and the T9 panel. The space and delete keys beside it grow to fill the
+row, so they give up the difference and nothing else moves; a key is never
+made narrower than the shared width, so icon keys and the pages whose word is
+"ok" are untouched. The notes dialog calls it each time it opens, so the
+measurement follows the text size in force then.
+
+`tests/ui/test_tools_pages.c` checks that the key is wider than its word on
+both panels, and that the whole dialog stays inside the 240×320 panel.
+
+## ReplayGain true peak tags
+
+ReplayGain was read from the tags and applied, but the only peak it knew was
+the sample peak, and the sample peak is not the number that decides whether a
+corrected track clips. A recording can have every sample below full scale and
+still reconstruct to an inter-sample overshoot above it -- the overshoot is
+what folds over in the converter. Taggers that measure it write
+`REPLAYGAIN_TRACK_TRUE_PEAK` / `REPLAYGAIN_ALBUM_TRUE_PEAK`, and the player
+dropped them: `replaygain_field()` had no case for either, so the correction
+was held clear of the sample peak alone.
+
+`metadata.c` now reads both, plus a bare `REPLAYGAIN_TRUE_PEAK` (read as the
+track's, the way a bare sample peak would be), in Vorbis comments, ID3v2 TXXX,
+MP4 freeform atoms and APEv2 -- the last through the item whitelist in
+`apedec.c`, which is why a .ape or .wv tagged with a true peak read as if it
+had none. `song_metadata_t` carries them beside the sample peaks, and
+`fill_missing()` carries them across from a secondary tag.
+
+`peak_effective()` in `replaygain.c` picks the figure the correction has to
+stay clear of: the true peak when there is one, the sample peak otherwise,
+and the larger of the two when a file contradicts itself. `compute_gain()`
+takes it for both the track and the album pair, so album mode is protected by
+the album true peak. `replaygain_effective_peak()` exposes the same choice to
+the details screen, which already printed a peak and now prints the one the
+gain was actually held back from.
+
+`tests/test_tags.c` builds FLAC and APEv2 fixtures carrying the tags and
+checks they arrive; `tests/test_crossfade.c` checks that a +6 dB correction
+against a 0.5 sample peak and a 1.1 true peak lands at 1/1.1, that a true
+peak below the sample peak does not loosen the limit, and that album mode
+uses the album pair.
+
+## Five seconds on a card that can freeze the interface
+
+A cheap, worn or fake-capacity microSD card can still enumerate, show a plausible
+size and hold a music library while taking hundreds of milliseconds to answer
+one 4K read. That is the same pause a user sees as a mysterious UI freeze, and
+it arrives before the filesystem reports any corruption. The V1 has no SMART
+interface to ask: SD controllers remap failing flash privately. What it can do
+is sample reads from the raw block device and show the latency and errors.
+
+The new **Settings → System → SD card health** page deliberately never reads a
+block on the LVGL thread. `sdhealthpage.c` starts a detached `SCHED_IDLE`
+worker, and the worker calls `sdbench.c`; a 100 ms page timer copies only a
+mutex-protected result structure. Progress, measured rates and the verdict are
+painted on the UI thread. Each run owns a small heap state with its own cancel
+flag and generation, so a new test cannot clear a hung worker's cancellation or
+let it publish a stale result. A stalled kernel `pread()` cannot be interrupted
+from userspace, so after five seconds plus a ten-second grace the timer
+invalidates that worker's generation, reports **Card stopped answering** and
+discards any result that eventually returns; the worker frees its own state at
+that point. USB handover or card removal flips the worker's cancel flag between
+individual reads; starting while USB owns the block device is refused before
+the thread exists.
+
+`sdbench.c` opens `storage_sd_device()` read-only and writes nothing. It proves
+`O_DIRECT` with an aligned 4K read before using it, then falls back to buffered
+reads with `POSIX_FADV_RANDOM` and `POSIX_FADV_DONTNEED` so a second pass cannot
+become a RAM benchmark. Five untimed probes near 0%, 12%, 50%, 87% and the last
+block look for read errors, long stalls and identical non-uniform content at
+distant offsets, a fake-capacity hint rather than proof. The timed five seconds
+is an explicit half-and-half decision: 2.5 s walking consecutive blocks and
+2.5 s walking a fixed, coprime-stride pseudo-random sequence over distinct
+blocks. It reports decimal MB/s, random IOPS, worst latency, counts, and the
+byte offsets of the first error, stall and repeated probe.
+
+The comparison values are **diagnostic references, not a pass/fail
+certification**. The 10 MB/s figure is a minimum sequential *write* rate for
+Class 10/U1/V10, and A1's 1500 random-read IOPS belongs to an application
+class that also specifies writes; this read-only test cannot certify either.
+A quarter-second (250 ms) slow-read cutoff is simply an operationally visible
+stall. The page therefore says "Looks healthy" for a sample, never "card
+certified", and shows every measured number alongside the verdict. Read errors
+outrank repeated probe content, which outrank stalls, which outrank the rate
+references. The guide spells out that a five-second sample is not a full
+surface scan, a write verification or a remaining-life measurement, and points
+to F3/H2testw off-player for a suspected fake.
+
+Forty-two `sd_health_*` strings were added to all eleven shipped INIs. Raising
+`lang.c`'s `MAX_ENTRIES` from 2048 to 2304 was necessary because `table_add()`
+stops silently at the cap: Italiano already carried extra legacy keys, and the
+new page would otherwise have shown bare tags at the end of the file. The
+`sdhealth-keys` check derives its key list from the page sources, so a new
+literal cannot ship without all eleven translations. `sdbench`, `sdhealth-ui`
+and that key check are grouped under `make -C sonix-player/tests sdhealth`; the
+UI test holds a worker back to exercise cancel, USB/card removal and stale
+results, and the engine is included in `sanitize`. The UI target is also part
+of the aggregate `ui` suite.
+
+## Korean bold dropped from the image
+
+The 2.5 MB `korean-bold.otf` is gone from both font trees —
+`sonix-player/assets/fonts` for the simulator and
+`sonix-packer/assets/V1/usr/resource/sonix/fonts` for the image — and about
+1.03 MB with it: 2,556,404 bytes raw, 1,032,598 once the rootfs is built, since
+the eleven thousand Hangul syllables a Korean face has to carry compress to
+about two fifths of that and no further. That is 2.2 % of the 45 MiB image, or
+some forty-six releases of growth at the rate the firmware has been gaining.
+The regular `korean.otf` stays.
+
+Nothing needed changing for it. `fonts.c` has always described the script
+faces' bold files as optional — "the regular one stands in at the bold sizes
+when it is not there" — and builds the chain that way: the bold file is opened
+for a bold size when it is found, and the regular one answers at that size when
+it is not. `bold.otf`, `thai-bold.otf` and `arabic-bold.otf` have all been
+optional on the same rule. The row for Korean in `scripts[]` therefore keeps
+naming both files: with no bold file to find, the fallback is the path taken,
+and a tree that gains one back gets it used again without a change here.
+
+No letter is lost, which is what makes this one safe where deleting the regular
+file would not be. The two cmaps were compared before the file went: 11,288
+entries each, no codepoint in the bold one that the regular lacks, none in the
+regular one that the bold lacks. The regular face keeps every Hangul syllable,
+the jamo, the half-width forms and the Japanese marks MiSans does not carry
+(the middle dot, the wave dash, the low double prime), which matter in a
+non-Japanese interface because Rodin sits behind a filter that only answers
+them in Japanese.
+
+What changes is weight, at the five bold sizes only, and only for text that can
+hold Hangul: an album name on the back of the Coverflow record, a grid tile
+label, a settings roller's selected line. Hangul in those renders in the
+regular weight beside bold Latin. The prominent cases are unaffected — the
+large A–Z hint letter is never Hangul, because the index buckets are `#`, `A`
+to `Z` and an ellipsis, so a Korean artist sorts under `#`; and most of the
+36 and 64 px faces carry percentages, login codes, calculator keys and the
+Gearboy's button letters, which are ASCII.
+
+Deleting the file rather than only dropping it from the table is deliberate:
+the tree is now a firmware without bold Hangul, and a table that still promised
+the file would be the only place saying otherwise.
+
+## Optional low-latency USB DAC mode (issue #505)
+
+The USB DAC input is read from `/dev/uac_sa` in ten-millisecond packets, then
+written straight to the same ALSA external-output path as other received audio.
+The default DAC profile requested an 80 ms output buffer; `audio.c` starts the
+PCM only after that buffer fills, so the output queue is a substantial part of
+the host-to-DAC delay. The ordinary music-player buffer is much deeper, but it
+is not used by this path.
+
+The DAC page now has a saved **Low latency** switch (`[usb] dac_low_latency`),
+off by default. It asks ALSA for a 20 ms buffer (with the existing full-buffer
+start threshold), and the USB audio worker requests the same modest `SCHED_RR`
+priority as local playback while the option is on. Toggling it during a stream
+reopens the output PCM on the next input packet. EQ, PEQ and MSEB remain enabled
+as configured; this change does not trade away sound processing.
+
+A driver that refuses the smaller request is retried with the standard 80 ms
+buffer rather than losing the stream. The DAC page identifies that fallback,
+and the logs report both the requested USB-DAC buffer and the buffer/period
+ALSA actually negotiated. The existing `[usb] dac_output_ms` setting remains an
+explicit override, clamped to 20–500 ms.
+
+`make -C sonix-player/tests usbdac-latency` checks the default-off behavior,
+persistence across a simulated restart, buffer selection and the manual
+override bounds; it also checks both new strings in all eleven language files.
+`usbdac-eq` still checks that PCM effects are retained and DSD remains
+untouched.
+
+**Hardware validation pending.** No physical V1 was available here to measure
+host-to-ear latency or check for glitches at 20 ms. The 20 ms value is an ALSA
+request, not a guarantee of total system latency: the USB gadget, host and codec
+can add more. Please compare the normal and low-latency profiles on the V1 at
+48 kHz and a higher sample rate, and report whether audio clicks or the player
+stutters. If low latency falls back, the DAC page says so and the log contains
+`usbdac: ... output buffer ...` plus the actual ALSA buffer/period line.
+
+## Low-latency USB DAC mode froze the player on a real V1 (issue #545)
+
+The hardware validation above came back, and it was not a click. With DAC mode
+and the Low latency switch both on before plugging into a computer, the player
+produced no sound, the interface froze, and the computer's music stopped; the
+log from the next boot showed the previous run had gone down right after
+`thread: usbdac runs at RT priority`. With Low latency off, DAC mode worked.
+
+The cause was the 20 ms buffer, not the scheduling. `audio.c` divides whatever
+buffer an external source asks for into four periods (`buffer_time / 4` in
+`open_pcm_device_now()`), so the 20 ms request became four 5 ms periods -- about
+240 frames at 48 kHz. That is far below any period this board is known to run:
+the standard DAC profile uses 80 ms / four 20 ms periods, and every other
+external source on the device stays at or above ~350-frame periods (tapepads
+32 ms, gearboy and flappy 46 ms). The AIC accepted the tiny period through
+`snd_pcm_hw_params_set_period_time_near()` but could not sustain it once the
+host streamed, so the output stalled. The USB-DAC worker then blocked forever in
+`snd_pcm_writei()` while holding `external_lock` -- which is why the interface
+froze (it waits on that lock) and the gadget stopped being drained (the host's
+music stopped), rather than the underrun click the original note predicted.
+
+The fix raises the profile's floor from 20 ms to 46 ms (`OUTPUT_MS_MIN`, which
+`OUTPUT_MS_LOW_LATENCY` mirrors). 46 ms keeps four ~11.5 ms periods -- at least
+~368 frames even at the gadget's lowest advertised rate of 32 kHz -- matching
+the gearboy/flappy buffer already proven on this hardware, while still cutting
+the standard 80 ms delay nearly in half. The manual `[usb] dac_output_ms`
+override is clamped to the same floor, so a saved 20 ms value can no longer
+reproduce the freeze. The real-time scheduling is unchanged: it matches local
+playback and was not the cause.
+
+`make -C sonix-player/tests usbdac-latency` now also asserts the floor: the
+low-latency buffer and the override floor must each keep a four-period split at
+or above ~350 frames at 32 kHz, and the profile must stay below the standard
+buffer. The old 20 ms value fails that guard (160 frames); 46 ms passes it
+(368 frames).
+
+**Still to measure on hardware.** 46 ms is chosen from the periods the device is
+already known to run, not from a fresh host-to-ear measurement. Please confirm
+on a V1 that Low latency now plays without freezing at 48 kHz and a higher rate,
+and report the audible delay versus the standard profile so the floor can be
+tightened further if the hardware allows it.

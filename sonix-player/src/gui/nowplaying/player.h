@@ -28,6 +28,9 @@ void player_refresh_artist(void);
 // brings their page in when it is the file playing.
 void player_lyrics_reload(const char *path);
 
+// Dismiss the lyrics overlay, if open; true when the back press was consumed.
+bool player_lyrics_back(void);
+
 // The "4/12" under the progress bar: the place in the queue as the screen shows
 // it (the deal's order under shuffle) and the length. False, with both zero,
 // where the screen shows nothing -- one track, a book, DLNA, a stream.
@@ -116,6 +119,10 @@ bool player_status_bar_get(void);
 void player_status_bar_set(bool enabled);
 bool player_status_color_get(void);
 void player_status_color_set(bool enabled);
+
+// Whether Album Art Max shows its blurred artwork behind the uncovered bands.
+bool player_aam_blur_get(void);
+void player_aam_blur_set(bool enabled);
 
 // Whether the play/pause glyph and the played part of the progress bar take
 // the playing sleeve's main colour instead of the theme's accent, in every

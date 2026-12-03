@@ -8,6 +8,7 @@
 
 #include "src/gui/shell/confirm.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/nowplaying/player.h"
@@ -724,8 +725,8 @@ static void list_unloaded_cb(lv_event_t *e) {
 	}
 }
 
-// One list row: name on top, detail below, and -- where applicable -- the
-// ellipsis menu on the right.
+// One list row: name on top, detail below. Long-pressing the row opens the
+// per-row menu where applicable.
 //
 // The two labels form a flex column with a declared gap, each exactly one line
 // high: that is what makes the ellipsis the only possible outcome for text that
@@ -748,7 +749,7 @@ static lv_obj_t *make_row(const char *name, const char *detail, const char *cove
 	// and a button keeps the press to itself: without this neither drag works
 	// on these lists.
 	lv_obj_set_event_bubble(row, true);
-	lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+	lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)index);
 
 	// The cover, where there is a URL for one. It starts as the grey note and
 	// becomes the real image once the thread has downloaded it: the list is
@@ -801,21 +802,9 @@ static lv_obj_t *make_row(const char *name, const char *detail, const char *cove
 		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
 	}
 
-	// The ellipsis button, where the list has something to offer per entry.
+	// Long-press opens the per-row menu, where the list has something to offer per entry.
 	if (row_menu_kind(result_kind) != ROW_MENU_NONE) {
-		lv_obj_t *menu_btn = lv_btn_create(row);
-		lv_obj_set_size(menu_btn, 44, 44);
-		lv_obj_set_style_bg_opa(menu_btn, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_border_width(menu_btn, 0, 0);
-		lv_obj_set_style_shadow_width(menu_btn, 0, 0);
-		lv_obj_set_style_pad_all(menu_btn, 0, 0);
-		lv_obj_add_event_cb(menu_btn, row_menu_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
-
-		lv_obj_t *dots = lv_image_create(menu_btn);
-		lv_image_set_src(dots, &icon_ellipsis_vertical);
-		lv_obj_add_style(dots, &theme_style_icon, 0);
-		lv_obj_set_style_image_recolor_opa(dots, LV_OPA_COVER, 0);
-		lv_obj_center(dots);
+		lv_obj_add_event_cb(row, row_menu_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)index);
 	}
 
 	return row;
@@ -1867,20 +1856,48 @@ static lv_obj_t *search_field;
 static lv_obj_t *search_clear_btn; // the x that empties the field
 static keyboard_t *search_keyboard;
 static int search_kind_index; // 0 tracks, 1 albums, 2 artists
-static lv_obj_t *search_pills[3];
+// What is searched for, as three round glyph buttons. They were three 140-px
+// pills stepping 150 px, which put the third one at x=306 on a 240-px panel:
+// the row had to be dragged sideways to reach "Artists", and the pills sat at
+// y=top+78, under the keyboard tray. A glyph needs no width of its own, so all
+// three fit, in every language, and the row keeps clear of the keys.
+#define SEARCH_KIND_COUNT 3
+static lv_obj_t *search_kind_btns[SEARCH_KIND_COUNT];
+static const lv_image_dsc_t *const SEARCH_KIND_GLYPHS[SEARCH_KIND_COUNT] = {&icon_music2, &icon_album,
+																			 &icon_artist};
+// The words the glyphs stand for, so that anything which has to name one of
+// them -- a test, a translation check -- can: the same tags the local library
+// search uses for its row glyphs, so a track, an album and an artist look the
+// same in both places.
+static const char *const SEARCH_KIND_LABELS[SEARCH_KIND_COUNT] = {"search_tracks_2", "albums", "artists"};
 
-static void paint_search_pills(void) {
-	for (int i = 0; i < 3; i++) {
+static void paint_search_kinds(void) {
+	for (int i = 0; i < SEARCH_KIND_COUNT; i++) {
+		if (!search_kind_btns[i]) {
+			return;
+		}
 		bool on = i == search_kind_index;
-		lv_obj_set_style_bg_color(search_pills[i], on ? theme()->accent : theme()->surface_pressed, 0);
-		lv_obj_set_style_text_color(lv_obj_get_child(search_pills[i], 0), on ? theme_on_accent() : theme()->text_primary,
-									0);
+		lv_obj_set_style_bg_color(search_kind_btns[i], on ? theme()->accent : theme()->surface_pressed, 0);
+		lv_obj_t *icon = lv_obj_get_child(search_kind_btns[i], 0);
+		if (icon) {
+			// Recoloured rather than merely tinted: the icon style paints them
+			// in the text colour, and on the accent the glyph has to be the
+			// colour that accent carries its text in (white, or black on a
+			// white accent). The unselected three stay legible on the dim
+			// circle without competing with the chosen one.
+			lv_obj_set_style_image_recolor(icon, on ? theme_on_accent() : theme()->text_primary, 0);
+			lv_obj_set_style_image_opa(icon, on ? LV_OPA_COVER : LV_OPA_70, 0);
+		}
 	}
 }
 
-static void search_pill_cb(lv_event_t *e) {
-	search_kind_index = (int)(intptr_t)lv_event_get_user_data(e);
-	paint_search_pills();
+static void search_kind_cb(lv_event_t *e) {
+	int kind = (int)(intptr_t)lv_event_get_user_data(e);
+	if (kind == search_kind_index) {
+		return;
+	}
+	search_kind_index = kind;
+	paint_search_kinds();
 }
 
 // The x shows only when there is something to clear.
@@ -1941,26 +1958,36 @@ static void build_search_page(gui_config_t *cfg) {
 	settingsrow_title(search_screen, cfg, "qobuz_search_qobuz");
 	int top = settingsrow_content_top(cfg);
 
+	// On the V1 the field is one line of text high, as on Tidal's search: the
+	// 62 px it was drawn for belonged to a 480 px panel, and the eleven pixels
+	// it gives back here are what the kind buttons need to sit between it and
+	// the keyboard instead of under it.
+	const bool compact = cfg->screen_width < 320;
+	const int field_h = compact ? 44 : 62;
+
 	search_field = lv_textarea_create(search_screen);
 	lv_textarea_set_one_line(search_field, true);
 	lv_textarea_set_placeholder_text(search_field, tr("artist_album_or_track"));
-	lv_obj_set_size(search_field, cfg->screen_width - 2 * cfg->padding, 62);
+	lv_obj_set_size(search_field, cfg->screen_width - 2 * cfg->padding, field_h);
 	lv_obj_set_scrollbar_mode(search_field, LV_SCROLLBAR_MODE_OFF);
 	lv_obj_align(search_field, LV_ALIGN_TOP_LEFT, cfg->padding, top);
 	lv_obj_add_style(search_field, &theme_style_card, 0);
-	lv_obj_set_style_radius(search_field, 12, 0);
+	lv_obj_set_style_radius(search_field, compact ? 10 : 12, 0);
 	lv_obj_set_style_border_width(search_field, 0, 0);
 	lv_obj_set_style_shadow_width(search_field, 0, 0);
-	lv_obj_set_style_pad_all(search_field, 14, 0);
-	lv_obj_set_style_text_font(search_field, &font_ui_24, 0);
+	lv_obj_set_style_pad_all(search_field, compact ? 8 : 14, 0);
+	lv_obj_set_style_text_font(search_field, compact ? &font_ui_18 : &font_ui_24, 0);
 	keyboard_style_caret(search_field);
 	lv_obj_add_event_cb(search_field, search_field_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
 	// The x on the right edge of the field, as in the local search: clears the
 	// query with one tap. Hidden while the field is empty.
+	const int clear_side = compact ? 40 : 56;
+
 	search_clear_btn = lv_btn_create(search_screen);
-	lv_obj_set_size(search_clear_btn, 56, 56);
-	lv_obj_align(search_clear_btn, LV_ALIGN_TOP_RIGHT, -cfg->padding - 4, top + (62 - 56) / 2);
+	lv_obj_set_size(search_clear_btn, clear_side, clear_side);
+	lv_obj_align(search_clear_btn, LV_ALIGN_TOP_RIGHT, -cfg->padding - (compact ? 0 : 4),
+				 top + (field_h - clear_side) / 2);
 	lv_obj_set_style_bg_opa(search_clear_btn, LV_OPA_TRANSP, 0);
 	lv_obj_set_style_shadow_width(search_clear_btn, 0, 0);
 	lv_obj_set_style_border_width(search_clear_btn, 0, 0);
@@ -1975,30 +2002,48 @@ static void build_search_page(gui_config_t *cfg) {
 	lv_obj_center(search_clear_icon);
 
 	// Room for it, so a long query does not run underneath.
-	lv_obj_set_style_pad_right(search_field, 60, 0);
+	lv_obj_set_style_pad_right(search_field, compact ? 42 : 60, 0);
 
-	static const char *const KINDS[] = {"tracks_2", "albums", "artists"};
-	for (int i = 0; i < 3; i++) {
-		lv_obj_t *pill = lv_btn_create(search_screen);
-		lv_obj_set_size(pill, 140, 52);
-		lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
-		lv_obj_set_style_shadow_width(pill, 0, 0);
-		lv_obj_set_style_border_width(pill, 0, 0);
-		lv_obj_align(pill, LV_ALIGN_TOP_LEFT, cfg->padding + i * 150, top + 78);
-		lv_obj_add_event_cb(pill, search_pill_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+	// The three kinds, as round glyph buttons across the row between the field
+	// and the keys.
+	//
+	// The row is centred and sized from the panel rather than from a pair of
+	// pixel constants, so nothing is ever cut off at the right edge. The
+	// selected one is filled with the accent -- a colour cue, and not the only
+	// one: each button carries the word it stands for as its own data, so
+	// anything that has to name it can.
+	const int kind_btn = compact ? 44 : 52;
+	const int kind_gap = compact ? 12 : 24;
+	const int kinds_w = SEARCH_KIND_COUNT * kind_btn + (SEARCH_KIND_COUNT - 1) * kind_gap;
+	const int kinds_x = (cfg->screen_width - kinds_w) / 2;
+	const int kinds_y = top + field_h + (compact ? 8 : 12);
+	for (int i = 0; i < SEARCH_KIND_COUNT; i++) {
+		lv_obj_t *btn = lv_btn_create(search_screen);
+		lv_obj_set_size(btn, kind_btn, kind_btn);
+		lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+		lv_obj_set_style_shadow_width(btn, 0, 0);
+		lv_obj_set_style_border_width(btn, 0, 0);
+		lv_obj_set_style_pad_all(btn, 0, 0);
+		lv_obj_align(btn, LV_ALIGN_TOP_LEFT, kinds_x + i * (kind_btn + kind_gap), kinds_y);
+		lv_obj_add_event_cb(btn, search_kind_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
-		lv_obj_t *label = lv_label_create(pill);
-		lv_label_set_text(label, tr(KINDS[i]));
-		lv_obj_set_style_text_font(label, &font_ui_20, 0);
-		lv_obj_center(label);
-		search_pills[i] = pill;
+		lv_obj_t *icon = lv_image_create(btn);
+		lv_image_set_src(icon, SEARCH_KIND_GLYPHS[i]);
+		lv_obj_add_style(icon, &theme_style_icon, 0);
+		lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+		lv_obj_center(icon);
+		// The glyph is the whole of what is drawn, so the word it stands for
+		// is carried as the button's own data: nothing has to read it on the
+		// panel, but a page that has to name what is on it can.
+		lv_obj_set_user_data(btn, (void *)SEARCH_KIND_LABELS[i]);
+		search_kind_btns[i] = btn;
 	}
-	paint_search_pills();
+	paint_search_kinds();
 
-	search_keyboard = keyboard_create(search_screen, cfg->screen_width, cfg->screen_width < 320 ? 144 : 316, search_field, NULL, "ok",
+	search_keyboard = keyboard_create(search_screen, cfg->screen_width, compact ? 144 : 316, search_field, NULL, "ok",
 									  search_accept_cb, NULL);
 	switcher_attach_back_gesture(search_screen);
-	theme_register_refresh(paint_search_pills);
+	theme_register_refresh(paint_search_kinds);
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,8 +2180,22 @@ static void open_login_cb(lv_event_t *e) {
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *home_container;
+static lv_obj_t *home_grid;
 static lv_obj_t *settings_btn;
 static lv_obj_t *search_btn;
+
+// Qobuz's four destinations are the whole page, so they are drawn as the same
+// two-by-two card grid the SoundCloud, Radio and Subsonic pages use: two square
+// tiles to a row, sized from the space under the heading, and never a fifth row
+// to scroll to. Search, the settings and the downloads stay corner buttons.
+//
+// The pictures come from tools/tile_art.py, the recipe every one of those card
+// pages uses. The flat themes -- the ones that draw function glyphs instead of
+// illustrations -- put the glyph itself on the card, tinted with the theme's
+// colour, as those pages do.
+#define QOBUZ_HOME_TILES 4
+#define QOBUZ_TILE_ART_PX 48
+#define QOBUZ_TILE_GLYPH_PX 40
 
 static const int QUALITY_VALUES[4] = {QOBUZ_FORMAT_MP3, QOBUZ_FORMAT_CD, QOBUZ_FORMAT_HIRES96,
 									  QOBUZ_FORMAT_HIRES192};
@@ -2267,10 +2326,59 @@ static void build_settings_page(gui_config_t *cfg) {
 	switcher_attach_back_gesture(qsettings_screen);
 }
 
-static void simple_job_cb(lv_event_t *e) {
+// One of the home cards asked for a list. The grid has already dropped a tap
+// that was really a swipe, so the actions below need no event of their own.
+static void run_simple_job(job_kind_t kind) {
 	job_t job = {0};
-	job.kind = (job_kind_t)(intptr_t)lv_event_get_user_data(e);
+	job.kind = kind;
 	run(&job, "loading");
+}
+
+static void home_favourite_tracks_action(void) { run_simple_job(JOB_FAV_TRACKS); }
+static void home_favourite_albums_action(void) { run_simple_job(JOB_FAV_ALBUMS); }
+static void home_playlists_action(void) { run_simple_job(JOB_USER_PLAYLISTS); }
+static void home_genres_action(void) { run_simple_job(JOB_GENRES); }
+
+// The cards are twice a menu row's height and they are the whole page, so the
+// picture is drawn large and centred with the caption underneath in every
+// theme -- including the flat ones, whose menu rows would put the glyph beside
+// the text. Dark and Light show the illustrations at the size the generator
+// emits them; the flat themes show the glyph in their own accent.
+static void home_style_tiles(void) {
+	if (!home_grid) {
+		return;
+	}
+	static const lv_image_dsc_t *const art[QOBUZ_HOME_TILES] = {
+		&icon_menu_qobuz_favourites,
+		&icon_menu_qobuz_albums,
+		&icon_menu_qobuz_playlists,
+		&icon_menu_qobuz_genres,
+	};
+	static const lv_image_dsc_t *const glyphs[QOBUZ_HOME_TILES] = {
+		&icon_qobuz_favourites_glyph,
+		&icon_qobuz_albums_glyph,
+		&icon_qobuz_playlists_glyph,
+		&icon_qobuz_genres_glyph,
+	};
+	// The tones match the illustrations' own hues, so the flat themes keep the
+	// colour coding the cards have in Dark and Light.
+	static const theme_semantic_t tones[QOBUZ_HOME_TILES] = {
+		THEME_SEMANTIC_PURPLE,
+		THEME_SEMANTIC_BLUE,
+		THEME_SEMANTIC_CYAN,
+		THEME_SEMANTIC_GREEN,
+	};
+	bool glyph = theme_uses_function_glyphs();
+	for (int i = 0; i < QOBUZ_HOME_TILES; i++) {
+		// Both pictures are rendered at exactly the size they are drawn at, so
+		// a card shows its own pixels and never a resampled copy of them.
+		gridpage_set_tile_icon_style(home_grid, i, glyph ? glyphs[i] : art[i],
+									 glyph ? QOBUZ_TILE_GLYPH_PX : QOBUZ_TILE_ART_PX, glyph,
+									 theme_semantic_color(tones[i]), false);
+		// Picture above, caption underneath, in every theme. Re-applying the
+		// layout also measures the caption against the picture's new width.
+		gridpage_set_tile_orientation(home_grid, i, false);
+	}
 }
 
 // The "Wi-Fi settings" row of the no-network notice, as on the transfer page:
@@ -2295,20 +2403,23 @@ static bool wifi_is_connected(void) {
 #endif
 }
 
+// The page has one of four states, and only the last of them has anything a
+// card can lead to. The tiles take the panel in that state and the container
+// -- two rows at most -- takes it in the other three, so the page is never a
+// grid of dead cards above a sentence saying what is missing.
 static void rebuild_home(void) {
 	lv_obj_clean(home_container);
 
-	if (!qobuz_configured()) {
-		update_corner_buttons();
-		stockkeys_ui_populate_missing(home_container, rebuild_home);
-		return;
-	}
+	bool ready = false;
 
-	// The network comes before the login, and not the other way round: signing
-	// in is a conversation with Qobuz's servers, so with no network the "Sign
-	// in" row could only fail. The notice says what is actually missing.
-	if (!wifi_is_connected()) {
-		update_corner_buttons();
+	if (!qobuz_configured()) {
+		stockkeys_ui_populate_missing(home_container, rebuild_home);
+	} else if (!wifi_is_connected()) {
+		// The network comes before the login, and not the other way round:
+		// signing in is a conversation with Qobuz's servers, so with no network
+		// the "Sign in" row could only fail. The notice says what is actually
+		// missing.
+		//
 		// The same notice as the Wi-Fi transfer page: centred message, with the
 		// "Wi-Fi settings" row below leading to where it is fixed.
 		lv_obj_t *note = lv_label_create(home_container);
@@ -2322,28 +2433,16 @@ static void rebuild_home(void) {
 		lv_label_set_text(note, tr("enable_wi_fi_first"));
 		lv_obj_t *row = settingsrow_add(home_container, "wi_fi_settings", NULL, open_wifi_settings_cb, NULL);
 		lv_obj_set_style_margin_top(row, 16, 0);
-		return;
-	}
-
-	if (!qobuz_logged_in()) {
-		update_corner_buttons();
+	} else if (!qobuz_logged_in()) {
 		settingsrow_add(home_container, "sign_in", NULL, open_login_cb, NULL);
-		return;
+	} else {
+		ready = true;
 	}
 
-	// No "Search" row: it is the magnifier in the corner, where it sits on
-	// every other searchable page.
-    lv_obj_t *row = settingsrow_add(home_container, "favourite_tracks", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_TRACKS);
-    settingsrow_add_accent_icon(row, &icon_star);
-    row = settingsrow_add(home_container, "favourite_albums", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_ALBUMS);
-    settingsrow_add_accent_icon(row, &icon_album);
-    row = settingsrow_add(home_container, "my_playlists", NULL, simple_job_cb, (void *)(intptr_t)JOB_USER_PLAYLISTS);
-    settingsrow_add_accent_icon(row, &icon_list_music);
-    row = settingsrow_add(home_container, "new_releases", NULL, simple_job_cb, (void *)(intptr_t)JOB_FEATURED);
-    settingsrow_add_accent_icon(row, &icon_sort_date_new);
-    row = settingsrow_add(home_container, "New releases by genre", NULL, simple_job_cb, (void *)(intptr_t)JOB_GENRES);
-    settingsrow_add_accent_icon(row, &icon_genre);
-
+	if (home_grid) {
+		lv_obj_set_hidden(home_grid, !ready);
+	}
+	lv_obj_set_hidden(home_container, ready);
 	update_corner_buttons();
 }
 
@@ -2625,6 +2724,26 @@ void qobuzpage_init(gui_config_t *cfg) {
     player_sheet_attach_drag(dl_history_screen, true);
     player_sheet_attach_drag(dl_history_container, true);
     lv_timer_create(dl_history_tick, 1000, NULL);
+
+	// Four destinations, so two square tiles fill the panel under the heading
+	// exactly. New releases are reached through their genre -- the same four
+	// cards, no fifth -- so the section is the genre picker and nothing else.
+	const grid_entry_t home_entries[] = {
+		{"favourite_tracks", &icon_menu_qobuz_favourites, NULL, home_favourite_tracks_action},
+		{"favourite_albums", &icon_menu_qobuz_albums, NULL, home_favourite_albums_action},
+		{"my_playlists", &icon_menu_qobuz_playlists, NULL, home_playlists_action},
+		{"new_releases_by_genre", &icon_menu_qobuz_genres, NULL, home_genres_action},
+	};
+	home_grid = gridpage_build(qobuz_screen, cfg, home_entries, QOBUZ_HOME_TILES, 2, 2, true);
+	// "New releases by genre" is longer than a card, and so is its translation
+	// in every language but English ("Nouveautés par genre", "Neuheiten nach
+	// Genre"), so the captions get two lines instead of an ellipsis after the
+	// first.
+	for (int i = 0; i < QOBUZ_HOME_TILES; i++) {
+		gridpage_set_tile_label_lines(home_grid, i, 2);
+	}
+	home_style_tiles();
+	theme_register_refresh(home_style_tiles);
 
 	build_list_page(cfg);
 	theme_register_refresh(genre_theme_refresh);

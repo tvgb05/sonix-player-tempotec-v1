@@ -12,6 +12,7 @@
 #include "src/gui/library/browser.h"
 #include "src/gui/library/libraryscan.h"
 #include "src/gui/library/medialist.h"
+#include "src/gui/library/stats.h"
 #include "src/gui/library/playlistpage.h"
 #include "src/gui/library/search.h"
 #include "src/gui/nowplaying/player.h"
@@ -19,6 +20,7 @@
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/popover.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -69,6 +71,7 @@ static lv_obj_t *tile_grid;
 static lv_obj_t *playlists_icon;
 static gui_config_t *music_cfg;
 static lv_obj_t *empty_panel;
+static lv_obj_t *music_title;
 
 static void music_remove_edges(lv_obj_t *obj) {
 	lv_obj_remove_style_all(obj);
@@ -199,25 +202,48 @@ static void compact_browse_action(void *unused) {
 static popover_item_t popover_item_for_tile(music_tile_id_t id) {
 	switch (id) {
 	case MUSIC_TILE_ALL_TRACKS:
-		return (popover_item_t){"music_all_tracks", compact_all_tracks_action, NULL, false};
+		return (popover_item_t){"music_all_tracks", compact_all_tracks_action, NULL, false, false};
 	case MUSIC_TILE_ALBUMS:
-		return (popover_item_t){"albums", compact_albums_action, NULL, false};
+		return (popover_item_t){"albums", compact_albums_action, NULL, false, false};
 	case MUSIC_TILE_ARTISTS:
-		return (popover_item_t){"artists", compact_artists_action, NULL, false};
+		return (popover_item_t){"artists", compact_artists_action, NULL, false, false};
 	case MUSIC_TILE_ALBUM_ARTISTS:
-		return (popover_item_t){"music_album_artists", compact_album_artists_action, NULL, false};
+		return (popover_item_t){"music_album_artists", compact_album_artists_action, NULL, false, false};
 	case MUSIC_TILE_GENRES:
-		return (popover_item_t){"music_genres", compact_genres_action, NULL, false};
+		return (popover_item_t){"music_genres", compact_genres_action, NULL, false, false};
 	case MUSIC_TILE_YEARS:
-		return (popover_item_t){"music_years", compact_years_action, NULL, false};
+		return (popover_item_t){"music_years", compact_years_action, NULL, false, false};
 	case MUSIC_TILE_PLAYLISTS:
-		return (popover_item_t){"playlists", compact_playlists_action, NULL, false};
+		return (popover_item_t){"playlists", compact_playlists_action, NULL, false, false};
 	case MUSIC_TILE_MOST_PLAYED:
-		return (popover_item_t){"music_most_played", compact_most_played_action, NULL, false};
+		return (popover_item_t){"music_most_played", compact_most_played_action, NULL, false, false};
 	case MUSIC_TILE_BROWSE:
 	default:
-		return (popover_item_t){"music_browse", compact_browse_action, NULL, false};
+		return (popover_item_t){"music_browse", compact_browse_action, NULL, false, false};
 	}
+}
+
+// On a compact header there is room for three buttons and no more: at 240 px
+// the strip is 116 px wide and the heading has 64 px left to be read in. Those
+// three are the settings gear, the overflow menu and Stats, in that order from
+// the right edge -- the two that were always there keep the places a thumb
+// already knows, and Stats takes the third.
+//
+// Search used to take that third place on the Dark and Light themes. It goes
+// back into the overflow menu now, on every theme: search is one tap inside a
+// menu that is itself one tap away, and the statistics are a page with no
+// other way in at all.
+static bool compact_search_in_corner(void) {
+	return false;
+}
+
+// Stats: the listening history, opened from the Music page's own header --
+// the one page where "how much of this have I been playing" is asked, and the
+// one place a music-shaped statistic belongs.
+static void stats_cb(lv_event_t *e) {
+	(void)e;
+	stats_refresh();
+	switch_screen(stats_screen);
 }
 
 static void compact_more_cb(lv_event_t *e) {
@@ -228,8 +254,10 @@ static void compact_more_cb(lv_event_t *e) {
 	for (int i = 0; i < active_n && n < MUSIC_TILE_COUNT; i++) {
 		items[n++] = popover_item_for_tile(active[i]);
 	}
-	items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false};
-	items[n++] = (popover_item_t){"search", compact_search_action, NULL, false};
+	items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false, false};
+	if (!compact_search_in_corner()) {
+		items[n++] = (popover_item_t){"search", compact_search_action, NULL, false, false};
+	}
 	popover_show(lv_event_get_target(e), items, n);
 }
 
@@ -242,6 +270,19 @@ static bool recent_library_file_available(const recent_row_t *row) {
 	}
 	struct stat info;
 	return stat(row->path, &info) == 0 && S_ISREG(info.st_mode);
+}
+
+static void recent_row_pressed_cb(lv_event_t *e) {
+	recent_row_t *pressed = lv_event_get_user_data(e);
+	for (int i = 0; i < TOKYO_RECENT_COUNT; i++) {
+		bool on = (&recent_rows[i] == pressed);
+		if (recent_rows[i].title) {
+			scrolltext_set_active(recent_rows[i].title, on);
+		}
+		if (recent_rows[i].artist) {
+			scrolltext_set_active(recent_rows[i].artist, on);
+		}
+	}
 }
 
 static void recent_track_clicked_cb(lv_event_t *e) {
@@ -282,15 +323,16 @@ static lv_obj_t *make_browse_button(lv_obj_t *parent, const char *label_key, con
 	lv_obj_t *button = lv_btn_create(parent);
 	music_remove_edges(button);
 	int cell_width = (music_cfg->screen_width - 2 * music_cfg->padding - 14 - 4) / 2;
-	lv_obj_set_size(button, cell_width, 42);
+	lv_obj_set_size(button, cell_width, 48);
 	lv_obj_set_style_bg_color(button, theme_now_playing_fill(), 0);
 	lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
 	lv_obj_add_style(button, &theme_style_card_pressed, LV_STATE_PRESSED);
 	lv_obj_set_style_border_width(button, 0, 0);
 	lv_obj_set_style_radius(button, bp_tile_radius(), 0);
-	lv_obj_set_style_pad_hor(button, 5, 0);
-	lv_obj_set_style_pad_ver(button, 3, 0);
-	lv_obj_set_style_pad_column(button, 6, 0);
+	theme_glass_pane(button); // clear glass under Liquid Glass, opaque elsewhere
+	lv_obj_set_style_pad_hor(button, 8, 0);
+	lv_obj_set_style_pad_ver(button, 5, 0);
+	lv_obj_set_style_pad_column(button, 7, 0);
 	lv_obj_set_flex_flow(button, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(button, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_event_bubble(button, true);
@@ -299,24 +341,26 @@ static lv_obj_t *make_browse_button(lv_obj_t *parent, const char *label_key, con
 	lv_obj_t *icon = lv_image_create(button);
 	lv_image_set_src(icon, source);
 	lv_obj_add_style(icon, &theme_style_icon, 0);
-	lv_obj_set_size(icon, 17, 17);
+	lv_obj_set_size(icon, 18, 18);
 	lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CENTER);
 	int source_side = LV_MAX((int)source->header.w, (int)source->header.h);
-	lv_image_set_scale(icon, source_side ? (uint32_t)(LV_SCALE_NONE * 17 / source_side) : LV_SCALE_NONE);
+	lv_image_set_scale(icon, source_side ? (uint32_t)(LV_SCALE_NONE * 18 / source_side) : LV_SCALE_NONE);
 	lv_obj_set_style_image_recolor(icon, theme_semantic_color(tone), 0);
 	lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
 	if (index >= 0 && index < TOKYO_BROWSE_COUNT) {
 		browse_tiles[index] = (browse_tile_t){.button = button, .icon = icon, .tone = tone};
 	}
 
-		lv_obj_t *label = lv_label_create(button);
-		label_set_wrapped_translation(label, label_key, two_lines);
-		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+	lv_obj_t *label = lv_label_create(button);
+	label_set_wrapped_translation(label, label_key, two_lines);
+	// Two-line labels wrap onto their second line; single-line labels ellipsize.
+	// (Forcing LONG_DOT on a wrapped label truncated the second line.)
+	lv_label_set_long_mode(label, two_lines ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
 	lv_obj_set_flex_grow(label, 1);
-	lv_obj_set_style_text_line_space(label, 0, 0);
+	lv_obj_set_style_text_line_space(label, 1, 0);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_14, 0);
-	lv_obj_set_height(label, lv_font_get_line_height(&font_ui_14) * (two_lines ? 2 : 1));
+	lv_obj_set_height(label, lv_font_get_line_height(&font_ui_14) * (two_lines ? 2 : 1) + (two_lines ? 1 : 0));
 	return button;
 }
 
@@ -542,6 +586,7 @@ static void tokyo_music_build(gui_config_t *cfg) {
 		lv_obj_set_flex_flow(row->button, LV_FLEX_FLOW_ROW);
 		lv_obj_set_flex_align(row->button, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 		lv_obj_set_event_bubble(row->button, true);
+		lv_obj_add_event_cb(row->button, recent_row_pressed_cb, LV_EVENT_PRESSED, row);
 		lv_obj_add_event_cb(row->button, recent_track_clicked_cb, LV_EVENT_CLICKED, row);
 
 		row->icon = lv_image_create(row->button);
@@ -564,18 +609,20 @@ static void tokyo_music_build(gui_config_t *cfg) {
 		lv_obj_set_flex_align(copy, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
 		row->title = lv_label_create(copy);
-		lv_label_set_long_mode(row->title, LV_LABEL_LONG_DOT);
 		lv_obj_set_width(row->title, lv_pct(100));
 		lv_obj_set_height(row->title, lv_font_get_line_height(&font_ui_14));
 		lv_obj_add_style(row->title, &theme_style_text, 0);
 		lv_obj_set_style_text_font(row->title, &font_ui_14, 0);
+		scrolltext_apply(row->title);
+		scrolltext_set_active(row->title, false);
 
 		row->artist = lv_label_create(copy);
-		lv_label_set_long_mode(row->artist, LV_LABEL_LONG_DOT);
 		lv_obj_set_width(row->artist, lv_pct(100));
 		lv_obj_set_height(row->artist, lv_font_get_line_height(&font_ui_14));
 		lv_obj_add_style(row->artist, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(row->artist, &font_ui_14, 0);
+		scrolltext_apply(row->artist);
+		scrolltext_set_active(row->artist, false);
 
 		row->play_icon = lv_image_create(row->button);
 		lv_image_set_src(row->play_icon, &icon_play);
@@ -592,6 +639,7 @@ static void tokyo_music_build(gui_config_t *cfg) {
 
 	lv_obj_t *browse_card = lv_obj_create(tokyo_music_panel);
 	music_remove_edges(browse_card);
+	lv_obj_set_overflow_visible(browse_card, true); // keep tile rims whole
 	lv_obj_set_width(browse_card, lv_pct(100));
 	lv_obj_set_height(browse_card, LV_SIZE_CONTENT);
 	lv_obj_add_style(browse_card, &theme_style_card, 0);
@@ -612,6 +660,9 @@ static void tokyo_music_build(gui_config_t *cfg) {
 	tokyo_browse_grid = lv_obj_create(browse_card);
 	music_remove_edges(tokyo_browse_grid);
 	lv_obj_set_size(tokyo_browse_grid, lv_pct(100), LV_SIZE_CONTENT);
+	// The glass rim is a 1px outline drawn just outside each tile; let it spill
+	// past the grid's edge so the outer tiles' rims are not clipped off.
+	lv_obj_set_overflow_visible(tokyo_browse_grid, true);
 	lv_obj_set_style_bg_opa(tokyo_browse_grid, LV_OPA_TRANSP, 0);
 	lv_obj_set_style_border_width(tokyo_browse_grid, 0, 0);
 	lv_obj_set_style_pad_all(tokyo_browse_grid, 0, 0);
@@ -712,8 +763,8 @@ static void music_recent_refresh(void) {
 			row->queue_revision = revision;
 			snprintf(row->path, sizeof(row->path), "%s", path);
 			row->library_file = library_file;
-			lv_label_set_text(row->title, title);
-			lv_label_set_text(row->artist, artist);
+			scrolltext_set(row->title, title);
+			scrolltext_set(row->artist, artist);
 			lv_obj_set_hidden(row->button, false);
 			filled++;
 		}
@@ -728,7 +779,7 @@ static void music_recent_refresh(void) {
 }
 
 static void music_update_visibility(void) {
-	bool tokyo_v1 = bp_is_tempotec_v1() && theme_uses_function_glyphs();
+	bool tokyo_v1 = bp_is_tempotec_v1() && theme_uses_compact_layout();
 	bool empty_library = !library_scan_running() && library_track_count() == 0;
 	if (tokyo_v1 && tokyo_music_panel) {
 		lv_obj_set_hidden(tile_grid, true);
@@ -750,11 +801,17 @@ static void music_refresh_theme(void) {
 		return;
 	}
 	music_update_visibility();
+	if (music_cfg && music_cfg->screen_width < 320 && music_title) {
+		// Three buttons on the compact header whatever the theme: see
+		// compact_search_in_corner().
+		settingsrow_title_corner_slots(music_title, music_cfg, 3);
+	}
 	lv_color_t browse_fill = theme_now_playing_fill();
 	for (int i = 0; i < TOKYO_BROWSE_COUNT; i++) {
 		if (browse_tiles[i].button) {
 			lv_obj_set_style_bg_color(browse_tiles[i].button, browse_fill, 0);
 			lv_obj_set_style_bg_opa(browse_tiles[i].button, LV_OPA_COVER, 0);
+			theme_glass_pane(browse_tiles[i].button);
 		}
 		if (browse_tiles[i].icon) {
 			lv_obj_set_style_image_recolor(browse_tiles[i].icon, theme_semantic_color(browse_tiles[i].tone), 0);
@@ -826,7 +883,8 @@ void music_init(gui_config_t *cfg) {
 	tile_grid = gridpage_build(music_screen, cfg, entries, count, 2, 3, true);
 
 	bool compact_header = cfg->screen_width < 320;
-	settingsrow_title_corner_slots(settingsrow_title(music_screen, cfg, "music"), cfg, compact_header ? 2 : 4);
+	music_title = settingsrow_title(music_screen, cfg, "music");
+	settingsrow_title_corner_slots(music_title, cfg, compact_header ? 3 : 5);
 
 	lv_obj_t *settings_btn = corner_button(cfg, 0, &icon_music_settings);
 	lv_obj_add_event_cb(settings_btn, switch_screen_cb, LV_EVENT_CLICKED, musicsettings_screen);
@@ -835,6 +893,10 @@ void music_init(gui_config_t *cfg) {
 		playlists_icon = NULL;
 		lv_obj_t *more_btn = corner_button(cfg, 1, &icon_list_music);
 		lv_obj_add_event_cb(more_btn, compact_more_cb, LV_EVENT_CLICKED, NULL);
+
+		// The third of three: see compact_search_in_corner().
+		lv_obj_t *stats_btn = corner_button(cfg, 2, &icon_chart_column);
+		lv_obj_add_event_cb(stats_btn, stats_cb, LV_EVENT_CLICKED, NULL);
 	} else {
 		lv_obj_t *playlists_btn = corner_button(cfg, 1, &icon_list_music);
 		playlists_icon = lv_obj_get_child(playlists_btn, 0);
@@ -845,6 +907,9 @@ void music_init(gui_config_t *cfg) {
 
 		lv_obj_t *search_btn = corner_button(cfg, 3, &icon_search);
 		lv_obj_add_event_cb(search_btn, search_cb, LV_EVENT_CLICKED, NULL);
+
+		lv_obj_t *stats_btn = corner_button(cfg, 4, &icon_chart_column);
+		lv_obj_add_event_cb(stats_btn, stats_cb, LV_EVENT_CLICKED, NULL);
 	}
 
 	empty_panel = gridpage_empty_panel(music_screen, cfg, &icon_music_note, "music_no_database", scan_cb);

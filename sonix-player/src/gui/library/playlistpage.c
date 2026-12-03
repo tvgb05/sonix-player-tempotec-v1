@@ -10,6 +10,7 @@
 #include "src/gui/shell/gui.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/library/geniusui.h"
 #include "src/gui/library/medialist.h"
@@ -24,9 +25,11 @@
 #include "src/system/library/library.h"
 #include "src/system/library/playlists.h"
 #include "src/system/core/utils.h"
+#include "src/system/streaming/jellyfincache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
+#include "src/system/streaming/soundcloudcache.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/tidalsync.h"
 
@@ -50,7 +53,7 @@ static void scale_row_icon(lv_obj_t *icon) {
 	if (compact_page()) lv_image_set_scale(icon, 192); // 34 px -> 25 px
 }
 #define ROW_RADIUS 12
-#define NAME_MAX 200
+#define PLAYLIST_NAME_MAX 200
 
 static lv_obj_t *list;
 static lv_obj_t *title_label;
@@ -92,7 +95,7 @@ static void pending_many_free(void) {
 // ---------------------------------------------------------------------------
 
 typedef struct {
-	char name[NAME_MAX + 1];
+	char name[PLAYLIST_NAME_MAX + 1];
 	char **paths;
 	int count;
 	int added;
@@ -215,7 +218,7 @@ static int count_duplicates_in_pending(const char *playlist_name) {
 }
 
 typedef struct {
-	char name[NAME_MAX + 1];
+	char name[PLAYLIST_NAME_MAX + 1];
 } dup_ctx_t;
 
 static void batch_duplicate_skip_cb(void *user) {
@@ -512,12 +515,12 @@ static void row_delete_cb(lv_event_t *e) { free(lv_event_get_user_data(e)); }
 
 // Playlist the ellipsis menu is acting on. Deleting confirms first: a playlist
 // is something the user built by hand.
-static char menu_name[NAME_MAX + 1];
+static char menu_name[PLAYLIST_NAME_MAX + 1];
 
 // The playlist the naming dialog is renaming, empty when it is creating one.
 // The dialog is the same either way -- same field, same keyboard -- and this is
 // what tells its accept button which of the two it is finishing.
-static char renaming[NAME_MAX + 1];
+static char renaming[PLAYLIST_NAME_MAX + 1];
 
 static void do_delete(void *user) {
 	(void)user;
@@ -537,7 +540,7 @@ static void menu_delete_action(void *user) {
 	if (!menu_name[0]) {
 		return;
 	}
-	char message[NAME_MAX + 64];
+	char message[PLAYLIST_NAME_MAX + 64];
 	snprintf(message, sizeof(message), tr("playlist_will_be_removed_its_backup_stays"), menu_name);
 	confirm_show("delete_the_playlist", message, "delete", do_delete, NULL);
 }
@@ -603,6 +606,29 @@ static void menu_btn_cb(lv_event_t *e) {
 // the mirror refreshes in the background: between drawing a row and tapping it
 // the index can shift, and the track would land in a different playlist from
 // the one on screen. A uuid attached to the row cannot slide.
+static void set_scroll_active_walk(lv_obj_t *obj, bool active) {
+	if (lv_obj_check_type(obj, &lv_label_class)) {
+		scrolltext_set_active(obj, active);
+	}
+	uint32_t n = lv_obj_get_child_count(obj);
+	for (uint32_t i = 0; i < n; i++) {
+		set_scroll_active_walk(lv_obj_get_child(obj, i), active);
+	}
+}
+
+static void row_pressed_cb(lv_event_t *e) {
+	lv_obj_t *btn = lv_event_get_current_target(e);
+	lv_obj_t *parent = lv_obj_get_parent(btn);
+	if (!parent) {
+		return;
+	}
+	uint32_t n = lv_obj_get_child_count(parent);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *child = lv_obj_get_child(parent, i);
+		set_scroll_active_walk(child, child == btn);
+	}
+}
+
 // Returns the subtitle label, for a caller that has to correct it later.
 static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_dsc_t *glyph, long qobuz_id,
 						 const char *tidal_uuid) {
@@ -624,6 +650,7 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_event_bubble(row, true); // the player sheet drags from here too
+	lv_obj_add_event_cb(row, row_pressed_cb, LV_EVENT_PRESSED, NULL);
 	char *uuid = NULL;
 	if (qobuz_id > 0) {
 		// An account playlist has no file to delete, so it carries no menu:
@@ -661,13 +688,13 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 	lv_obj_set_flex_align(texts, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
 	lv_obj_t *name_label = lv_label_create(texts);
-	lv_label_set_text(name_label, name);
-	lv_label_set_long_mode(name_label, LV_LABEL_LONG_DOT);
 	lv_obj_set_width(name_label, lv_pct(100));
-	// One line, cut with dots past it.
 	lv_obj_set_height(name_label, lv_font_get_line_height(compact_page() ? &font_ui_18 : &font_ui_24));
 	lv_obj_add_style(name_label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(name_label, compact_page() ? &font_ui_18 : &font_ui_24, 0);
+	scrolltext_apply(name_label);
+	scrolltext_set(name_label, name);
+	scrolltext_set_active(name_label, false);
 
 	lv_obj_t *sub = NULL;
 	if (subtitle && subtitle[0]) {
@@ -704,15 +731,19 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 
 // Result of a service write, handed back to the GUI thread.
 static char sync_error[192];
+static bool sync_busy;
 
 static void sync_done_async(void *user) {
 	(void)user;
+	sync_busy = false;
 	if (sync_error[0]) {
 		gui_notify_popup(sync_error);
 		return;
 	}
 	toast_success("playlist_track_added");
-	back_btn_cb(NULL);
+	if (lv_screen_active() == playlistpage_screen) {
+		back_btn_cb(NULL);
+	}
 }
 
 static void sync_done_cb(bool ok, const char *error, void *user) {
@@ -739,24 +770,26 @@ static void qobuz_playlists_ready_async(void *user) {
 static void qobuz_playlists_changed(void) { gui_post(qobuz_playlists_ready_async, NULL); }
 
 static void qobuz_row_clicked_cb(lv_event_t *e) {
-	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+	if (player_sheet_drag_active() || switcher_back_drag_active() || sync_busy) {
 		return;
 	}
 	long playlist_id = (long)(intptr_t)lv_event_get_user_data(e);
 	if (playlist_id <= 0 || pending_qobuz_id <= 0) {
 		return;
 	}
+	sync_busy = true;
 	qobuzsync_playlist_add(playlist_id, pending_qobuz_id, sync_done_cb, NULL);
 }
 
 static void tidal_row_clicked_cb(lv_event_t *e) {
-	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+	if (player_sheet_drag_active() || switcher_back_drag_active() || sync_busy) {
 		return;
 	}
 	const char *playlist_id = lv_event_get_user_data(e);
 	if (!playlist_id || !playlist_id[0] || pending_tidal_id <= 0) {
 		return;
 	}
+	sync_busy = true;
 	tidalsync_playlist_add(playlist_id, pending_tidal_id, sync_done_cb, NULL);
 }
 
@@ -1178,6 +1211,7 @@ static void import_add_candidate_row(int index) {
 	lv_obj_set_style_pad_column(row, page_icon_gap(), 0);
 	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_add_event_cb(row, row_pressed_cb, LV_EVENT_PRESSED, NULL);
 	lv_obj_add_event_cb(row, import_row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
 
 	lv_obj_t *tick = lv_image_create(row);
@@ -1200,12 +1234,13 @@ static void import_add_candidate_row(int index) {
 	lv_obj_set_flex_align(texts, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
 	lv_obj_t *name = lv_label_create(texts);
-	lv_label_set_text(name, import_candidates[index].name);
-	lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
 	lv_obj_set_width(name, lv_pct(100));
 	lv_obj_set_height(name, lv_font_get_line_height(compact_page() ? &font_ui_18 : &font_ui_24));
 	lv_obj_add_style(name, &theme_style_text, 0);
 	lv_obj_set_style_text_font(name, compact_page() ? &font_ui_18 : &font_ui_24, 0);
+	scrolltext_apply(name);
+	scrolltext_set(name, import_candidates[index].name);
+	scrolltext_set_active(name, false);
 
 	lv_obj_t *where = lv_label_create(texts);
 	lv_label_set_text(where,tr(get_playlist_location_tr(import_candidates[index])));
@@ -1280,7 +1315,7 @@ static void name_accept_cb(lv_event_t *e) {
 	(void)e;
 
 	const char *typed = lv_textarea_get_text(name_field);
-	char name[NAME_MAX + 1];
+	char name[PLAYLIST_NAME_MAX + 1];
 	snprintf(name, sizeof(name), "%s", typed ? typed : "");
 
 	// Trailing spaces produce a file name that looks identical but is not.
@@ -1319,12 +1354,20 @@ static void name_accept_cb(lv_event_t *e) {
 	// A Qobuz playlist is created on the account with the track in it, in one
 	// call. Nothing is written to the card.
 	if (picking && pending_qobuz_id > 0) {
+		if (sync_busy) {
+			return;
+		}
+		sync_busy = true;
 		name_layer_hide();
 		qobuzsync_playlist_create_with(name, pending_qobuz_id, sync_done_cb, NULL);
 		return;
 	}
 
 	if (picking && pending_tidal_id > 0) {
+		if (sync_busy) {
+			return;
+		}
+		sync_busy = true;
 		name_layer_hide();
 		tidalsync_playlist_create_with(name, pending_tidal_id, sync_done_cb, NULL);
 		return;
@@ -1445,7 +1488,7 @@ static const char *mix_seed_pending(void) {
 // place for the track is the graph's to answer, when the row is used.
 static bool mix_seed_usable(const char *path) {
 	return path && path[0] && !podcastcache_is_episode(path) && qobuzcache_track_id(path) == 0 &&
-		   tidalcache_track_id(path) == 0;
+		   tidalcache_track_id(path) == 0 && !soundcloudcache_is_soundcloud_path(path) && !jellyfincache_owns(path);
 }
 
 // The walk reached a track in the seed picker: build the saved mix from it.
@@ -1502,16 +1545,19 @@ static void rebuild_rows(void) {
 			qobuzsync_playlists_refresh(qobuz_playlists_changed);
 		}
 	} else if (picking && pending_tidal_id > 0) {
-		tidal_playlist_t got[TIDALSYNC_PLAYLISTS_MAX];
-		int total = tidalsync_playlists(got, TIDALSYNC_PLAYLISTS_MAX);
-		for (int i = 0; i < total; i++) {
-			char subtitle[48];
-			snprintf(subtitle, sizeof(subtitle), tr(got[i].track_count == 1 ? "playlist_track_2" : "playlist_tracks"),
-					 got[i].track_count);
-			add_row(got[i].name, subtitle, &icon_list_music, 0, got[i].id);
-			count++;
+		tidal_playlist_t *got = calloc(TIDALSYNC_PLAYLISTS_MAX, sizeof(*got));
+		if (got) {
+			int total = tidalsync_playlists(got, TIDALSYNC_PLAYLISTS_MAX);
+			for (int i = 0; i < total; i++) {
+				char subtitle[48];
+				snprintf(subtitle, sizeof(subtitle), tr(got[i].track_count == 1 ? "playlist_track_2" : "playlist_tracks"),
+						 got[i].track_count);
+				add_row(got[i].name, subtitle, &icon_list_music, 0, got[i].id);
+				count++;
+			}
+			free(got);
 		}
-		if (!tidalsync_playlists_known()) {
+		if (!tidalsync_playlists_known() && !tidalsync_playlists_loading() && !tidalsync_playlists_failed()) {
 			tidalsync_playlists_refresh(tidal_playlists_changed);
 		}
 	} else {
@@ -1519,10 +1565,22 @@ static void rebuild_rows(void) {
 	}
 
 	if (count == 0) {
+		const char *note_text = tr("playlist_empty_note");
+		char err_text[192] = "";
+		if (picking && pending_tidal_id > 0) {
+			if (tidalsync_playlists_loading() || (!tidalsync_playlists_known() && !tidalsync_playlists_failed())) {
+				note_text = tr("loading");
+			} else if (tidalsync_playlists_failed()) {
+				tidalsync_playlists_error(err_text, sizeof(err_text));
+				if (err_text[0]) {
+					note_text = err_text;
+				}
+			}
+		}
 		// Sits inside the list so it scrolls with the two action rows above
 		// it, instead of being pinned behind them.
 		lv_obj_t *note = lv_label_create(list);
-		lv_label_set_text(note, tr("playlist_empty_note"));
+		lv_label_set_text(note, note_text);
 		lv_obj_add_style(note, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(note, compact_page() ? &font_ui_16 : &font_ui_24, 0);
 		lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
@@ -1568,6 +1626,9 @@ void playlistpage_add_track(const char *track_path) {
 	// import from: the corner button would open a dialog over a half-finished
 	// action.
 	lv_obj_set_hidden(import_btn, true);
+	if (pending_tidal_id > 0) {
+		tidalsync_playlists_refresh(tidal_playlists_changed);
+	}
 	rebuild_rows();
 	switch_screen(playlistpage_screen);
 }
@@ -1670,7 +1731,7 @@ void playlistpage_init(gui_config_t *cfg) {
 
 	name_field = lv_textarea_create(name_layer);
 	lv_textarea_set_one_line(name_field, true);
-	lv_textarea_set_max_length(name_field, NAME_MAX);
+	lv_textarea_set_max_length(name_field, PLAYLIST_NAME_MAX);
 	lv_textarea_set_placeholder_text(name_field, tr("name"));
 	lv_obj_set_size(name_field, cfg->screen_width - 2 * cfg->padding, compact_page() ? 44 : 62);
 	lv_obj_set_scrollbar_mode(name_field, LV_SCROLLBAR_MODE_OFF);

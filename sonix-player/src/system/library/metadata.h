@@ -12,7 +12,15 @@ typedef struct {
 	int track_number; // 0 if unknown
 	int disc_number;  // 0 if unknown, which is read as disc one; see below
 	int year;	  // 0 if unknown
-	bool has_tags;	  // true if any tag field was found
+	bool has_tags;	// true if any tag field was found
+
+	// Marked explicit by the file's own iTunes advisory tag: `rtng` (or a
+	// ----:ITUNESADVISORY freeform tag) on M4A/AAC and M4A/ALAC. 0, 2 and an
+	// absent tag all leave this false. It is a separate flag rather than a
+	// character appended to `title`: the lists keep the real tag text and
+	// decide for themselves where the marker goes, and an album is marked
+	// when any one of its tracks is.
+	bool is_explicit;
 
 	// The date tag's own text: "2026", "2026-03", "2026-03-12" or
 	// "2026-03-12T08:00:00". `year` above is its leading number; the podcast
@@ -47,6 +55,21 @@ typedef struct {
 	float album_gain_db;
 	float track_peak; // 0 when the file does not say
 	float album_peak;
+	// The true (inter-sample) peak, when the tagger wrote one. A sample peak
+	// can read below full scale while the signal reconstructed between samples
+	// overshoots it, and that overshoot is what actually clips a converter --
+	// so this is the figure that predicts clipping, and the correction is held
+	// clear of it. 0 when the file does not say.
+	float track_true_peak;
+	float album_true_peak;
+
+	// Apple Sound Check (`iTunNORM`), read on M4A (AAC / ALAC) and AIFF /
+	// AIFF-C files: the correction in dB derived from iTunes' ten-word hex
+	// normalization string (referenced to -16 LUFS), and the peak sample
+	// amplitude (0..1+) carried in words 6 and 7.
+	bool has_soundcheck;
+	float soundcheck_gain_db;
+	float soundcheck_peak;
 } song_metadata_t;
 
 // Reads whatever tag metadata is available for the file (ID3v1/ID3v2 for MP3,

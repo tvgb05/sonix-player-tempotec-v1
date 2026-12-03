@@ -53,7 +53,12 @@
 static const char *const FONT_DEFAULT_FILES[] = FACE_FILES("default");
 static const char *const FONT_BOLD_FILES[] = FACE_FILES("bold");
 static const char *const FONT_NEON_FILES[] = FACE_FILES("Neon");
-static const char *const FONT_ROBOTO_FILES[] = FACE_FILES("Roboto");
+
+// The squared E used for explicit tracks. None of the UI faces carries
+// U+1F170; this one-glyph face sits behind every one of them so the marker
+// draws instead of a missing-glyph box.
+static const char *const FONT_SYMBOLS_FILES[] = FACE_FILES("symbols");
+static const char *symbols_file;
 
 // ---------------------------------------------------------------------------
 // Settings -> Appearance -> UI font
@@ -80,7 +85,6 @@ typedef struct {
 static const ui_face_t faces[] = {
 	{FACE_DEFAULT_ID, "MiSans", FONT_DEFAULT_FILES, FONT_BOLD_FILES},
 	{"neon", "Neon 80s", FONT_NEON_FILES, NULL},
-	{"roboto", "Roboto", FONT_ROBOTO_FILES, NULL},
 };
 
 #define FACE_COUNT (sizeof(faces) / sizeof(faces[0]))
@@ -176,19 +180,25 @@ lv_font_t font_ui_32;
 lv_font_t font_ui_36_bold;
 lv_font_t font_ui_64_bold;
 lv_font_t font_ui_72;
+static lv_font_t lyrics_fonts[FONTS_TEXT_COUNT];
 
 typedef struct {
 	lv_font_t *font;
 	int size;
 	bool bold;
+	int fixed_v1_size; // nonzero for sizes that do not follow the UI scale
 } ui_font_t;
 
 static const ui_font_t ui_fonts[] = {
-	{&font_ui_14, 14, false}, {&font_ui_16, 16, false}, {&font_ui_18, 18, false},
-	{&font_ui_20, 20, false}, {&font_ui_22, 22, false}, {&font_ui_24, 24, false},
-	{&font_ui_26, 26, false}, {&font_ui_28, 28, false}, {&font_ui_32, 32, false},
-	{&font_ui_72, 72, false}, {&font_ui_20_bold, 20, true}, {&font_ui_22_bold, 22, true}, {&font_ui_24_bold, 24, true}, {&font_ui_36_bold, 36, true},
-	{&font_ui_64_bold, 64, true},
+	{&font_ui_14, 14, false, 0}, {&font_ui_16, 16, false, 0}, {&font_ui_18, 18, false, 0},
+	{&font_ui_20, 20, false, 0}, {&font_ui_22, 22, false, 0}, {&font_ui_24, 24, false, 0},
+	{&font_ui_26, 26, false, 0}, {&font_ui_28, 28, false, 0}, {&font_ui_32, 32, false, 0},
+	{&font_ui_72, 72, false, 0},
+	{&font_ui_20_bold, 20, true, 0}, {&font_ui_22_bold, 22, true, 0}, {&font_ui_24_bold, 24, true, 0},
+	{&font_ui_36_bold, 36, true, 0}, {&font_ui_64_bold, 64, true, 0},
+	{&lyrics_fonts[FONTS_TEXT_SMALL], 21, false, 15},
+	{&lyrics_fonts[FONTS_TEXT_NORMAL], 26, false, 18},
+	{&lyrics_fonts[FONTS_TEXT_LARGE], 32, false, 23},
 };
 
 #define UI_FONT_COUNT (sizeof(ui_fonts) / sizeof(ui_fonts[0]))
@@ -246,7 +256,15 @@ static int tempotec_drawn_size(int size, int setting) {
 	return compact;
 }
 
-static int drawn_size(int size, int setting) {
+const lv_font_t *fonts_lyrics(int size) {
+	return &lyrics_fonts[size >= 0 && size < FONTS_TEXT_COUNT ? size : FONTS_TEXT_NORMAL];
+}
+
+static int drawn_size(const ui_font_t *ui, int setting) {
+	int size = ui->size;
+	if (ui->fixed_v1_size) {
+		return bp_is_tempotec_v1() ? ui->fixed_v1_size : size;
+	}
 	if (bp_is_tempotec_v1()) {
 		return tempotec_drawn_size(size, setting);
 	}
@@ -671,6 +689,16 @@ static bool open_chain(const ui_font_t *ui, int size, font_set_t *set, size_t in
 	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
 
+	// Symbols come before the script faces: none of them claims U+1F170,
+	// but the first one that did would otherwise hide the mark.
+	if (symbols_file) {
+		lv_font_t *symbols = chain_open(set, index, symbols_file, size);
+		if (symbols) {
+			tail->fallback = symbols;
+			tail = symbols;
+		}
+	}
+
 	lv_font_t *rodin = NULL;
 	if (ui->bold && japanese.bold) {
 		rodin = chain_open(set, index, japanese.bold, size);
@@ -770,11 +798,22 @@ static void free_font_set(font_set_t *set) {
 static bool build_font_set(font_set_t *set, int setting, bool reuse_current) {
 	for (size_t i = 0; i < UI_FONT_COUNT; i++) {
 		const ui_font_t *ui = &ui_fonts[i];
-		int size = drawn_size(ui->size, setting);
+		int size = drawn_size(ui, setting);
 		bool borrowed = false;
-		if (reuse_current) {
+		// The fixed lyrics sizes can share an already-open UI chain of the
+		// same size and weight, even in the first set built for a face.
+		if (ui->fixed_v1_size) {
+			for (size_t j = 0; j < i; j++) {
+				if (ui_fonts[j].bold == ui->bold && drawn_size(&ui_fonts[j], setting) == size) {
+					set->fonts[i] = set->fonts[j];
+					borrowed = true;
+					break;
+				}
+			}
+		}
+		if (!borrowed && reuse_current) {
 			for (int other = 0; other < FONTS_TEXT_COUNT; other++) {
-				if (current_sets[other].built && drawn_size(ui->size, other) == size) {
+				if (current_sets[other].built && drawn_size(ui, other) == size) {
 					set->fonts[i] = current_sets[other].fonts[i];
 					borrowed = true;
 					break;
@@ -1074,6 +1113,7 @@ bool fonts_init(void) {
 		scripts[i].regular = first_present(scripts[i].regular_files);
 		scripts[i].bold = first_present(scripts[i].bold_files);
 	}
+	symbols_file = first_present(FONT_SYMBOLS_FILES);
 	japanese.regular = first_present(japanese.regular_files);
 	japanese.bold = first_present(japanese.bold_files);
 	japanese_ui = strcmp(lang_current(), FONTS_JAPANESE_LANGUAGE) == 0;
@@ -1082,8 +1122,12 @@ bool fonts_init(void) {
 	face_resolve(FACE_DEFAULT_ID, &default_face, true);
 
 	const char *stored_font = config_get("ui", "font", FACE_DEFAULT_ID);
-	// Keep devices that had Roboto Mono selected on the equivalent new face.
-	const char *chosen = strcmp(stored_font, "roboto_mono") == 0 ? "roboto" : stored_font;
+	// Roboto and Roboto Mono are no longer carried: a device that had one of
+	// them selected comes up on MiSans, the face behind them, rather than
+	// logging a failed choice it can never honour again.
+	const char *chosen = (strcmp(stored_font, "roboto") == 0 || strcmp(stored_font, "roboto_mono") == 0)
+			? FACE_DEFAULT_ID
+			: stored_font;
 	if (!face_resolve(chosen, &active, true)) {
 		if (strcmp(chosen, FACE_DEFAULT_ID) != 0) {
 			fprintf(stderr, "fonts: [ui] font = %s cannot be used; drawing with %s\n", chosen, FACE_DEFAULT_ID);

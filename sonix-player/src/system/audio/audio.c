@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "crossfade.h"
 #include "visualizer.h"
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/bluetooth/bluetooth.h"
@@ -11,6 +12,7 @@
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/decimate.h"
+#include "src/system/audio/usbaudio.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
@@ -408,6 +410,14 @@ static bool output_is_bluetooth(void) {
 	return strncmp(device, "bluealsa", 8) == 0;
 }
 
+// True when a USB card on the Type-C port is the output: the built-in DAC is
+// "default", Bluetooth is "bluealsa...", and a dongle is a card by number.
+static bool output_is_usb(void) {
+	char device[sizeof(output_pcm)];
+	audio_get_output_device(device, sizeof(device));
+	return strncmp(device, "plughw:", 7) == 0 || strncmp(device, "hw:", 3) == 0;
+}
+
 // ...and over Bluetooth the wait is zero.
 //
 // bluealsa's PCM is not a sound card. The A2DP transport is acquired when the
@@ -437,6 +447,7 @@ bool audio_output_is_bluetooth(void) { return output_is_bluetooth(); }
 
 static volatile bool fade_enabled;
 static volatile int fade_secs = 3;
+static volatile audio_fade_mode_t fade_mode = AUDIO_FADE_CROSSFADE;
 
 void audio_set_fade(bool enabled, int seconds) {
 	if (seconds < 1) {
@@ -447,12 +458,66 @@ void audio_set_fade(bool enabled, int seconds) {
 	}
 	fade_enabled = enabled;
 	fade_secs = seconds;
-	fprintf(stderr, "audio: fade %s (%d s)\n", enabled ? "on" : "off", seconds);
+	fprintf(stderr, "audio: fade %s (%d s, mode %s)\n", enabled ? "on" : "off", seconds,
+			fade_mode == AUDIO_FADE_CROSSFADE ? "crossfade" : "fade");
 }
+
+void audio_set_fade_mode(audio_fade_mode_t mode) {
+	fade_mode = (mode == AUDIO_FADE_CROSSFADE) ? AUDIO_FADE_CROSSFADE : AUDIO_FADE_OUT_IN;
+	fprintf(stderr, "audio: fade mode %s\n", fade_mode == AUDIO_FADE_CROSSFADE ? "crossfade" : "fade");
+}
+
+audio_fade_mode_t audio_get_fade_mode(void) { return fade_mode; }
+
+bool audio_crossfade_active(void) { return fade_enabled && fade_mode == AUDIO_FADE_CROSSFADE; }
+
+int audio_fade_seconds(void) { return fade_secs; }
+
+static bool sequential_fade_active(void) { return fade_enabled && fade_mode == AUDIO_FADE_OUT_IN; }
+
+// Staged next track for overlapping crossfade transitions (protected by
+// audio_mutex). Cleared on any manual play/stop/freeze or queue invalidation.
+static char staged_xfade_path[512];
+static int staged_xfade_rg_q15 = 32768;
+static bool xfade_handoff_pending;
+static char xfade_handoff_path[512];
+static void (*xfade_handoff_hook)(void);
+
+void audio_stage_crossfade_next(const char *filepath, int replaygain_q15) {
+	pthread_mutex_lock(&audio_mutex);
+	if (!filepath || !filepath[0]) {
+		staged_xfade_path[0] = '\0';
+		staged_xfade_rg_q15 = 32768;
+	} else {
+		snprintf(staged_xfade_path, sizeof(staged_xfade_path), "%s", filepath);
+		staged_xfade_rg_q15 = replaygain_q15 > 0 ? replaygain_q15 : 32768;
+	}
+	pthread_mutex_unlock(&audio_mutex);
+}
+
+void audio_clear_crossfade_next(void) {
+	audio_stage_crossfade_next(NULL, 32768);
+}
+
+bool audio_take_crossfade_handoff(char *out_path, size_t out_size) {
+	pthread_mutex_lock(&audio_mutex);
+	bool pending = xfade_handoff_pending;
+	if (pending) {
+		xfade_handoff_pending = false;
+		if (out_path && out_size > 0) {
+			snprintf(out_path, out_size, "%s", xfade_handoff_path);
+		}
+		xfade_handoff_path[0] = '\0';
+	}
+	pthread_mutex_unlock(&audio_mutex);
+	return pending;
+}
+
+void audio_set_crossfade_handoff_hook(void (*hook)(void)) { xfade_handoff_hook = hook; }
 
 // 0..1024 for a position in the track. Unity everywhere but the two ends.
 static int fade_gain_q10(double pos_secs, double total_secs) {
-	if (!fade_enabled) {
+	if (!sequential_fade_active()) {
 		return 1024;
 	}
 
@@ -499,6 +564,26 @@ static bool stop_thread = false;
 
 static double seek_target_secs = -1.0;
 static bool seek_request = false;
+
+// The A-B loop points, in seconds of the track that is playing. -1 while a
+// point is unset. Behind audio_mutex like the seek: the playback thread
+// reads them in report_position() to wind playback back at B, and the UI
+// reaches them through the audio_ab_* functions below.
+static double ab_loop_a_secs = -1.0;
+static double ab_loop_b_secs = -1.0;
+
+// Whether the next time playback reaches B it winds back to A. False when
+// the loop is not live, and when a scrub has carried the playhead to B or
+// past it: the points stay, but a loop whose end sits behind the playhead
+// would fight the scrub, so it only re-arms when the playhead comes back
+// inside the region.
+static bool ab_loop_armed;
+
+// Whether the two points make a loop: both set, A before B. Caller holds
+// audio_mutex.
+static bool ab_loop_live(void) {
+	return ab_loop_a_secs >= 0.0 && ab_loop_b_secs > ab_loop_a_secs;
+}
 
 // Set true by the playback thread when a track plays through to its end (as
 // opposed to being stopped/replaced by the user). Consumed via
@@ -554,6 +639,19 @@ static double opening_position(void) {
 static void report_position(double seconds) {
 	if (!seek_request) {
 		progress_current_secs = seconds;
+	}
+	// The A-B loop: the block that carried the playhead to B, or past it,
+	// winds the file back to A. The repositioning itself is left queued for
+	// the top of the loop, which does it like any other seek; this only
+	// asks for it. The position here is the file's own (bytes_played, not
+	// wall time), so what is compared and what is sought are the same scale
+	// whatever the playback speed is. A seek the user asked for in the
+	// meantime wins: its target is already queued, and the loop's jump
+	// would ride over it.
+	if (!seek_request && ab_loop_armed && seconds >= ab_loop_b_secs) {
+		progress_floor_secs = -1.0; // a deliberate jump outranks the pause floor
+		seek_target_secs = ab_loop_a_secs;
+		seek_request = true;
 	}
 }
 
@@ -761,7 +859,7 @@ static bool wav_needs_conversion(const wav_info_t *info) {
 //
 // It exists for the emulator, whose need is the reverse of the one the 750 ms
 // serve: a game has to sound a button press now, not three quarters of a second
-// later, and the short buffer doubles as its metronome -- writing 738 samples
+// later, and the short buffer doubles as its clock -- writing 738 samples
 // per frame to a blocking PCM lets ALSA keep the 59.73 fps pace instead of an
 // estimating usleep. The short reserve is affordable because the emulator does
 // not read the card while running: the ROM is already entirely in memory.
@@ -842,10 +940,20 @@ static char held_device[sizeof(output_pcm)];
 static snd_pcm_t *bt_converted_pcm;
 static char bt_converted_device[sizeof(output_pcm)];
 
-// The device name a handle was opened for: the route, for the converted plug.
+// The same for compatibility mode on a USB DAC: a plug of this player's own,
+// its slave pinned to the format the device takes. See open_usb_compat().
+#define USB_COMPAT_PCM "sonix_usb_compat"
+static snd_pcm_t *usb_compat_pcm;
+static char usb_compat_device[sizeof(output_pcm)];
+
+// The device name a handle was opened for: the route, for either converted
+// plug.
 static const char *pcm_device_name(snd_pcm_t *pcm) {
 	if (pcm && pcm == bt_converted_pcm) {
 		return bt_converted_device;
+	}
+	if (pcm && pcm == usb_compat_pcm) {
+		return usb_compat_device;
 	}
 	return pcm ? snd_pcm_name(pcm) : NULL;
 }
@@ -1326,6 +1434,72 @@ static int open_bluetooth_at_rate(snd_pcm_t **pcm, const char *device, unsigned 
 	return err;
 }
 
+// ---------------------------------------------------------------------------
+// A USB DAC at a rate and depth it cannot refuse
+//
+// Compatibility mode, from usbaudio.h: a desktop DAC on the end of a Type-C
+// adapter that presents nothing but 48 kHz/16 bit -- and they exist, two of
+// them behind the Head-Fi reports this was written for -- does not refuse the
+// track politely. The PCM open fails, and audio.c's own answer to a USB open
+// that fails is to fail the track rather than play it to the jacks (see
+// open_pcm_device_now()).
+//
+// The workaround is a plug of this player's own in front of the card, exactly
+// like the Bluetooth one above and for a different reason: its slave is pinned
+// to the format the device is known to take, so the rate and the depth asked of
+// the plug are always acceptable and the conversion happens here rather than in
+// the device's descriptor. ALSA's own plug would do the conversion too, but it
+// would first try to configure the slave at whatever the track runs at -- which
+// is the configuration that fails -- so the slave is fixed before it ever sees
+// the stream.
+// ---------------------------------------------------------------------------
+
+// Opens `device` ("plughw:1,0") behind a plug whose slave is pinned to `rate`,
+// `channels` and 16-bit, under USB_COMPAT_PCM. The plug is added to a copy of
+// the global configuration, as the Bluetooth one is.
+//
+// Only the rate and the depth are the compatibility mode's subject, but the
+// channel count has to be in the definition too: a fixed-format device takes
+// its own channel count as well, and a mono external source (an audiobook
+// over ADB, a recording being monitored) would otherwise be configured at
+// stereo and play at half speed through the plug. The callers pass what they
+// are going to write.
+static int open_usb_compat(snd_pcm_t **pcm, const char *device, unsigned rate, int channels, int mode) {
+	char text[sizeof(output_pcm) + 192];
+	int len = snprintf(text, sizeof(text),
+					   "pcm." USB_COMPAT_PCM " { type plug slave { pcm \"%s\" format S16_LE rate %u"
+					   " channels %d } }",
+					   device, rate, channels);
+	if (len < 0 || (size_t)len >= sizeof(text)) {
+		return -EINVAL;
+	}
+
+	int err = snd_config_update();
+	if (err < 0) {
+		return err;
+	}
+	snd_config_t *conf = NULL;
+	err = snd_config_copy(&conf, snd_config);
+	if (err < 0) {
+		return err;
+	}
+	snd_input_t *in = NULL;
+	err = snd_input_buffer_open(&in, text, len);
+	if (err >= 0) {
+		err = snd_config_load(conf, in);
+		snd_input_close(in);
+	}
+	if (err >= 0) {
+		err = snd_pcm_open_lconf(pcm, USB_COMPAT_PCM, SND_PCM_STREAM_PLAYBACK, mode, conf);
+	}
+	snd_config_delete(conf);
+	if (err >= 0) {
+		usb_compat_pcm = *pcm;
+		snprintf(usb_compat_device, sizeof(usb_compat_device), "%s", device);
+	}
+	return err;
+}
+
 #ifndef HOST_BUILD
 // How the kernel's free memory is split up, one line per zone: the number of
 // free blocks of 1, 2, 4, 8... pages. Written when a driver finds no memory,
@@ -1437,6 +1611,23 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		}
 	}
 
+	// Compatibility mode on the port (usbaudio.h): the card is behind a plug
+	// of this player's own whose slave is pinned to 48 kHz/16 bit, so the rate
+	// and depth asked of it are always ones the device takes. The stream is
+	// then converted to that format by the plug, before the card sees it --
+	// which is the whole point, because the card is the thing that was
+	// refusing the stream.
+	//
+	// Only while a USB card is really the output: with the setting on and the
+	// track playing to the jacks, nothing here applies and the built-in DAC
+	// keeps following the file, which is what it is good at.
+	bool usb_compat = false;
+	if (usb_route && usbaudio_compat_mode()) {
+		usb_compat = true;
+		fprintf(stderr, "audio: compatibility mode; the card is fed %d Hz, %d bit, converted by the plug\n",
+				USBAUDIO_COMPAT_RATE, USBAUDIO_COMPAT_BITS);
+	}
+
 	int err = -EBUSY;
 	int attempts = 0;
 	// A dongle that has just been re-enumerated answers ENODEV/ENXIO/EIO for as
@@ -1449,6 +1640,7 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	int budget = (bluetooth && bluetooth_audio_active()) ? 160 : (usb_route ? USB_OPEN_USB_BUDGET : 40);
 	for (; attempts < budget; attempts++) {
 		err = convert_to ? open_bluetooth_at_rate(&pcm_handle, device, convert_to, mode)
+			: usb_compat ? open_usb_compat(&pcm_handle, device, USBAUDIO_COMPAT_RATE, channels, mode)
 						 : snd_pcm_open(&pcm_handle, device, SND_PCM_STREAM_PLAYBACK, mode);
 		if (err >= 0) {
 			break;
@@ -1490,6 +1682,36 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		// open would move the listener to the jack for good.
 		if (err >= 0 && bluetooth && !bluetooth_audio_active()) {
 			audio_set_output_device(NULL);
+		}
+	} else if (err < 0 && usb_route && !usb_compat) {
+		// A USB card that will not open the track's own format is not
+		// necessarily a card that will not open anything. Some do exactly one:
+		// a fixed 48 kHz/16-bit interface is what two of the desktop DACs
+		// behind the Head-Fi reports present, and they refuse a 44.1 kHz
+		// 24-bit stream with whatever errno their driver picks.
+		//
+		// So the port is asked again at the format those devices take, through
+		// the same plug compatibility mode uses -- and if that is what makes it
+		// play, the setting is switched on and said out loud, because a player
+		// that quietly halved the quality of every track to the port would be
+		// worse than one that refused it. Nothing happens on the back of a
+		// dongle that has merely gone quiet: that one fails here too and the
+		// existing retry rebuilds it, unchanged.
+		fprintf(stderr, "audio: '%s' refused the %d Hz / %d bit stream (%s); trying %d Hz / %d bit\n", device,
+				sample_rate, bits_per_sample, snd_strerror(err), USBAUDIO_COMPAT_RATE, USBAUDIO_COMPAT_BITS);
+		err = open_usb_compat(&pcm_handle, device, USBAUDIO_COMPAT_RATE, channels, mode);
+		if (err >= 0) {
+			fprintf(stderr, "audio: compatibility mode works for '%s'; the port runs at %d Hz / %d bit from now on\n",
+					device, USBAUDIO_COMPAT_RATE, USBAUDIO_COMPAT_BITS);
+			usb_compat = true;
+			usbaudio_set_compat_mode(true);
+			// What the plug is asked for below is still the track's own format:
+			// the plug is the thing converting it, and the caller writes the
+			// frames it decoded. Only the card's side of the plug is pinned.
+		} else {
+			fprintf(stderr, "audio: '%s' would not open (%s after %d attempts); the track waits for it rather than "
+							"playing to the jack\n",
+					device, snd_strerror(err), attempts);
 		}
 	} else if (err < 0 && usb_route) {
 		fprintf(stderr, "audio: '%s' would not open (%s after %d attempts); the track waits for it rather than "
@@ -2296,6 +2518,12 @@ static snd_pcm_sframes_t pcm_write_bluetooth(snd_pcm_t *pcm, const void *buf, sn
 	return (snd_pcm_sframes_t)done;
 }
 
+static audio_pcm_tap_cb_t pcm_tap_cb = NULL;
+
+void audio_set_pcm_tap_cb(audio_pcm_tap_cb_t cb) {
+	__atomic_store_n(&pcm_tap_cb, cb, __ATOMIC_RELEASE);
+}
+
 static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd_pcm_uframes_t frames, int channels,
 										   int rate, int bits, snd_pcm_uframes_t *period) {
 	for (int attempt = 0; attempt < 8; attempt++) {
@@ -2346,6 +2574,10 @@ static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd
 			written = snd_pcm_writei(*pcm, buf, frames);
 		}
 		if (written >= 0) {
+			audio_pcm_tap_cb_t tap = __atomic_load_n(&pcm_tap_cb, __ATOMIC_ACQUIRE);
+			if (tap && written > 0) {
+				tap(buf, (int)written, rate, channels, bits);
+			}
 			return written;
 		}
 
@@ -2602,6 +2834,469 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 // the file, no decode step needed.
 static void play_decoded_file(const char *filepath, decode_format_t format);
 
+// ---------------------------------------------------------------------------
+// Overlapping Crossfade runtime (automatic track transitions only)
+//
+// While Track A approaches its natural end, Track B is opened in parallel and
+// mixed into Track A's output stream using an equal-power curve BEFORE the
+// shared effects chain (EQ, soundfield, crossfeed, mono, balance, software
+// volume, visualizer). When Track A finishes, Track B takes over the playback
+// thread seamlessly from its exact read position -- keeping the ALSA PCM open
+// when the output format matches, or switching cleanly to Track B's native
+// rate/depth/channels when it differs.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	bool open;
+	bool is_wav;
+	char path[512];
+	decode_format_t format;
+	decoder_t *dec;
+	FILE *wav_f;
+	wav_info_t wav_info;
+	unsigned char *wav_raw;
+	size_t wav_raw_cap;
+	int64_t wav_read_pos;
+	uint64_t frames_consumed; // source frames read from dec or wav_f
+	uint64_t total_frames;
+	int sample_rate;
+	int channels;
+	int source_bits;
+	int native_out_bits;
+	int rg_q15;
+	crossfade_resampler_t resampler;
+	void *mix_buf;
+	size_t mix_buf_bytes;
+	double xfade_span_secs;
+	double xfade_elapsed_secs;
+} xfade_incoming_t;
+
+static xfade_incoming_t xfade_carry; // handed off from Track A to Track B on playback_thread
+
+static void xfade_close(xfade_incoming_t *xf) {
+	if (!xf) {
+		return;
+	}
+	if (xf->dec) {
+		decoder_close(xf->dec);
+		xf->dec = NULL;
+	}
+	if (xf->wav_f) {
+		fclose(xf->wav_f);
+		xf->wav_f = NULL;
+	}
+	free(xf->wav_raw);
+	xf->wav_raw = NULL;
+	xf->wav_raw_cap = 0;
+	free(xf->mix_buf);
+	xf->mix_buf = NULL;
+	xf->mix_buf_bytes = 0;
+	xf->open = false;
+}
+
+static bool xfade_open_incoming(xfade_incoming_t *xf, const char *filepath, int rg_q15,
+								int dst_rate, int dst_channels) {
+	memset(xf, 0, sizeof(*xf));
+	if (!filepath || !filepath[0] || dst_rate <= 0 || dst_channels < 1 || dst_channels > 2) {
+		return false;
+	}
+
+	// Never block inside a growing file's open while Track A is actively feeding
+	// the DAC: if a streaming track is still downloading and its header isn't on
+	// disk yet, fall back cleanly to normal completion.
+	decode_format_t fmt = decode_detect_format(filepath);
+	if (fmt == DECODE_FORMAT_UNKNOWN) {
+		FILE *wf = NULL;
+		wav_info_t wi;
+		int parsed = parse_wav(filepath, &wi, &wf);
+		if (parsed == WAV_UNSUPPORTED && sndfile_available()) {
+			fmt = DECODE_FORMAT_SNDFILE;
+		} else if (parsed == WAV_OK) {
+			if (wi.channels < 1 || wi.channels > 2 || wi.sample_rate <= 0 || wi.src_frame_bytes <= 0) {
+				fclose(wf);
+				return false;
+			}
+			xf->is_wav = true;
+			xf->wav_f = wf;
+			xf->wav_info = wi;
+			xf->sample_rate = wi.sample_rate;
+			xf->channels = wi.channels;
+			xf->source_bits = wi.bits_per_sample;
+			xf->native_out_bits = wi.out_bits;
+			xf->total_frames = (uint64_t)(wi.data_size / wi.src_frame_bytes);
+		} else {
+			return false;
+		}
+	}
+
+	if (!xf->is_wav) {
+		decoder_t *dec = decoder_open(filepath, fmt);
+		if (!dec) {
+			return false;
+		}
+		if (decoder_passthrough(dec)) {
+			if (!(output_is_bluetooth() && decoder_dsd_to_pcm(dec))) {
+				// Native DoP cannot be amplitude-scaled or mixed.
+				decoder_close(dec);
+				return false;
+			}
+		}
+		int ch = decoder_channels(dec);
+		int sr = decoder_sample_rate(dec);
+		if (ch < 1 || ch > 2 || sr <= 0) {
+			decoder_close(dec);
+			return false;
+		}
+		xf->dec = dec;
+		xf->format = fmt;
+		xf->sample_rate = sr;
+		xf->channels = ch;
+		xf->source_bits = decoder_source_bits(dec);
+		xf->native_out_bits = xf->source_bits > 16 ? 32 : 16;
+		xf->total_frames = decoder_total_pcm_frames(dec);
+	}
+
+	snprintf(xf->path, sizeof(xf->path), "%s", filepath);
+	xf->rg_q15 = rg_q15 > 0 ? rg_q15 : 32768;
+	crossfade_resampler_init(&xf->resampler, xf->sample_rate, xf->channels, dst_rate, dst_channels);
+	xf->open = true;
+	return true;
+}
+
+static int xfade_read_wav_s16(xfade_incoming_t *xf, int16_t *dst, int max_frames) {
+	if (!xf->wav_f || max_frames <= 0) {
+		return 0;
+	}
+	const wav_info_t *wi = &xf->wav_info;
+	int64_t left = wi->data_size - xf->wav_read_pos;
+	if (left < wi->src_frame_bytes) {
+		return 0;
+	}
+	size_t want_frames = (size_t)max_frames;
+	if ((int64_t)(want_frames * (size_t)wi->src_frame_bytes) > left) {
+		want_frames = (size_t)(left / wi->src_frame_bytes);
+	}
+	if (want_frames == 0) {
+		return 0;
+	}
+
+	if (wi->out_bits == 16 && !wav_needs_conversion(wi)) {
+		size_t got_bytes = fread(dst, 1, want_frames * (size_t)wi->src_frame_bytes, xf->wav_f);
+		size_t got_frames = got_bytes / (size_t)wi->src_frame_bytes;
+		xf->wav_read_pos += (int64_t)(got_frames * (size_t)wi->src_frame_bytes);
+		return (int)got_frames;
+	}
+
+	size_t raw_need = want_frames * (size_t)wi->src_frame_bytes;
+	size_t conv_need = (wi->out_bits == 32) ? want_frames * (size_t)wi->channels * sizeof(int32_t) : 0;
+	size_t total_need = raw_need + conv_need;
+	if (total_need > xf->wav_raw_cap) {
+		unsigned char *grown = realloc(xf->wav_raw, total_need);
+		if (!grown) {
+			return 0;
+		}
+		xf->wav_raw = grown;
+		xf->wav_raw_cap = total_need;
+	}
+	size_t got_bytes = fread(xf->wav_raw, 1, raw_need, xf->wav_f);
+	size_t got_frames = got_bytes / (size_t)wi->src_frame_bytes;
+	xf->wav_read_pos += (int64_t)(got_frames * (size_t)wi->src_frame_bytes);
+	if (got_frames == 0) {
+		return 0;
+	}
+	if (wi->out_bits == 16) {
+		wav_convert(wi, xf->wav_raw, dst, got_frames);
+	} else {
+		int32_t *tmp32 = (int32_t *)(xf->wav_raw + raw_need);
+		if (wav_needs_conversion(wi)) {
+			wav_convert(wi, xf->wav_raw, tmp32, got_frames);
+		} else {
+			memcpy(tmp32, xf->wav_raw, got_frames * (size_t)wi->channels * sizeof(int32_t));
+		}
+		size_t samples = got_frames * (size_t)wi->channels;
+		for (size_t i = 0; i < samples; i++) {
+			dst[i] = (int16_t)(tmp32[i] >> 16);
+		}
+	}
+	return (int)got_frames;
+}
+
+static int xfade_read_wav_s32(xfade_incoming_t *xf, int32_t *dst, int max_frames) {
+	if (!xf->wav_f || max_frames <= 0) {
+		return 0;
+	}
+	const wav_info_t *wi = &xf->wav_info;
+	int64_t left = wi->data_size - xf->wav_read_pos;
+	if (left < wi->src_frame_bytes) {
+		return 0;
+	}
+	size_t want_frames = (size_t)max_frames;
+	if ((int64_t)(want_frames * (size_t)wi->src_frame_bytes) > left) {
+		want_frames = (size_t)(left / wi->src_frame_bytes);
+	}
+	if (want_frames == 0) {
+		return 0;
+	}
+
+	if (wi->out_bits == 32 && !wav_needs_conversion(wi)) {
+		size_t got_bytes = fread(dst, 1, want_frames * (size_t)wi->src_frame_bytes, xf->wav_f);
+		size_t got_frames = got_bytes / (size_t)wi->src_frame_bytes;
+		xf->wav_read_pos += (int64_t)(got_frames * (size_t)wi->src_frame_bytes);
+		return (int)got_frames;
+	}
+
+	size_t raw_need = want_frames * (size_t)wi->src_frame_bytes;
+	size_t conv_need = (wi->out_bits == 16) ? want_frames * (size_t)wi->channels * sizeof(int16_t) : 0;
+	size_t total_need = raw_need + conv_need;
+	if (total_need > xf->wav_raw_cap) {
+		unsigned char *grown = realloc(xf->wav_raw, total_need);
+		if (!grown) {
+			return 0;
+		}
+		xf->wav_raw = grown;
+		xf->wav_raw_cap = total_need;
+	}
+	size_t got_bytes = fread(xf->wav_raw, 1, raw_need, xf->wav_f);
+	size_t got_frames = got_bytes / (size_t)wi->src_frame_bytes;
+	xf->wav_read_pos += (int64_t)(got_frames * (size_t)wi->src_frame_bytes);
+	if (got_frames == 0) {
+		return 0;
+	}
+	if (wi->out_bits == 32) {
+		wav_convert(wi, xf->wav_raw, dst, got_frames);
+	} else {
+		int16_t *tmp16 = (int16_t *)(xf->wav_raw + raw_need);
+		if (wav_needs_conversion(wi)) {
+			wav_convert(wi, xf->wav_raw, tmp16, got_frames);
+		} else {
+			memcpy(tmp16, xf->wav_raw, got_frames * (size_t)wi->channels * sizeof(int16_t));
+		}
+		size_t samples = got_frames * (size_t)wi->channels;
+		for (size_t i = 0; i < samples; i++) {
+			dst[i] = (int32_t)((uint32_t)(uint16_t)tmp16[i] << 16);
+		}
+	}
+	return (int)got_frames;
+}
+
+static int xfade_pull_s16_cb(void *user, int16_t *dst, int max_frames) {
+	xfade_incoming_t *xf = user;
+	int got = 0;
+	if (xf->is_wav) {
+		got = xfade_read_wav_s16(xf, dst, max_frames);
+	} else if (xf->dec) {
+		// Guard growing files so a starved incoming download never stalls Track A.
+		if (decoder_is_growing(xf->dec)) {
+			double head = growing_headroom_secs(xf->dec, xf->sample_rate, xf->frames_consumed);
+			if (head >= 0.0 && head < 0.25) {
+				return 0;
+			}
+		}
+		got = (int)decoder_read_pcm_frames_s16(xf->dec, (uint64_t)max_frames, dst);
+	}
+	if (got > 0) {
+		replaygain_apply_q15_s16(dst, got, xf->channels, xf->rg_q15);
+	}
+	return got;
+}
+
+static int xfade_pull_s32_cb(void *user, int32_t *dst, int max_frames) {
+	xfade_incoming_t *xf = user;
+	int got = 0;
+	if (xf->is_wav) {
+		got = xfade_read_wav_s32(xf, dst, max_frames);
+	} else if (xf->dec) {
+		if (decoder_is_growing(xf->dec)) {
+			double head = growing_headroom_secs(xf->dec, xf->sample_rate, xf->frames_consumed);
+			if (head >= 0.0 && head < 0.25) {
+				return 0;
+			}
+		}
+		got = (int)decoder_read_pcm_frames_s32(xf->dec, (uint64_t)max_frames, dst);
+	}
+	if (got > 0) {
+		replaygain_apply_q15_s32(dst, got, xf->channels, xf->rg_q15);
+	}
+	return got;
+}
+
+static bool xfade_should_allow(double total_secs, bool passthrough, double speed) {
+	if (!audio_crossfade_active() || passthrough) {
+		return false;
+	}
+	if (speed < 0.999 || speed > 1.001) {
+		return false;
+	}
+	if (total_secs <= 0.0) {
+		return false;
+	}
+	int want_secs = fade_secs;
+	if (total_secs < (double)want_secs + 2.0 && total_secs < 4.0) {
+		return false;
+	}
+	pthread_mutex_lock(&audio_mutex);
+	bool ab_on = ab_loop_armed && ab_loop_live();
+	pthread_mutex_unlock(&audio_mutex);
+	return !ab_on;
+}
+
+static double xfade_effective_span(double total_secs) {
+	double span = (double)fade_secs;
+	if (total_secs > 0.0 && span > total_secs * 0.5) {
+		span = total_secs * 0.5;
+	}
+	if (span < 1.0) {
+		span = 1.0;
+	}
+	return span;
+}
+
+static void xfade_step_mix(xfade_incoming_t *xf, void *out_buf, int frames,
+						   int dst_rate, int dst_channels, int dst_bits,
+						   double pos_secs, double total_secs, bool passthrough, double speed) {
+	if (frames <= 0 || dst_rate <= 0 || (dst_channels != 1 && dst_channels != 2)) {
+		return;
+	}
+	if (!xfade_should_allow(total_secs, passthrough, speed)) {
+		if (xf->open) {
+			xfade_close(xf);
+		}
+		return;
+	}
+
+	char staged[512];
+	int staged_rg = 32768;
+	pthread_mutex_lock(&audio_mutex);
+	snprintf(staged, sizeof(staged), "%s", staged_xfade_path);
+	staged_rg = staged_xfade_rg_q15;
+	pthread_mutex_unlock(&audio_mutex);
+
+	if (xf->open && (!staged[0] || strcmp(staged, xf->path) != 0)) {
+		xfade_close(xf);
+	}
+	if (!staged[0]) {
+		return;
+	}
+
+	double span = xfade_effective_span(total_secs);
+	double remaining = total_secs - pos_secs;
+	if (!xf->open) {
+		if (remaining > span) {
+			return;
+		}
+		if (!xfade_open_incoming(xf, staged, staged_rg, dst_rate, dst_channels)) {
+			pthread_mutex_lock(&audio_mutex);
+			if (strcmp(staged_xfade_path, staged) == 0) {
+				staged_xfade_path[0] = '\0';
+			}
+			pthread_mutex_unlock(&audio_mutex);
+			return;
+		}
+		xf->xfade_span_secs = remaining > 0.25 ? remaining : 0.25;
+		xf->xfade_elapsed_secs = 0.0;
+		fprintf(stderr, "audio[%ld]: crossfade: mixing in '%s' over %.2f s (%d Hz/%d ch -> %d Hz/%d ch)\n",
+				log_ms(), xf->path, xf->xfade_span_secs,
+				xf->sample_rate, xf->channels, dst_rate, dst_channels);
+	} else if (xf->resampler.dst_rate != dst_rate || xf->resampler.dst_channels != dst_channels) {
+		crossfade_resampler_init(&xf->resampler, xf->sample_rate, xf->channels, dst_rate, dst_channels);
+	}
+
+	size_t sample_bytes = (dst_bits == 32) ? sizeof(int32_t) : sizeof(int16_t);
+	size_t need_bytes = (size_t)frames * (size_t)dst_channels * sample_bytes;
+	if (need_bytes > xf->mix_buf_bytes) {
+		void *grown = realloc(xf->mix_buf, need_bytes);
+		if (!grown) {
+			xfade_close(xf);
+			return;
+		}
+		xf->mix_buf = grown;
+		xf->mix_buf_bytes = need_bytes;
+	}
+
+	uint64_t consumed = 0;
+	int got = 0;
+	if (dst_bits == 32) {
+		got = crossfade_resample_s32(&xf->resampler, (int32_t *)xf->mix_buf, frames,
+									 xfade_pull_s32_cb, xf, &consumed);
+		if (got < frames) {
+			memset((int32_t *)xf->mix_buf + (size_t)got * (size_t)dst_channels, 0,
+				   (size_t)(frames - got) * (size_t)dst_channels * sizeof(int32_t));
+		}
+	} else {
+		got = crossfade_resample_s16(&xf->resampler, (int16_t *)xf->mix_buf, frames,
+									 xfade_pull_s16_cb, xf, &consumed);
+		if (got < frames) {
+			memset((int16_t *)xf->mix_buf + (size_t)got * (size_t)dst_channels, 0,
+				   (size_t)(frames - got) * (size_t)dst_channels * sizeof(int16_t));
+		}
+	}
+	xf->frames_consumed += consumed;
+
+	double dt = (double)frames / (double)dst_rate;
+	double denom = xf->xfade_span_secs > 0.1 ? xf->xfade_span_secs : 0.1;
+	double t0 = xf->xfade_elapsed_secs / denom;
+	double t1 = (xf->xfade_elapsed_secs + dt) / denom;
+	if (t0 > 1.0) {
+		t0 = 1.0;
+	}
+	if (t1 > 1.0) {
+		t1 = 1.0;
+	}
+	xf->xfade_elapsed_secs += dt;
+
+	if (dst_bits == 32) {
+		crossfade_mix_s32((int32_t *)out_buf, (const int32_t *)xf->mix_buf, frames, dst_channels, t0, t1);
+	} else {
+		crossfade_mix_s16((int16_t *)out_buf, (const int16_t *)xf->mix_buf, frames, dst_channels, t0, t1);
+	}
+}
+
+static bool xfade_commit_handoff(xfade_incoming_t *xf) {
+	if (!xf || !xf->open || xf->frames_consumed == 0) {
+		return false;
+	}
+
+	if (xf->total_frames > 0 && xf->frames_consumed >= xf->total_frames) {
+		xfade_close(xf);
+		return false;
+	}
+
+	free(xf->mix_buf);
+	xf->mix_buf = NULL;
+	xf->mix_buf_bytes = 0;
+
+	pthread_mutex_lock(&audio_mutex);
+	if (audio_command == AUDIO_CMD_STOP || play_request) {
+		pthread_mutex_unlock(&audio_mutex);
+		xfade_close(xf);
+		return false;
+	}
+	snprintf(current_filepath, sizeof(current_filepath), "%s", xf->path);
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	snprintf(xfade_handoff_path, sizeof(xfade_handoff_path), "%s", xf->path);
+	xfade_handoff_pending = true;
+	audio_command = AUDIO_CMD_PLAY;
+	playback_status = AUDIO_STATUS_PLAYING;
+	track_completed = false;
+	ab_loop_a_secs = -1.0;
+	ab_loop_b_secs = -1.0;
+	ab_loop_armed = false;
+	pthread_mutex_unlock(&audio_mutex);
+
+	xfade_carry = *xf;
+	memset(xf, 0, sizeof(*xf));
+
+	fprintf(stderr, "audio[%ld]: crossfade: handed off seamlessly to '%s' at %.2f s\n",
+			log_ms(), xfade_carry.path,
+			xfade_carry.sample_rate > 0 ? (double)xfade_carry.frames_consumed / xfade_carry.sample_rate : 0.0);
+
+	if (xfade_handoff_hook) {
+		xfade_handoff_hook();
+	}
+	return true;
+}
+
 // What a seek does to the queued audio.
 //
 // A card: dropped and prepared, so the new position is heard at once.
@@ -2625,23 +3320,56 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 	snd_pcm_prepare(pcm);
 }
 
+static void apply_track_replaygain_s16(short *frames, int frame_count, int channels, int carried_rg_q15, bool from_xfade) {
+	if (from_xfade) {
+		replaygain_apply_q15_s16(frames, frame_count, channels, carried_rg_q15);
+	} else {
+		replaygain_process(frames, frame_count, channels);
+	}
+}
+
+static void apply_track_replaygain_s32(int32_t *frames, int frame_count, int channels, int carried_rg_q15, bool from_xfade) {
+	if (from_xfade) {
+		replaygain_apply_q15_s32(frames, frame_count, channels, carried_rg_q15);
+	} else {
+		replaygain_process_s32(frames, frame_count, channels);
+	}
+}
+
 static void play_wav_file(const char *filepath) {
 	FILE *f = NULL;
 	wav_info_t info;
-	int parsed = parse_wav(filepath, &info, &f);
-	// ADPCM, a-law and the rest: libsndfile reads them, and the decoded path
-	// plays what it hands over.
-	if (parsed == WAV_UNSUPPORTED && sndfile_available()) {
-		play_decoded_file(filepath, DECODE_FORMAT_SNDFILE);
-		return;
-	}
-	if (parsed != WAV_OK) {
-		fprintf(stderr, "Audio: Failed to parse WAV metadata: %s\n", filepath);
-		pthread_mutex_lock(&audio_mutex);
-		audio_command = AUDIO_CMD_STOP;
-		playback_status = AUDIO_STATUS_STOPPED;
-		pthread_mutex_unlock(&audio_mutex);
-		return;
+	int64_t initial_bytes = 0;
+	bool from_xfade = false;
+	int carried_rg_q15 = 32768;
+
+	if (xfade_carry.open && xfade_carry.is_wav && strcmp(xfade_carry.path, filepath) == 0) {
+		f = xfade_carry.wav_f;
+		info = xfade_carry.wav_info;
+		initial_bytes = xfade_carry.wav_read_pos;
+		carried_rg_q15 = xfade_carry.rg_q15;
+		xfade_carry.wav_f = NULL;
+		xfade_close(&xfade_carry);
+		from_xfade = true;
+	} else {
+		if (xfade_carry.open) {
+			xfade_close(&xfade_carry);
+		}
+		int parsed = parse_wav(filepath, &info, &f);
+		// ADPCM, a-law and the rest: libsndfile reads them, and the decoded path
+		// plays what it hands over.
+		if (parsed == WAV_UNSUPPORTED && sndfile_available()) {
+			play_decoded_file(filepath, DECODE_FORMAT_SNDFILE);
+			return;
+		}
+		if (parsed != WAV_OK) {
+			fprintf(stderr, "Audio: Failed to parse WAV metadata: %s\n", filepath);
+			pthread_mutex_lock(&audio_mutex);
+			audio_command = AUDIO_CMD_STOP;
+			playback_status = AUDIO_STATUS_STOPPED;
+			pthread_mutex_unlock(&audio_mutex);
+			return;
+		}
 	}
 
 	// Progress, seeks and pauses count bytes of the file, not of what reaches the device.
@@ -2649,7 +3377,7 @@ static void play_wav_file(const char *filepath) {
 	int src_frame_bytes = info.src_frame_bytes;
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)info.data_size / bytes_per_sec;
-	progress_current_secs = opening_position();
+	progress_current_secs = from_xfade ? ((double)initial_bytes / bytes_per_sec) : opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = info.sample_rate;
 	stream_channels = info.channels;
@@ -2717,10 +3445,14 @@ static void play_wav_file(const char *filepath) {
 	// progress_current_secs negative and also decides whether a track finished
 	// or was cut short (cut_short, below), so the queue would advance on its
 	// own mid-book.
-	int64_t bytes_played = 0;
-	int64_t read_pos = 0; // bytes of the data chunk already read, ahead of bytes_played by what is queued
+	int64_t bytes_played = initial_bytes;
+	int64_t read_pos = initial_bytes; // bytes of the data chunk already read, ahead of bytes_played by what is queued
 	bool is_paused = false;
 	bool played_to_the_end = false;
+	bool handed_off_xfade = false;
+	xfade_incoming_t xfade_next;
+	memset(&xfade_next, 0, sizeof(xfade_next));
+	double total_secs = (double)info.data_size / bytes_per_sec;
 	// Lifted once this track's first samples are in the card; see the write loop.
 	bool gap_unmuted = false;
 	int route_check = 0;
@@ -2742,6 +3474,8 @@ static void play_wav_file(const char *filepath) {
 			double target = seek_target_secs;
 			seek_request = false;
 			pthread_mutex_unlock(&audio_mutex);
+
+			xfade_close(&xfade_next);
 
 			int64_t target_byte_pos = (int64_t)(target * bytes_per_sec);
 			target_byte_pos = (target_byte_pos / src_frame_bytes) * src_frame_bytes;
@@ -2790,6 +3524,7 @@ static void play_wav_file(const char *filepath) {
 				// pause_stop_stream() mutes the DAC before the drop; the mute is
 				// lifted by the unpause's first write.
 				gap_unmuted = false;
+				xfade_close(&xfade_next);
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, src_frame_bytes);
 				if (rewind_bytes > 0) {
 					// What was still in the buffer was never heard: wind the
@@ -2968,8 +3703,11 @@ static void play_wav_file(const char *filepath) {
 				wav_convert(&info, raw, buffer, (size_t)frames_read);
 			}
 			health_lap(&health, STAGE_READ);
+			double pos_now = (double)bytes_played / bytes_per_sec;
 			if (info.out_bits == 16) {
-				replaygain_process((short *)buffer, frames_read, info.channels);
+				apply_track_replaygain_s16((short *)buffer, frames_read, info.channels, carried_rg_q15, from_xfade);
+				xfade_step_mix(&xfade_next, buffer, frames_read, info.sample_rate, info.channels, 16,
+							   pos_now, total_secs, false, 1.0);
 				eq_process((short *)buffer, frames_read, info.channels, info.sample_rate);
 				// Soundfield last, on the finished stereo pair -- the stock
 				// module sits at the end of the chain too, taking whatever the
@@ -2979,7 +3717,9 @@ static void play_wav_file(const char *filepath) {
 				mono_process((short *)buffer, frames_read, info.channels);
 				balance_process((short *)buffer, frames_read, info.channels);
 			} else {
-				replaygain_process_s32((int32_t *)buffer, frames_read, info.channels);
+				apply_track_replaygain_s32((int32_t *)buffer, frames_read, info.channels, carried_rg_q15, from_xfade);
+				xfade_step_mix(&xfade_next, buffer, frames_read, info.sample_rate, info.channels, 32,
+							   pos_now, total_secs, false, 1.0);
 				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
 				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
@@ -3002,6 +3742,17 @@ static void play_wav_file(const char *filepath) {
 				break;
 			}
 
+			pthread_mutex_lock(&audio_mutex);
+			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request;
+			pthread_mutex_unlock(&audio_mutex);
+
+			if (natural_end && xfade_commit_handoff(&xfade_next)) {
+				played_to_the_end = true;
+				handed_off_xfade = true;
+				break;
+			}
+			xfade_close(&xfade_next);
+
 			// Track completed naturally -- unless a stop or another track
 			// arrived while the last read was blocked. That is not an end but
 			// an interrupted read, and calling it "finished" advances the queue
@@ -3010,9 +3761,11 @@ static void play_wav_file(const char *filepath) {
 			// It happens with tracks played while still downloading:
 			// abandoning the download makes the read in flight return empty.
 			pthread_mutex_lock(&audio_mutex);
-			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request;
-			audio_command = AUDIO_CMD_STOP;
-			playback_status = AUDIO_STATUS_STOPPED;
+			natural_end = audio_command != AUDIO_CMD_STOP && !play_request;
+			if (!play_request) {
+				audio_command = AUDIO_CMD_STOP;
+				playback_status = AUDIO_STATUS_STOPPED;
+			}
 			track_completed = natural_end;
 			pthread_mutex_unlock(&audio_mutex);
 			played_to_the_end = natural_end;
@@ -3023,8 +3776,8 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		snd_pcm_uframes_t frames_to_write = (snd_pcm_uframes_t)frames_read;
-		if (fade_enabled) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)info.data_size / bytes_per_sec);
+		if (sequential_fade_active() && !from_xfade) {
+			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, total_secs);
 			int samples = (int)frames_to_write * info.channels;
 			if (info.out_bits == 32) {
 				fade_apply_s32((int32_t *)buffer, samples, gain);
@@ -3085,13 +3838,18 @@ static void play_wav_file(const char *filepath) {
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
+	xfade_close(&xfade_next);
+
 	pthread_mutex_lock(&audio_mutex);
-	mark_stopped_unless_replaced();
+	if (!handed_off_xfade) {
+		mark_stopped_unless_replaced();
+	}
 	bool replacing = play_request;
 	pthread_mutex_unlock(&audio_mutex);
 
-	// Gapless, on the same conditions as the decoded path.
-	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused &&
+	// Gapless (or crossfade handoff, which always holds the PCM seamlessly when
+	// the output format matches, regardless of the separate gapless setting).
+	bool keep_open = pcm_handle && (gapless_enabled || handed_off_xfade) && played_to_the_end && !is_paused &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
 		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size);
@@ -3181,38 +3939,55 @@ static int bluetooth_decimation(int sample_rate, int channels, int out_bits, boo
 static bool playback_reader_should_abort(void);
 
 static void play_decoded_file(const char *filepath, decode_format_t format) {
-	decoder_t *dec = decoder_open(filepath, format);
-	if (!dec && !subsonicstream_owns(filepath)) {
-		// A busy card (a cover decoding, the library scanning) can make the
-		// first open fail transiently; one more try costs nothing and saves
-		// the track.
-		usleep(200 * 1000);
-		dec = decoder_open(filepath, format);
-	}
+	decoder_t *dec = NULL;
+	uint64_t initial_frames = 0;
+	bool from_xfade = false;
+	int carried_rg_q15 = 32768;
 
-	// A file still downloading is not a broken file: it is not all there yet.
-	//
-	// A streamed track starts playing while it arrives, as soon as the cache
-	// reports enough. Between that report and this open there are a couple of
-	// thread hops, and now and then the decoder arrives a moment too early: the
-	// FLAC header is not complete and decoder_open() refuses.
-	//
-	// So it waits: while the file grows, bytes are arriving and retrying is
-	// worthwhile. The wait gives up on any command (another track, a stop, a
-	// pause), so it blocks nothing.
-	for (int wait = 0; !dec && growfile_is_growing(filepath) && wait < DECODER_GROW_RETRIES; wait++) {
-		pthread_mutex_lock(&audio_mutex);
-		bool leave = audio_command != AUDIO_CMD_PLAY || play_request || stop_thread;
-		pthread_mutex_unlock(&audio_mutex);
-		if (leave) {
-			break;
+	if (xfade_carry.open && !xfade_carry.is_wav && xfade_carry.dec && strcmp(xfade_carry.path, filepath) == 0) {
+		dec = xfade_carry.dec;
+		initial_frames = xfade_carry.frames_consumed;
+		carried_rg_q15 = xfade_carry.rg_q15;
+		xfade_carry.dec = NULL;
+		xfade_close(&xfade_carry);
+		from_xfade = true;
+	} else {
+		if (xfade_carry.open) {
+			xfade_close(&xfade_carry);
 		}
-		if (wait == 0) {
-			fprintf(stderr, "audio[%ld]: '%s' is still downloading, waiting instead of giving up\n", log_ms(),
-					filepath);
-		}
-		usleep(DECODER_GROW_RETRY_MS * 1000);
 		dec = decoder_open(filepath, format);
+		if (!dec && !subsonicstream_owns(filepath)) {
+			// A busy card (a cover decoding, the library scanning) can make the
+			// first open fail transiently; one more try costs nothing and saves
+			// the track.
+			usleep(200 * 1000);
+			dec = decoder_open(filepath, format);
+		}
+
+		// A file still downloading is not a broken file: it is not all there yet.
+		//
+		// A streamed track starts playing while it arrives, as soon as the cache
+		// reports enough. Between that report and this open there are a couple of
+		// thread hops, and now and then the decoder arrives a moment too early: the
+		// FLAC header is not complete and decoder_open() refuses.
+		//
+		// So it waits: while the file grows, bytes are arriving and retrying is
+		// worthwhile. The wait gives up on any command (another track, a stop, a
+		// pause), so it blocks nothing.
+		for (int wait = 0; !dec && growfile_is_growing(filepath) && wait < DECODER_GROW_RETRIES; wait++) {
+			pthread_mutex_lock(&audio_mutex);
+			bool leave = audio_command != AUDIO_CMD_PLAY || play_request || stop_thread;
+			pthread_mutex_unlock(&audio_mutex);
+			if (leave) {
+				break;
+			}
+			if (wait == 0) {
+				fprintf(stderr, "audio[%ld]: '%s' is still downloading, waiting instead of giving up\n", log_ms(),
+						filepath);
+			}
+			usleep(DECODER_GROW_RETRY_MS * 1000);
+			dec = decoder_open(filepath, format);
+		}
 	}
 
 	if (!dec) {
@@ -3229,7 +4004,23 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	}
 
 	// Headphones have no DSD mode to switch into: DSD goes to them as PCM.
-	bool dsd_as_pcm = decoder_passthrough(dec) && output_is_bluetooth() && decoder_dsd_to_pcm(dec);
+	bool dsd_as_pcm = !from_xfade && decoder_passthrough(dec) && output_is_bluetooth() && decoder_dsd_to_pcm(dec);
+	if (from_xfade && output_is_bluetooth() && decoder_dsd_multiple(dec) > 0 && !decoder_passthrough(dec)) {
+		dsd_as_pcm = true;
+	}
+
+	// And a USB DAC behind the compatibility plug has no DoP path either,
+	// though for a different reason: the plug resamples, and a DSD bitstream
+	// resampled is noise rather than quieter DSD. So DoP to such a card is
+	// decided the way Bluetooth's is -- converted to PCM here, where the
+	// conversion is a filter and the output is real audio -- rather than being
+	// refused by the device. The 176.4 kHz the DSD decoder produces is still
+	// more than the plug's 48 kHz slave takes, and the plug resamples that
+	// down; the stream is linear PCM by then, so that is a quality choice the
+	// hint on the settings row explains, not a broken bitstream.
+	if (decoder_passthrough(dec) && output_is_usb() && usbaudio_compat_mode() && decoder_dsd_to_pcm(dec)) {
+		dsd_as_pcm = true;
+	}
 
 	int channels = decoder_channels(dec);
 	int sample_rate = decoder_sample_rate(dec);
@@ -3238,8 +4029,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	// New track, clean start: the crossfeed delay line still holds half a
 	// millisecond of the previous one, which would be audible over a quiet
-	// opening.
-	crossfeed_reset();
+	// opening. Keep it continuous when Track B was already playing through the
+	// crossfade overlap.
+	if (!from_xfade) {
+		crossfeed_reset();
+	}
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
 	// audio. Nothing in the chain may touch them -- see decoder_passthrough().
@@ -3257,7 +4051,13 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int decim_factor = bluetooth_decimation(sample_rate, channels, out_bits, passthrough);
 	// 176.4 kHz is more than any Bluetooth link carries, whatever the
 	// decimation settings say.
-	if (dsd_as_pcm && decim_factor == 1) {
+	//
+	// Bluetooth only, and the sink's own rate: this is the link's budget, not
+	// the codec's. A USB DAC in compatibility mode takes the same 176.4 kHz
+	// straight into the plug, which resamples it down to its slave's 48 kHz
+	// itself -- doing it twice here would be work for nothing, and would put
+	// a decimation stage in front of a device that already has one.
+	if (dsd_as_pcm && output_is_bluetooth() && decim_factor == 1) {
 		unsigned sink = bluetooth_sink_rate();
 		decim_factor = decimate_factor_for(sample_rate, sink ? (int)sink : 44100);
 	}
@@ -3272,7 +4072,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)total_frames / sample_rate;
-	progress_current_secs = opening_position();
+	progress_current_secs = from_xfade ? ((double)initial_frames / sample_rate) : opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = sample_rate;
 	stream_channels = channels;
@@ -3377,9 +4177,13 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// progress_current_secs negative and also decides whether a track finished
 	// or was cut short (cut_short, below), so the queue would advance on its
 	// own mid-book.
-	int64_t bytes_played = 0;
+	int64_t bytes_played = (int64_t)initial_frames * frame_bytes;
 	bool is_paused = false;
 	bool played_to_the_end = false;
+	bool handed_off_xfade = false;
+	xfade_incoming_t xfade_next;
+	memset(&xfade_next, 0, sizeof(xfade_next));
+	double total_secs = sample_rate > 0 ? (double)total_frames / sample_rate : 0.0;
 	// Lifted once this track's first samples are in the card; see the write loop.
 	bool gap_unmuted = false;
 	int route_check = 0;
@@ -3410,6 +4214,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			double target = seek_target_secs;
 			seek_request = false;
 			pthread_mutex_unlock(&audio_mutex);
+
+			xfade_close(&xfade_next);
 
 			uint64_t target_frame = (uint64_t)(target * sample_rate);
 			if (target_frame > total_frames) {
@@ -3523,6 +4329,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// pause_stop_stream() mutes the DAC before the drop; the mute is
 				// lifted by the unpause's first write.
 				gap_unmuted = false;
+				xfade_close(&xfade_next);
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, frame_bytes) * decim_factor;
 				if (rewind_bytes > 0) {
 					// The frames still queued were never heard: put the decoder
@@ -3691,6 +4498,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// same at normal speed, and deliberately not at any other.
 		uint64_t frames_read;
 		uint64_t input_frames;
+		double pos_now = (double)bytes_played / bytes_per_sec;
 		health_mark(&health);
 		if (out_bits == 32) {
 			frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
@@ -3709,7 +4517,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// ReplayGain first: it is a correction to the source level, so
 				// everything after it works on the level the listener will
 				// actually hear.
-				replaygain_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				apply_track_replaygain_s32((int32_t *)buffer, (int)frames_read, channels, carried_rg_q15, from_xfade);
+				xfade_step_mix(&xfade_next, buffer, (int)frames_read, out_rate, channels, 32,
+							   pos_now, total_secs, passthrough, 1.0);
 				eq_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels);
 				// Crossfeed after soundfield and before balance: one widens the
@@ -3734,7 +4544,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			}
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0) {
-				replaygain_process((short *)buffer, (int)frames_read, channels);
+				apply_track_replaygain_s16((short *)buffer, (int)frames_read, channels, carried_rg_q15, from_xfade);
+				xfade_step_mix(&xfade_next, buffer, (int)frames_read, sample_rate, channels, 16,
+							   pos_now, total_secs, false, want_speed);
 				// The graphic EQ, in place on the decoded block. A no-op when off.
 				eq_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// ...then the stereo width, at the end of the chain.
@@ -3829,6 +4641,17 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 			pthread_mutex_lock(&audio_mutex);
 			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
+			pthread_mutex_unlock(&audio_mutex);
+
+			if (natural_end && xfade_commit_handoff(&xfade_next)) {
+				played_to_the_end = true;
+				handed_off_xfade = true;
+				break;
+			}
+			xfade_close(&xfade_next);
+
+			pthread_mutex_lock(&audio_mutex);
+			natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
 			// A replacement can interrupt a RAM read with zero frames. Preserve
 			// its PLAY command/status; only the outgoing track has ended.
 			if (!play_request) {
@@ -3850,8 +4673,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		}
 
 		// The fade is a gain, so it is one more thing a DoP stream cannot have.
-		if (fade_enabled && !passthrough) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)total_frames / sample_rate);
+		// When Track B entered through crossfade, its opening was already faded
+		// in during the overlap, so skip the sequential fade-in ramp.
+		if (sequential_fade_active() && !passthrough && !from_xfade) {
+			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, total_secs);
 			int samples = (int)frames_read * channels;
 			if (out_bits == 32) {
 				fade_apply_s32((int32_t *)buffer, samples, gain);
@@ -3921,19 +4746,22 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
+	xfade_close(&xfade_next);
+
 	pthread_mutex_lock(&audio_mutex);
-	mark_stopped_unless_replaced();
+	if (!handed_off_xfade) {
+		mark_stopped_unless_replaced();
+	}
 	// A request waiting here means the user moved on (see the skip hold below).
 	bool replacing = play_request;
 	pthread_mutex_unlock(&audio_mutex);
 
-	// The track ended on its own, gapless is on and nothing special happened:
-	// the PCM stays open with its queue inside and the next track appends to
-	// it. See the comment above gapless_release() for the conditions and the
-	// reason behind each.
+	// The track ended on its own, gapless is on (or crossfade handed off into
+	// the incoming track) and nothing special happened: the PCM stays open with
+	// its queue inside and the next track appends to it.
 	//
 	// Over Bluetooth only while the handle is live: see bt_hold_usable().
-	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused && !passthrough &&
+	bool keep_open = pcm_handle && (gapless_enabled || handed_off_xfade) && played_to_the_end && !is_paused && !passthrough &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
 		gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);
@@ -4130,14 +4958,30 @@ static void *playback_thread_func(void *arg) {
 
 		char filepath[512];
 		strncpy(filepath, current_filepath, sizeof(filepath));
+		filepath[sizeof(filepath) - 1] = '\0';
 		play_request = false;
 		play_request_ms = 0;
 		track_starting = true;
 		playback_context_active = true;
 		pthread_mutex_unlock(&audio_mutex);
 
-		play_file(filepath);
-		track_started(); // a track that never reached its open
+		for (;;) {
+			play_file(filepath);
+			track_started(); // a track that never reached its open
+
+			if (!xfade_carry.open) {
+				break;
+			}
+			pthread_mutex_lock(&audio_mutex);
+			bool interrupted = stop_thread || play_request || audio_command == AUDIO_CMD_STOP;
+			pthread_mutex_unlock(&audio_mutex);
+			if (interrupted) {
+				xfade_close(&xfade_carry);
+				break;
+			}
+			snprintf(filepath, sizeof(filepath), "%s", xfade_carry.path);
+			track_starting = true;
+		}
 
 		pthread_mutex_lock(&audio_mutex);
 		playback_context_active = false;
@@ -4237,11 +5081,20 @@ int audio_play(const char *filepath) {
 	stream_channels = 0;
 	seek_request = false;
 	seek_target_secs = -1.0;
+	// The A-B points are positions in the track that is going; a new one
+	// would loop a stretch of the old track at the new file's timeline.
+	ab_loop_a_secs = -1.0;
+	ab_loop_b_secs = -1.0;
+	ab_loop_armed = false;
 	stream_bits = 0;
 	stream_bitrate_kbps = 0;
 	stream_lossy = false;
 	stream_codec[0] = '\0';
 	track_completed = false; // fresh playback; any prior completion is consumed
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	xfade_handoff_pending = false;
+	xfade_handoff_path[0] = '\0';
 	pthread_cond_signal(&audio_cond);
 	pthread_mutex_unlock(&audio_mutex);
 	return 0;
@@ -4274,6 +5127,14 @@ int audio_play_at(const char *filepath, double start_secs) {
 	progress_current_secs = start_secs > 0 ? start_secs : 0;
 	progress_floor_secs = -1.0;
 	progress_total_secs = 0;
+	// The A-B points belong to the track that was playing; see audio_play().
+	ab_loop_a_secs = -1.0;
+	ab_loop_b_secs = -1.0;
+	ab_loop_armed = false;
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	xfade_handoff_pending = false;
+	xfade_handoff_path[0] = '\0';
 	pthread_mutex_unlock(&audio_mutex);
 
 	pthread_cond_signal(&audio_cond);
@@ -4299,6 +5160,14 @@ int audio_play_paused(const char *filepath, double start_secs) {
 	progress_current_secs = start_secs > 0 ? start_secs : 0;
 	progress_floor_secs = -1.0;
 	progress_total_secs = 0;
+	// The A-B points belong to the track that was playing; see audio_play().
+	ab_loop_a_secs = -1.0;
+	ab_loop_b_secs = -1.0;
+	ab_loop_armed = false;
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	xfade_handoff_pending = false;
+	xfade_handoff_path[0] = '\0';
 	pthread_mutex_unlock(&audio_mutex);
 
 	pthread_cond_signal(&audio_cond);
@@ -4394,6 +5263,10 @@ bool audio_suspend_freeze(int timeout_ms) {
 	seek_request = false;
 	seek_target_secs = -1.0;
 	track_completed = false;
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	xfade_handoff_pending = false;
+	xfade_handoff_path[0] = '\0';
 	hold_flush_request = true;
 	pthread_cond_broadcast(&audio_cond);
 	pthread_mutex_unlock(&audio_mutex);
@@ -4431,6 +5304,8 @@ bool audio_suspend_freeze(int timeout_ms) {
 	return true;
 }
 
+static void external_end(const void *owner, bool force);
+
 // A real power-off or reboot has the same last transition as suspend, except
 // that nothing is coming back to unmute the route. Fade the DAC to silence
 // first, close every PCM (local, gapless, and external), then park the HBC3000
@@ -4438,7 +5313,7 @@ bool audio_suspend_freeze(int timeout_ms) {
 // stage. The caller has already saved the playback position.
 bool audio_prepare_poweroff(void) {
 	alsa_poweroff_mute();
-	audio_external_end();
+	external_end(NULL, true);
 	if (!audio_suspend_freeze(3000)) {
 		// A route transition finishing concurrently may have restored its
 		// short-lived mute; reassert the shutdown mute before returning to the
@@ -4504,6 +5379,10 @@ void audio_stop(void) {
 	seek_request = false;
 	seek_target_secs = -1.0;
 	track_completed = false; // deliberate stop is not a natural completion
+	staged_xfade_path[0] = '\0';
+	staged_xfade_rg_q15 = 32768;
+	xfade_handoff_pending = false;
+	xfade_handoff_path[0] = '\0';
 	pthread_cond_broadcast(&audio_cond);
 	pthread_mutex_unlock(&audio_mutex);
 	subsonicstream_cancel();
@@ -4626,7 +5505,70 @@ void audio_seek(double seconds) {
 	progress_floor_secs = -1.0;		// and a deliberate jump outranks the pause floor
 	seek_target_secs = seconds;
 	seek_request = true;
+	// A scrub that carries the playhead to B, or past it, leaves the loop
+	// disarmed. The points stay -- scrubbing back inside the region arms the
+	// loop again -- but a loop whose end sits behind the playhead would wind
+	// it back on the next block, fighting the very scrub that moved it.
+	if (ab_loop_b_secs >= 0.0 && seconds >= ab_loop_b_secs) {
+		ab_loop_armed = false;
+	}
 	pthread_mutex_unlock(&audio_mutex);
+}
+
+// Mark A, at the position the player reports. Both points are kept as they
+// are: a mark that puts A behind or on B leaves the loop not live (the bar
+// shows the two out of order), and the next mark that puts them right arms
+// it again.
+void audio_ab_set_a(double seconds) {
+	if (seconds < 0.0) {
+		seconds = 0.0;
+	}
+	pthread_mutex_lock(&audio_mutex);
+	ab_loop_a_secs = seconds;
+	ab_loop_armed = ab_loop_live();
+	pthread_mutex_unlock(&audio_mutex);
+}
+
+// Mark B, at the position the player reports. Marking B arms the loop: the
+// playhead is at its end, and the block that follows winds playback back to
+// A.
+void audio_ab_set_b(double seconds) {
+	if (seconds < 0.0) {
+		seconds = 0.0;
+	}
+	pthread_mutex_lock(&audio_mutex);
+	ab_loop_b_secs = seconds;
+	ab_loop_armed = ab_loop_live();
+	pthread_mutex_unlock(&audio_mutex);
+}
+
+void audio_ab_clear(void) {
+	pthread_mutex_lock(&audio_mutex);
+	ab_loop_a_secs = -1.0;
+	ab_loop_b_secs = -1.0;
+	ab_loop_armed = false;
+	pthread_mutex_unlock(&audio_mutex);
+}
+
+bool audio_ab_loop_active(void) {
+	pthread_mutex_lock(&audio_mutex);
+	bool live = ab_loop_live();
+	pthread_mutex_unlock(&audio_mutex);
+	return live;
+}
+
+double audio_ab_a(void) {
+	pthread_mutex_lock(&audio_mutex);
+	double a = ab_loop_a_secs;
+	pthread_mutex_unlock(&audio_mutex);
+	return a;
+}
+
+double audio_ab_b(void) {
+	pthread_mutex_lock(&audio_mutex);
+	double b = ab_loop_b_secs;
+	pthread_mutex_unlock(&audio_mutex);
+	return b;
 }
 
 // ---------------------------------------------------------------------------
@@ -4690,6 +5632,7 @@ void audio_get_output_device(char *out, size_t out_size) {
 
 static int external_frame_bytes = 4;
 static pthread_mutex_t external_lock = PTHREAD_MUTEX_INITIALIZER;
+static const void *external_owner; // guarded by external_lock; NULL for legacy streams
 
 // What the open was made on, so a change can be noticed.
 //
@@ -4756,12 +5699,13 @@ bool audio_external_begin(int sample_rate, int channels, int bits) {
 
 bool audio_external_is_active(void) {
 	pthread_mutex_lock(&external_lock);
-	bool active = external_pcm != NULL;
+	bool active = external_pcm || external_owner;
 	pthread_mutex_unlock(&external_lock);
 	return active;
 }
 
-static bool external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms, bool exclusive) {
+static bool external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms, bool exclusive,
+								   const void *owner) {
 	// A PCM held by gapless occupies the DAC. Callers here want to open one of
 	// their own on the same device, and without this they find it busy right
 	// after a track has ended on its own.
@@ -4773,6 +5717,10 @@ static bool external_begin_latency(int sample_rate, int channels, int bits, int 
 
 	pthread_mutex_lock(&external_lock);
 
+	if (external_owner) {
+		pthread_mutex_unlock(&external_lock);
+		return false;
+	}
 	if (external_pcm) {
 		pthread_mutex_unlock(&external_lock);
 		return !exclusive; // Legacy callers reuse it; exclusive callers must not share it.
@@ -4796,6 +5744,7 @@ static bool external_begin_latency(int sample_rate, int channels, int bits, int 
 	external_underrun_logged_ms = 0;
 
 	bool ok = external_open_locked();
+	if (ok) external_owner = owner;
 
 	printf("audio: external source %s (%d Hz, %d ch, %d bits)\n", ok ? "playing" : "COULD NOT OPEN", sample_rate,
 		   channels, bits);
@@ -4805,11 +5754,15 @@ static bool external_begin_latency(int sample_rate, int channels, int bits, int 
 }
 
 bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms) {
-	return external_begin_latency(sample_rate, channels, bits, buffer_ms, false);
+	return external_begin_latency(sample_rate, channels, bits, buffer_ms, false, NULL);
 }
 
 bool audio_external_begin_exclusive_latency(int sample_rate, int channels, int bits, int buffer_ms) {
-	return external_begin_latency(sample_rate, channels, bits, buffer_ms, true);
+	return external_begin_latency(sample_rate, channels, bits, buffer_ms, true, NULL);
+}
+
+bool audio_external_begin_owned(const void *owner, int sample_rate, int channels, int bits, int buffer_ms) {
+	return owner && external_begin_latency(sample_rate, channels, bits, buffer_ms, true, owner);
 }
 
 // Under external_lock. Re-opens when the headphones have moved, and says
@@ -4887,10 +5840,10 @@ static bool external_wait_room(long *last_progress_ms) {
 	return true;
 }
 
-int audio_external_write(const void *frames, int count) {
+static int external_write(const void *owner, const void *frames, int count) {
 	pthread_mutex_lock(&external_lock);
 
-	if (!external_pcm || count <= 0) {
+	if (external_owner != owner || !external_pcm || count <= 0) {
 		pthread_mutex_unlock(&external_lock);
 		return 0;
 	}
@@ -4974,9 +5927,20 @@ int audio_external_write(const void *frames, int count) {
 	return written;
 }
 
-void audio_external_end(void) {
+int audio_external_write(const void *frames, int count) { return external_write(NULL, frames, count); }
+
+int audio_external_write_owned(const void *owner, const void *frames, int count) {
+	return owner ? external_write(owner, frames, count) : 0;
+}
+
+static void external_end(const void *owner, bool force) {
 	pthread_mutex_lock(&external_lock);
 
+	if (!force && external_owner != owner) {
+		pthread_mutex_unlock(&external_lock);
+		return;
+	}
+	external_owner = NULL;
 	if (external_pcm) {
 		snd_pcm_drop(external_pcm);
 		snd_pcm_close(external_pcm);
@@ -4988,4 +5952,10 @@ void audio_external_end(void) {
 	}
 
 	pthread_mutex_unlock(&external_lock);
+}
+
+void audio_external_end(void) { external_end(NULL, false); }
+
+void audio_external_end_owned(const void *owner) {
+	if (owner) external_end(owner, false);
 }

@@ -140,16 +140,6 @@ static void loaded_cb(lv_event_t *e) {
 // chosen one.
 static void refresh_theme(void) { scope_refresh(); }
 
-// Every page built by settingsrow_page() reopens at the top; this one builds
-// its own body, so it has to do that itself. On unload and not on load, for the
-// reason settingsrow.c gives: on load it would race the rebuild.
-static void unloaded_cb(lv_event_t *e) {
-	(void)e;
-	if (option_list) {
-		lv_obj_scroll_to_y(option_list, 0, LV_ANIM_OFF);
-	}
-}
-
 void ebooksettings_init(gui_config_t *cfg) {
 	ebooksettings_screen = lv_obj_create(NULL);
 	lv_obj_add_style(ebooksettings_screen, &theme_style_screen, 0);
@@ -199,6 +189,10 @@ void ebooksettings_init(gui_config_t *cfg) {
 	lv_obj_set_flex_flow(option_list, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_flex_align(option_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_gap(option_list, 12, 0);
+	// Not a settingsrow_page() body, so it opts into the shell's rule itself:
+	// top of the list when entered from the ebook page, the row it was left
+	// on when coming back from a child.
+	switcher_mark_fresh_start(option_list);
 
 	for (int i = 0; i < EBOOKBAR_COUNT; i++) {
 		if (i == EBOOKBAR_PROGRESS) {
@@ -218,7 +212,6 @@ void ebooksettings_init(gui_config_t *cfg) {
 	relayout();
 
 	lv_obj_add_event_cb(ebooksettings_screen, loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
-	lv_obj_add_event_cb(ebooksettings_screen, unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(ebooksettings_screen);
 	switcher_attach_back_gesture(option_list);
 	player_sheet_attach_drag(option_list, true);

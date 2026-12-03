@@ -11,6 +11,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/corners.h"
 #include "src/gui/shell/gestures.h"
+#include "src/gui/shell/iconset.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/settingsrow.h"
@@ -19,6 +20,10 @@
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
 #include "src/gui/settings/bootpicpage.h"
+#include "src/gui/settings/glassbgpage.h"
+#include "src/gui/shell/glassbg.h"
+#include "src/gui/settings/iconsetpage.h"
+#include "src/gui/settings/themefilepage.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/device/bootlogo.h"
@@ -28,15 +33,38 @@
 lv_obj_t *appearance_screen;
 
 static lv_obj_t *theme_buttons[THEME_KIND_CUSTOM + 1];
+static lv_obj_t *custom_tokyo_switch;
+static lv_obj_t *original_layout_switch;
+// The two rows that name card content: which Themes file Custom wears, and
+// which Icons folder the interface draws with. Both open a page of their own
+// rather than listing the content here, so both only carry the current name.
+static lv_obj_t *custom_theme_value;
+static lv_obj_t *iconset_value;
+
 static lv_obj_t *btn_boot[5];		 // Stock / Retrospace / Space / Travelling in space / Custom
 static lv_obj_t *boot_picture_value; // the name of the custom picture, on its row
+static lv_obj_t *boot_light_value, *boot_light_slider; // splash brightness
 static lv_obj_t *btn_clock[4]; // left / centre / right / hidden
 static lv_obj_t *btn_accent[THEME_ACCENT_COUNT]; // the coloured circles
+static lv_obj_t *btn_custom_accent;
+static lv_obj_t *custom_accent_swatch;
+static lv_obj_t *custom_accent_hex;
+static bool appearance_compact;
 static lv_obj_t *tint_toggle;
+static lv_obj_t *borders_card, *borders_toggle, *borders_note;
+// Liquid Glass only: the background picture row, its dim slider and the note
+// under it. Hidden on every other theme (appearance_preview_refresh).
+static lv_obj_t *glass_bg_card, *glass_bg_value;
+static lv_obj_t *glass_dim_card, *glass_dim_value, *glass_dim_slider;
+static lv_obj_t *glass_dim_note;
+static lv_obj_t *glass_artwork_card, *glass_artwork_toggle, *glass_artwork_note;
 static lv_obj_t *main_menu_icons_toggle;
+static lv_obj_t *main_menu_heading_toggle;
+static lv_obj_t *main_menu_icons_card, *main_menu_icon_scale_value, *main_menu_icon_scale_slider;
 static lv_obj_t *main_menu_books_toggle;
 static lv_obj_t *main_menu_browse_toggle;
 static lv_obj_t *stock_gestures_toggle;
+static lv_obj_t *swipe_up_home_toggle;
 static lv_obj_t *battery_percent_toggle;
 static lv_obj_t *rounded_corners_toggle;
 static lv_obj_t *rounded_corners_card; // the toggle and, while it is on, the slider under it
@@ -49,6 +77,7 @@ static lv_obj_t *theme_palette_swatches[8];
 static lv_obj_t *function_glyph_card;
 static lv_obj_t *function_glyph_icons[4];
 static void appearance_preview_refresh(void);
+static void glass_bg_show(void);
 // The status bar draws the battery either way; this setting is only about the
 // number beside it, and is on by default.
 static void battery_percent_cb(lv_event_t *e) {
@@ -91,9 +120,36 @@ static void dynamic_tint_cb(lv_event_t *e) {
 	theme_set_dynamic_tint(lv_obj_has_state(tint_toggle, LV_STATE_CHECKED));
 }
 
+// Hide borders: the borderless glass, every rim in the theme at once.
+// theme_set_glass_borders_hidden repaints the interface itself, this page included.
+static void hide_borders_cb(lv_event_t *e) {
+	(void)e;
+	theme_set_glass_borders_hidden(lv_obj_has_state(borders_toggle, LV_STATE_CHECKED));
+}
+
+static void main_menu_heading_cb(lv_event_t *e) {
+	(void)e;
+	main_menu_set_hide_heading(lv_obj_has_state(main_menu_heading_toggle, LV_STATE_CHECKED));
+}
+
 static void main_menu_icons_cb(lv_event_t *e) {
 	(void)e;
-	main_menu_set_icons_only(lv_obj_has_state(main_menu_icons_toggle, LV_STATE_CHECKED));
+	bool enabled = lv_obj_has_state(main_menu_icons_toggle, LV_STATE_CHECKED);
+	main_menu_set_icons_only(enabled);
+	settingsrow_toggle_slider_expanded(main_menu_icons_card, enabled);
+}
+
+#define MAIN_MENU_ICON_SCALE_MIN 60
+#define MAIN_MENU_ICON_SCALE_MAX 110
+#define MAIN_MENU_ICON_SCALE_STEP 5
+#define MAIN_MENU_ICON_SCALE_STEPS (((MAIN_MENU_ICON_SCALE_MAX - MAIN_MENU_ICON_SCALE_MIN) / MAIN_MENU_ICON_SCALE_STEP) + 1)
+static void main_menu_icon_scale_show(void) {
+ lv_label_set_text_fmt(main_menu_icon_scale_value, "%d%%", main_menu_icon_scale());
+}
+static void main_menu_icon_scale_cb(lv_event_t *e) {
+ (void)e;
+ main_menu_set_icon_scale(MAIN_MENU_ICON_SCALE_MIN + (int)lv_slider_get_value(main_menu_icon_scale_slider) * MAIN_MENU_ICON_SCALE_STEP);
+ main_menu_icon_scale_show();
 }
 
 // Which edge each sheet is pulled from (see gestures.h). Nothing is rebuilt here:
@@ -102,6 +158,11 @@ static void main_menu_icons_cb(lv_event_t *e) {
 static void stock_gestures_cb(lv_event_t *e) {
 	(void)e;
 	gestures_set_stock(lv_obj_has_state(stock_gestures_toggle, LV_STATE_CHECKED));
+}
+
+static void swipe_up_home_cb(lv_event_t *e) {
+	(void)e;
+	gestures_set_swipe_up_home(lv_obj_has_state(swipe_up_home_toggle, LV_STATE_CHECKED));
 }
 
 static void main_menu_books_cb(lv_event_t *e) {
@@ -256,7 +317,20 @@ static void refresh_buttons(void) {
 			lv_obj_set_style_text_color(label, theme()->text_primary, 0);
 			lv_obj_set_style_border_width(button, 0, 0);
 		}
-		lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+		// Liquid Glass draws its pills as glass too: the chosen one the accent
+		// as a tinted pane, the rest the dark panel ground, both semi-transparent
+		// with light ink -- the same treatment the Settings and Gearboy pills
+		// wear. The outlined branch above mixes the accent toward the surface,
+		// which is white in glass, so it left a near-white slab with a bright
+		// accent border; use the accent itself and drop that border here.
+		if (theme_is_liquid_glass()) {
+			lv_obj_set_style_bg_color(button, active ? theme()->accent : theme()->panel, 0);
+			lv_obj_set_style_bg_opa(button, active ? THEME_GLASS_ACCENT_OPA : THEME_GLASS_PANEL_OPA, 0);
+			lv_obj_set_style_text_color(label, active ? theme_on_accent() : theme()->text_primary, 0);
+			lv_obj_set_style_border_width(button, 0, 0);
+		} else {
+			lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+		}
 	}
 }
 
@@ -288,6 +362,283 @@ static void refresh_accent_buttons(void) {
 			lv_obj_set_style_outline_width(btn_accent[i], 0, 0);
 		}
 	}
+	if (btn_custom_accent && custom_accent_swatch && custom_accent_hex) {
+		bool is_custom = theme_has_custom_accent();
+		lv_color_t c = is_custom ? theme_get_custom_accent() : theme()->accent;
+		lv_obj_set_style_bg_color(custom_accent_swatch, c, 0);
+		char hex[16];
+		snprintf(hex, sizeof(hex), "#%02X%02X%02X", c.red, c.green, c.blue);
+		lv_label_set_text(custom_accent_hex, hex);
+		if (theme_is_liquid_glass()) {
+			// The row blends into the Accent colour card like the colour circles:
+			// no selection box and no glass rim (the shared card style would
+			// otherwise outline it), resting or pressed. The swatch and the hex
+			// value still name the chosen colour.
+			lv_obj_set_style_border_width(btn_custom_accent, 0, 0);
+			lv_obj_set_style_outline_width(btn_custom_accent, 0, 0);
+			lv_obj_set_style_outline_width(btn_custom_accent, 0, LV_STATE_PRESSED);
+		} else if (is_custom) {
+			lv_obj_set_style_border_width(btn_custom_accent, 2, 0);
+			lv_obj_set_style_border_color(btn_custom_accent, theme()->text_primary, 0);
+			lv_obj_set_style_border_opa(btn_custom_accent, LV_OPA_COVER, 0);
+		} else {
+			lv_obj_set_style_border_width(btn_custom_accent, 0, 0);
+		}
+	}
+}
+
+static lv_color_t picker_hsv_to_rgb(uint16_t h, uint8_t s, uint8_t v) {
+	float hf = (float)(h % 360) / 60.0f;
+	float sf = (float)s / 100.0f;
+	float vf = (float)v / 100.0f;
+	int i = (int)hf;
+	float f = hf - (float)i;
+	float p = vf * (1.0f - sf);
+	float q = vf * (1.0f - sf * f);
+	float t = vf * (1.0f - sf * (1.0f - f));
+	float r = 0, g = 0, b = 0;
+	switch (i) {
+	case 0: r = vf; g = t; b = p; break;
+	case 1: r = q; g = vf; b = p; break;
+	case 2: r = p; g = vf; b = t; break;
+	case 3: r = p; g = q; b = vf; break;
+	case 4: r = t; g = p; b = vf; break;
+	default: r = vf; g = p; b = q; break;
+	}
+	return lv_color_make((uint8_t)(r * 255.0f + 0.5f),
+						 (uint8_t)(g * 255.0f + 0.5f),
+						 (uint8_t)(b * 255.0f + 0.5f));
+}
+
+static void picker_rgb_to_hsv(lv_color_t c, uint16_t *h_out, uint8_t *s_out, uint8_t *v_out) {
+	float r = (float)c.red / 255.0f;
+	float g = (float)c.green / 255.0f;
+	float b = (float)c.blue / 255.0f;
+	float max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+	float min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+	float d = max - min;
+	float h = 0.0f;
+	if (d > 0.0001f) {
+		if (max == r) {
+			h = 60.0f * ((g - b) / d + (g < b ? 6.0f : 0.0f));
+		} else if (max == g) {
+			h = 60.0f * ((b - r) / d + 2.0f);
+		} else {
+			h = 60.0f * ((r - g) / d + 4.0f);
+		}
+	}
+	float s = max > 0.0001f ? (d / max) : 0.0f;
+	*h_out = (uint16_t)(h + 0.5f) % 360;
+	*s_out = (uint8_t)(s * 100.0f + 0.5f);
+	*v_out = (uint8_t)(max * 100.0f + 0.5f);
+}
+
+typedef struct {
+	lv_obj_t *backdrop;
+	lv_obj_t *preview;
+	lv_obj_t *hex_label;
+	lv_obj_t *sl_h;
+	lv_obj_t *sl_s;
+	lv_obj_t *sl_v;
+	lv_obj_t *val_h;
+	lv_obj_t *val_s;
+	lv_obj_t *val_v;
+	lv_color_t current;
+} color_picker_ctx_t;
+
+static color_picker_ctx_t picker_ctx;
+
+static void picker_update_preview(void) {
+	uint16_t h = (uint16_t)lv_slider_get_value(picker_ctx.sl_h);
+	uint8_t s = (uint8_t)lv_slider_get_value(picker_ctx.sl_s);
+	uint8_t v = (uint8_t)lv_slider_get_value(picker_ctx.sl_v);
+	picker_ctx.current = picker_hsv_to_rgb(h, s, v);
+	lv_obj_set_style_bg_color(picker_ctx.preview, picker_ctx.current, 0);
+	char buf[16];
+	snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+			 picker_ctx.current.red, picker_ctx.current.green, picker_ctx.current.blue);
+	lv_label_set_text(picker_ctx.hex_label, buf);
+	snprintf(buf, sizeof(buf), "%u", (unsigned)h);
+	lv_label_set_text(picker_ctx.val_h, buf);
+	snprintf(buf, sizeof(buf), "%u%%", (unsigned)s);
+	lv_label_set_text(picker_ctx.val_s, buf);
+	snprintf(buf, sizeof(buf), "%u%%", (unsigned)v);
+	lv_label_set_text(picker_ctx.val_v, buf);
+}
+
+static void picker_slider_cb(lv_event_t *e) {
+	(void)e;
+	picker_update_preview();
+}
+
+static void picker_cancel_cb(lv_event_t *e) {
+	(void)e;
+	if (picker_ctx.backdrop) {
+		lv_obj_del(picker_ctx.backdrop);
+		picker_ctx.backdrop = NULL;
+	}
+}
+
+static void picker_apply_cb(lv_event_t *e) {
+	(void)e;
+	lv_color_t chosen = picker_ctx.current;
+	if (picker_ctx.backdrop) {
+		lv_obj_del(picker_ctx.backdrop);
+		picker_ctx.backdrop = NULL;
+	}
+	theme_set_custom_accent(chosen);
+	refresh_accent_buttons();
+}
+
+static lv_obj_t *make_picker_slider_row(lv_obj_t *parent, const char *name, int min_v, int max_v,
+										int init_v, lv_obj_t **val_out, bool compact) {
+	lv_obj_t *row = lv_obj_create(parent);
+	lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(row, 0, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_pad_all(row, 0, 0);
+	lv_obj_set_style_pad_ver(row, compact ? 4 : 6, 0);
+	lv_obj_set_style_pad_gap(row, compact ? 6 : 10, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_clickable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+	lv_obj_t *lbl = lv_label_create(row);
+	lv_label_set_text(lbl, name);
+	lv_obj_add_style(lbl, &theme_style_text, 0);
+	lv_obj_set_style_text_font(lbl, compact ? &font_ui_16 : &font_ui_20, 0);
+	lv_obj_set_width(lbl, compact ? 16 : 24);
+
+	lv_obj_t *sl = lv_slider_create(row);
+	lv_slider_set_range(sl, min_v, max_v);
+	lv_slider_set_value(sl, init_v, LV_ANIM_OFF);
+	lv_obj_set_flex_grow(sl, 1);
+	lv_obj_set_height(sl, compact ? 14 : 18);
+	lv_obj_set_ext_click_area(sl, compact ? 12 : 14);
+	lv_obj_add_style(sl, &theme_style_slider_track, LV_PART_MAIN);
+	lv_obj_add_style(sl, &theme_style_accent_bg, LV_PART_INDICATOR);
+	theme_apply_slider_knob(sl);
+	lv_obj_add_event_cb(sl, picker_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+	lv_obj_t *val = lv_label_create(row);
+	lv_obj_add_style(val, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(val, compact ? &font_ui_16 : &font_ui_18, 0);
+	lv_obj_set_width(val, compact ? 36 : 48);
+	lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+	*val_out = val;
+
+	return sl;
+}
+
+static void open_color_picker_cb(lv_event_t *e) {
+	(void)e;
+	if (picker_ctx.backdrop) {
+		return;
+	}
+	bool compact = appearance_compact;
+	lv_color_t init = theme_has_custom_accent() ? theme_get_custom_accent() : theme()->accent;
+	uint16_t h = 0;
+	uint8_t s = 0, v = 0;
+	picker_rgb_to_hsv(init, &h, &s, &v);
+	if (v < 10) {
+		v = 10;
+	}
+
+	lv_obj_t *backdrop = lv_obj_create(lv_layer_top());
+	lv_obj_set_size(backdrop, lv_pct(100), lv_pct(100));
+	lv_obj_set_style_bg_color(backdrop, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(backdrop, LV_OPA_70, 0);
+	lv_obj_set_style_border_width(backdrop, 0, 0);
+	lv_obj_set_style_radius(backdrop, 0, 0);
+	lv_obj_set_style_pad_all(backdrop, 0, 0);
+	lv_obj_set_scrollable(backdrop, false);
+	lv_obj_set_clickable(backdrop, true);
+	picker_ctx.backdrop = backdrop;
+
+	lv_obj_t *card = lv_obj_create(backdrop);
+	lv_obj_set_width(card, compact ? 224 : 380);
+	lv_obj_set_height(card, LV_SIZE_CONTENT);
+	lv_obj_center(card);
+	lv_obj_add_style(card, &theme_style_card, 0);
+	lv_obj_set_style_radius(card, compact ? 12 : 16, 0);
+	lv_obj_set_style_border_width(card, 0, 0);
+	lv_obj_set_style_shadow_width(card, 24, 0);
+	lv_obj_set_style_pad_all(card, compact ? 12 : 20, 0);
+	lv_obj_set_style_pad_gap(card, compact ? 10 : 16, 0);
+	lv_obj_set_scrollable(card, false);
+	lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+
+	lv_obj_t *hdr = lv_obj_create(card);
+	lv_obj_set_size(hdr, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(hdr, 0, 0);
+	lv_obj_set_style_border_width(hdr, 0, 0);
+	lv_obj_set_style_pad_all(hdr, 0, 0);
+	lv_obj_set_style_pad_gap(hdr, compact ? 8 : 12, 0);
+	lv_obj_set_scrollable(hdr, false);
+	lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+	lv_obj_t *swatch = lv_obj_create(hdr);
+	lv_obj_set_size(swatch, compact ? 28 : 40, compact ? 28 : 40);
+	lv_obj_set_style_radius(swatch, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(swatch, 1, 0);
+	lv_obj_set_style_border_color(swatch, theme()->text_secondary, 0);
+	lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, 0);
+	lv_obj_set_scrollable(swatch, false);
+	picker_ctx.preview = swatch;
+
+	lv_obj_t *title = lv_label_create(hdr);
+	lv_label_set_text(title, tr("appearance_accent_colour"));
+	lv_obj_add_style(title, &theme_style_text, 0);
+	lv_obj_set_style_text_font(title, compact ? &font_ui_16 : &font_ui_22, 0);
+	lv_obj_set_flex_grow(title, 1);
+
+	lv_obj_t *hex_lbl = lv_label_create(hdr);
+	lv_obj_add_style(hex_lbl, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(hex_lbl, compact ? &font_ui_16 : &font_ui_20, 0);
+	picker_ctx.hex_label = hex_lbl;
+
+	picker_ctx.sl_h = make_picker_slider_row(card, "H", 0, 359, h, &picker_ctx.val_h, compact);
+	picker_ctx.sl_s = make_picker_slider_row(card, "S", 0, 100, s, &picker_ctx.val_s, compact);
+	picker_ctx.sl_v = make_picker_slider_row(card, "V", 10, 100, v, &picker_ctx.val_v, compact);
+
+	lv_obj_t *btns = lv_obj_create(card);
+	lv_obj_set_size(btns, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(btns, 0, 0);
+	lv_obj_set_style_border_width(btns, 0, 0);
+	lv_obj_set_style_pad_all(btns, 0, 0);
+	lv_obj_set_style_pad_gap(btns, compact ? 8 : 12, 0);
+	lv_obj_set_scrollable(btns, false);
+	lv_obj_set_flex_flow(btns, LV_FLEX_FLOW_ROW);
+
+	lv_obj_t *cancel_btn = lv_btn_create(btns);
+	lv_obj_set_flex_grow(cancel_btn, 1);
+	lv_obj_set_height(cancel_btn, compact ? 34 : 44);
+	lv_obj_set_style_radius(cancel_btn, compact ? 8 : 10, 0);
+	lv_obj_set_style_bg_color(cancel_btn, theme()->surface_pressed, 0);
+	lv_obj_set_style_bg_opa(cancel_btn, LV_OPA_COVER, 0);
+	lv_obj_set_style_shadow_width(cancel_btn, 0, 0);
+	lv_obj_add_event_cb(cancel_btn, picker_cancel_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *cancel_lbl = lv_label_create(cancel_btn);
+	lv_label_set_text(cancel_lbl, tr("cancel"));
+	lv_obj_add_style(cancel_lbl, &theme_style_text, 0);
+	lv_obj_set_style_text_font(cancel_lbl, compact ? &font_ui_16 : &font_ui_20, 0);
+	lv_obj_center(cancel_lbl);
+
+	lv_obj_t *apply_btn = lv_btn_create(btns);
+	lv_obj_set_flex_grow(apply_btn, 1);
+	lv_obj_set_height(apply_btn, compact ? 34 : 44);
+	lv_obj_set_style_radius(apply_btn, compact ? 8 : 10, 0);
+	lv_obj_add_style(apply_btn, &theme_style_accent_bg, 0);
+	lv_obj_set_style_shadow_width(apply_btn, 0, 0);
+	lv_obj_add_event_cb(apply_btn, picker_apply_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *apply_lbl = lv_label_create(apply_btn);
+	lv_label_set_text(apply_lbl, tr("apply"));
+	lv_obj_set_style_text_font(apply_lbl, compact ? &font_ui_16 : &font_ui_20, 0);
+	lv_obj_center(apply_lbl);
+
+	picker_update_preview();
 }
 
 static void accent_pick_cb(lv_event_t *e) {
@@ -314,13 +665,9 @@ static void refresh_clock_buttons(void) {
 		if (!btn_clock[i]) {
 			continue;
 		}
-		if (i == active) {
-			lv_obj_set_style_bg_color(btn_clock[i], theme()->accent, 0);
-			lv_obj_set_style_text_color(lv_obj_get_child(btn_clock[i], 0), theme_on_accent(), 0);
-		} else {
-			lv_obj_set_style_bg_color(btn_clock[i], theme()->surface_pressed, 0);
-			lv_obj_set_style_text_color(lv_obj_get_child(btn_clock[i], 0), theme()->text_primary, 0);
-		}
+		// Same pill treatment as every other choice row: dark glass under
+		// Liquid Glass (never a solid white blob), accent on the active one.
+		settingsrow_pill_active(btn_clock[i], i == active);
 	}
 }
 
@@ -360,6 +707,58 @@ static void theme_pick_cb(lv_event_t *e) {
 	appearance_preview_refresh();
 }
 
+// The two card-content rows name what is currently in force: the Themes file
+// Custom wears, and the icon set the interface draws with. Both change on the
+// pages those rows open, so both are re-read every time Appearance comes up.
+static void refresh_custom_theme_value(void) {
+	if (!custom_theme_value) {
+		return;
+	}
+	char label[64];
+	theme_item_label(theme_custom_file(), label, sizeof(label));
+	lv_label_set_text(custom_theme_value, label);
+}
+
+static void refresh_iconset_value(void) {
+	if (!iconset_value) {
+		return;
+	}
+	const char *name = iconset_active_name();
+	char label[64];
+	if (name[0]) {
+		theme_item_label(name, label, sizeof(label));
+	} else {
+		snprintf(label, sizeof(label), "%s", tr("appearance_icon_set_default"));
+	}
+	lv_label_set_text(iconset_value, label);
+}
+
+// The switch that lets a selected custom palette wear the Tokyo-style
+// function-matched layout instead of the classic artwork. Saved first, then
+// repainted: the gate feeds the menu, grid and topbar rebuilds through the
+// theme refresh, so the reflow lands in the same event.
+static void custom_tokyo_cb(lv_event_t *e) {
+	(void)e;
+	// The stored switch rather than the event target, matching the other
+	// toggles in the settings pages.
+	bool on = lv_obj_has_state(custom_tokyo_switch, LV_STATE_CHECKED);
+	theme_set_custom_tokyo_layout(on);
+	theme_repaint();
+	refresh_buttons();
+	appearance_preview_refresh();
+}
+
+// Reflow all registered pages immediately, without changing the palette.
+static void original_layout_cb(lv_event_t *e) {
+	(void)e;
+	theme_set_original_layout(lv_obj_has_state(original_layout_switch, LV_STATE_CHECKED));
+	theme_repaint();
+	refresh_buttons();
+	appearance_preview_refresh();
+}
+
+#define BOOT_LIGHT_COUNT ((BOOTLOGO_LIGHT_MAX - BOOTLOGO_LIGHT_MIN) / BOOTLOGO_LIGHT_STEP + 1)
+
 // ---------------------------------------------------------------------------
 // The boot screen: the picture the next power-on opens with
 //
@@ -382,10 +781,10 @@ static void refresh_boot_buttons(void) {
 		if (!btn_boot[i]) {
 			continue;
 		}
-		bool on = i == choice;
-		lv_obj_set_style_bg_color(btn_boot[i], on ? theme()->accent : theme()->surface_pressed, 0);
-		lv_obj_set_style_text_color(lv_obj_get_child(btn_boot[i], 0),
-									on ? theme_on_accent() : theme()->text_primary, 0);
+		// Same pill treatment as every other choice row: dark glass under
+		// Liquid Glass (a white frost would hide the white label), accent on
+		// the active one.
+		settingsrow_pill_active(btn_boot[i], i == choice);
 	}
 }
 
@@ -432,10 +831,112 @@ static void custom_card_refresh_cb(lv_event_t *e) {
 	theme_reload_custom();
 }
 
+// The two rows that name card content re-read what is in force, which the
+// pages they open may have changed: a set swapped, a different file picked.
+static void card_rows_refresh_cb(lv_event_t *e) {
+	(void)e;
+	refresh_custom_theme_value();
+	refresh_iconset_value();
+	// Re-set the background name now the row has its width, so a long file
+	// name ellipsizes into the value column instead of running over the name.
+	glass_bg_show();
+}
+
+static void boot_light_show(void);
+
 static void boot_card_refresh_cb(lv_event_t *e) {
 	(void)e;
 	refresh_boot_picture();
 	refresh_boot_buttons();
+	boot_light_show();
+}
+
+// The splash is drawn before the config is mounted, so this slider writes the
+// same flash marker as the picture choice: the next boot is the first one it
+// affects. 60% is the stock level and is what a player keeps on update.
+static void boot_light_show(void) {
+	if (boot_light_value) {
+		lv_label_set_text_fmt(boot_light_value, "%d%%", theme_boot_brightness());
+	}
+	if (boot_light_slider) {
+		lv_slider_set_value(boot_light_slider,
+							(theme_boot_brightness() - BOOTLOGO_LIGHT_MIN) / BOOTLOGO_LIGHT_STEP, LV_ANIM_OFF);
+	}
+}
+
+// The label follows the finger; the flash marker waits for the finger to lift.
+// A slider fires VALUE_CHANGED many times in one drag and NAND has a finite
+// number of erase cycles.
+static void boot_light_changed_cb(lv_event_t *e) {
+	(void)e;
+	int light = BOOTLOGO_LIGHT_MIN + (int)lv_slider_get_value(boot_light_slider) * BOOTLOGO_LIGHT_STEP;
+	lv_label_set_text_fmt(boot_light_value, "%d%%", light);
+}
+
+static void boot_light_released_cb(lv_event_t *e) {
+	(void)e;
+	int light = BOOTLOGO_LIGHT_MIN + (int)lv_slider_get_value(boot_light_slider) * BOOTLOGO_LIGHT_STEP;
+	theme_set_boot_brightness(light);
+	boot_light_show();
+}
+
+// ---------------------------------------------------------------------------
+// The Liquid Glass background: which picture from the card, and how dark it
+// sits behind the glass. Both rows exist only under Liquid Glass; every other
+// theme is opaque and has no wallpaper to choose or dim.
+// ---------------------------------------------------------------------------
+
+#define GLASS_DIM_STEP 5
+#define GLASS_DIM_COUNT (GLASSBG_DIM_MAX / GLASS_DIM_STEP + 1)
+
+static void glass_bg_show(void) {
+	if (!glass_bg_value) {
+		return;
+	}
+	const char *name = glassbg_current_name();
+	lv_label_set_text(glass_bg_value, name[0] ? name : tr("glassbg_default"));
+	// A file name from the card can be long: keep it inside the value column,
+	// ellipsized, so it never runs back over the row's name. The width is only
+	// known once the row has been laid out (the screen-loaded refresh).
+	lv_obj_t *row = lv_obj_get_parent(glass_bg_value);
+	int32_t w = lv_obj_get_content_width(row);
+	if (w > 0) {
+		lv_label_set_long_mode(glass_bg_value, LV_LABEL_LONG_DOT);
+		lv_obj_set_width(glass_bg_value, w * 55 / 100);
+		lv_obj_align(glass_bg_value, LV_ALIGN_RIGHT_MID, 0, 0);
+	}
+}
+
+static void glass_dim_show(void) {
+	if (glass_dim_value) {
+		lv_label_set_text_fmt(glass_dim_value, "%d%%", glassbg_dim_percent());
+	}
+	if (glass_dim_slider) {
+		lv_slider_set_value(glass_dim_slider, glassbg_dim_percent() / GLASS_DIM_STEP, LV_ANIM_OFF);
+	}
+}
+
+// The label and the backdrop follow the finger; the flash write waits for it
+// to lift -- the same bargain the boot brightness slider makes, since a drag
+// fires VALUE_CHANGED many times and NAND has a finite number of erase cycles.
+static void glass_dim_changed_cb(lv_event_t *e) {
+	(void)e;
+	int dim = (int)lv_slider_get_value(glass_dim_slider) * GLASS_DIM_STEP;
+	lv_label_set_text_fmt(glass_dim_value, "%d%%", dim);
+	glassbg_preview_dim(dim);
+}
+
+static void glass_dim_released_cb(lv_event_t *e) {
+	(void)e;
+	glassbg_set_dim((int)lv_slider_get_value(glass_dim_slider) * GLASS_DIM_STEP);
+	glass_dim_show();
+}
+
+// Blurred artwork instead of the wallpaper: glassbg owns the choice and the
+// fallback; the player builds the blur from the sleeve on hand and repaints.
+static void glass_artwork_cb(lv_event_t *e) {
+	(void)e;
+	glassbg_set_artwork(lv_obj_has_state(glass_artwork_toggle, LV_STATE_CHECKED));
 }
 
 // The four names are not translated, the way a font's name is not: they are
@@ -505,17 +1006,47 @@ static void appearance_preview_refresh(void) {
 	bool tokyo = theme_is_tokyo_night();
 	bool amber = theme_is_amber_on_black();
 	bool oled = theme_is_oled();
-	bool show = bp_is_tempotec_v1() && (tokyo || amber || oled);
+	bool glass = theme_is_liquid_glass();
+	bool show = bp_is_tempotec_v1() && (tokyo || amber || oled || glass);
 	if (theme_palette_card) {
 		lv_obj_set_hidden(theme_palette_card, !show);
 	}
 	if (theme_palette_title) {
-		const char *title = amber ? "appearance_amber_palette" : oled ? "appearance_oled_palette" : "appearance_tokyo_palette";
+		const char *title = amber ? "appearance_amber_palette"
+							: oled ? "appearance_oled_palette"
+							: glass ? "appearance_glass_palette"
+									: "appearance_tokyo_palette";
 		lv_label_set_text(theme_palette_title, tr(title));
 	}
 	if (function_glyph_card) {
-		lv_obj_set_hidden(function_glyph_card, !show);
+		lv_obj_set_hidden(function_glyph_card, !show || !theme_uses_function_glyphs());
 	}
+
+	// The background picture and its dim are Liquid Glass alone: the other
+	// themes paint opaque pages with no wallpaper behind them.
+	if (glass_bg_card) {
+		lv_obj_set_hidden(glass_bg_card, !glass);
+	}
+	if (glass_dim_card) {
+		lv_obj_set_hidden(glass_dim_card, !glass);
+	}
+	if (glass_dim_note) {
+		lv_obj_set_hidden(glass_dim_note, !glass);
+	}
+	if (glass_artwork_card) {
+		lv_obj_set_hidden(glass_artwork_card, !glass);
+	}
+	if (glass_artwork_note) {
+		lv_obj_set_hidden(glass_artwork_note, !glass);
+	}
+	if (borders_card) {
+		lv_obj_set_hidden(borders_card, !glass);
+	}
+	if (borders_note) {
+		lv_obj_set_hidden(borders_note, !glass);
+	}
+	glass_bg_show();
+	glass_dim_show();
 
 	// Tokyo Night keeps its semantic hues. Amber on Black shows the distinct
 	// dark track, subdued star, playback, artist and cream-title colors from
@@ -636,7 +1167,7 @@ void appearance_init(gui_config_t *cfg) {
 	const bool compact = cfg->screen_width < 320;
 	lv_obj_t *container = settingsrow_page(appearance_screen, cfg, "appearance");
 
-	// One tall card: the option's name on top, the two choices under it.
+	// The theme card: the option's name on top, the choices below.
 	lv_obj_t *card = lv_obj_create(container);
 	lv_obj_set_width(card, lv_pct(100));
 	lv_obj_set_height(card, LV_SIZE_CONTENT);
@@ -674,29 +1205,192 @@ void appearance_init(gui_config_t *cfg) {
 	theme_buttons[THEME_KIND_AMBER_ON_BLACK] = make_theme_choice(row,
 		compact ? "appearance_amber_short" : "appearance_amber_on_black", THEME_KIND_AMBER_ON_BLACK, compact);
 	theme_buttons[THEME_KIND_OLED] = make_theme_choice(row, "appearance_oled", THEME_KIND_OLED, compact);
+	theme_buttons[THEME_KIND_LIQUID_GLASS] =
+		make_theme_choice(row, "appearance_liquid_glass", THEME_KIND_LIQUID_GLASS, compact);
 	theme_buttons[THEME_KIND_CUSTOM] = make_theme_choice(row, "appearance_custom", THEME_KIND_CUSTOM, compact);
-	lv_obj_t *custom_note = lv_label_create(container);
-	lv_label_set_long_mode(custom_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(custom_note, lv_pct(100));
-	lv_obj_add_style(custom_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(custom_note, &font_ui_22, 0);
-	lv_label_set_text(custom_note, tr("appearance_custom_note"));
 
-	// Compact palette and function-glyph examples for Tokyo Night, Amber on
-	// Black and OLED, immediately after the theme switch. Hidden for Dark/Light
-	// so their existing Appearance page remains unchanged.
+	// Which Themes/*.ini file Custom wears, the way Boot picture names its
+	// picture: a row into a page that lists the card's files. A pill per
+	// file crowded the theme row the moment there was more than one, and a
+	// filename is not a theme name -- the page lists them without their
+	// extension, under the name each palette is known by.
+	settingsrow_add(container, "appearance_custom_theme", &custom_theme_value, switch_screen_cb,
+					 themefilepage_screen);
+
+	// Which artwork the whole interface wears: Default, or a folder from
+	// Icons/ on the card. Like Custom theme, it opens a page of card choices;
+	// keep the two card-backed selectors together in Appearance.
+	settingsrow_add(container, "appearance_icon_set", &iconset_value, switch_screen_cb, iconsetpage_screen);
+
+	// The original layout is a global override, independent of the palette.
+	original_layout_switch = NULL;
+	settingsrow_toggle(container, "appearance_original_layout", &original_layout_switch, original_layout_cb);
+	if (theme_original_layout()) {
+		lv_obj_add_state(original_layout_switch, LV_STATE_CHECKED);
+	}
+
+	// A custom palette may also wear the Tokyo-style layout; the switch sits
+	// with the note it applies to and only changes what Custom dresses with,
+	// never which palette is selected.
+	custom_tokyo_switch = NULL;
+	settingsrow_toggle(container, "appearance_custom_tokyo_layout", &custom_tokyo_switch, custom_tokyo_cb);
+	if (theme_custom_tokyo_layout()) {
+		lv_obj_add_state(custom_tokyo_switch, LV_STATE_CHECKED);
+	}
+
+	// Compact palette and function-matched icon previews for Tokyo Night, Amber
+	// on Black and OLED. The accent picker stays here even when they are hidden.
 	build_theme_previews(container, compact);
 
-	settingsrow_toggle(container, "appearance_main_menu_icons_only", &main_menu_icons_toggle, main_menu_icons_cb);
-	if (main_menu_icons_only()) {
-		lv_obj_add_state(main_menu_icons_toggle, LV_STATE_CHECKED);
+	// The accent colour, as two rows of coloured circles.
+	lv_obj_t *accent_card = lv_obj_create(container);
+	lv_obj_set_width(accent_card, lv_pct(100));
+	lv_obj_set_height(accent_card, LV_SIZE_CONTENT);
+	lv_obj_add_style(accent_card, &theme_style_card, 0);
+	lv_obj_set_style_radius(accent_card, compact ? 10 : 12, 0);
+	lv_obj_set_style_border_width(accent_card, 0, 0);
+	lv_obj_set_style_shadow_width(accent_card, 0, 0);
+	lv_obj_set_style_pad_all(accent_card, compact ? 8 : 20, 0);
+	lv_obj_set_style_pad_gap(accent_card, compact ? 8 : 18, 0);
+	lv_obj_set_scrollable(accent_card, false);
+	lv_obj_set_event_bubble(accent_card, true);
+	lv_obj_set_flex_flow(accent_card, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(accent_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+	lv_obj_t *accent_name = lv_label_create(accent_card);
+	lv_label_set_text(accent_name, tr("appearance_accent_colour"));
+	lv_obj_add_style(accent_name, &theme_style_text, 0);
+	lv_obj_set_style_text_font(accent_name, compact ? &font_ui_18 : &font_ui_24, 0);
+
+	lv_obj_t *accent_row = lv_obj_create(accent_card);
+	lv_obj_set_size(accent_row, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(accent_row, 0, 0);
+	lv_obj_set_style_border_width(accent_row, 0, 0);
+	lv_obj_set_style_pad_all(accent_row, 0, 0);
+	// Twelve circles do not fit on one line, so the row wraps onto two of
+	// six: at each size the gap is the widest that still keeps six on a line
+	// (the row runs 410 and 212 pixels wide on the two panel widths).
+	lv_obj_set_style_pad_gap(accent_row, compact ? 4 : 14, 0);
+	lv_obj_set_scrollable(accent_row, false);
+	lv_obj_set_event_bubble(accent_row, true);
+	lv_obj_set_flex_flow(accent_row, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(accent_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+	static const int VISIBLE_ACCENTS[] = {1, 2, 4, 6, 8, 9};
+	for (size_t k = 0; k < sizeof(VISIBLE_ACCENTS) / sizeof(VISIBLE_ACCENTS[0]); k++) {
+		int i = VISIBLE_ACCENTS[k];
+		btn_accent[i] = make_accent_circle(accent_row, i, compact);
 	}
-	lv_obj_t *menu_note = lv_label_create(container);
-	lv_label_set_long_mode(menu_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(menu_note, lv_pct(100));
-	lv_obj_add_style(menu_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(menu_note, &font_ui_22, 0);
-	lv_label_set_text(menu_note, tr("appearance_main_menu_icons_only_note"));
+
+	appearance_compact = compact;
+	btn_custom_accent = lv_btn_create(accent_card);
+	lv_obj_set_size(btn_custom_accent, lv_pct(100), compact ? 36 : 48);
+	lv_obj_set_style_radius(btn_custom_accent, compact ? 8 : 10, 0);
+	// The row blends into the card it sits in: the shared card styles carry
+	// each theme's own surface, so the background is the theme's colour on
+	// every theme and repaints with the palette, and it darkens only under a
+	// press. The local surface_pressed fill this replaces was baked once at
+	// build -- a grey slab everywhere, and a stale grey after a theme switch.
+	lv_obj_add_style(btn_custom_accent, &theme_style_card, 0);
+	lv_obj_add_style(btn_custom_accent, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_shadow_width(btn_custom_accent, 0, 0);
+	lv_obj_set_style_pad_hor(btn_custom_accent, compact ? 10 : 14, 0);
+	lv_obj_set_style_pad_gap(btn_custom_accent, compact ? 8 : 12, 0);
+	lv_obj_set_flex_flow(btn_custom_accent, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(btn_custom_accent, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_add_event_cb(btn_custom_accent, open_color_picker_cb, LV_EVENT_CLICKED, NULL);
+
+	custom_accent_swatch = lv_obj_create(btn_custom_accent);
+	lv_obj_set_size(custom_accent_swatch, compact ? 20 : 28, compact ? 20 : 28);
+	lv_obj_set_style_radius(custom_accent_swatch, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(custom_accent_swatch, 1, 0);
+	lv_obj_set_style_border_color(custom_accent_swatch, theme()->text_secondary, 0);
+	lv_obj_set_style_bg_opa(custom_accent_swatch, LV_OPA_COVER, 0);
+	lv_obj_set_scrollable(custom_accent_swatch, false);
+	lv_obj_set_clickable(custom_accent_swatch, false);
+
+	lv_obj_t *custom_lbl = lv_label_create(btn_custom_accent);
+	lv_label_set_text(custom_lbl, "Custom colour...");
+	lv_obj_add_style(custom_lbl, &theme_style_text, 0);
+	lv_obj_set_style_text_font(custom_lbl, compact ? &font_ui_16 : &font_ui_20, 0);
+	lv_obj_set_flex_grow(custom_lbl, 1);
+
+	custom_accent_hex = lv_label_create(btn_custom_accent);
+	lv_obj_add_style(custom_accent_hex, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(custom_accent_hex, compact ? &font_ui_16 : &font_ui_18, 0);
+
+	// Straight under the accent, because it is what the tint is made from: the
+	// same hue carried across the backgrounds, the cards and the status bar.
+	settingsrow_toggle(container, "appearance_dynamic_tint", &tint_toggle, dynamic_tint_cb);
+	if (theme_dynamic_tint()) {
+		lv_obj_add_state(tint_toggle, LV_STATE_CHECKED);
+	}
+
+	lv_obj_t *tint_note = lv_label_create(container);
+	lv_label_set_long_mode(tint_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(tint_note, lv_pct(100));
+	lv_obj_add_style(tint_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(tint_note, &font_ui_22, 0);
+	lv_label_set_text(tint_note, tr("appearance_dynamic_tint_note"));
+
+	// The borderless glass: one opt-in that takes every specular rim out of
+	// the theme while the frost stays. Liquid Glass alone, like the wallpaper
+	// rows below it.
+	borders_card = settingsrow_toggle(container, "appearance_hide_borders", &borders_toggle, hide_borders_cb);
+	if (theme_glass_borders_hidden()) {
+		lv_obj_add_state(borders_toggle, LV_STATE_CHECKED);
+	}
+
+	borders_note = lv_label_create(container);
+	lv_label_set_long_mode(borders_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(borders_note, lv_pct(100));
+	lv_obj_add_style(borders_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(borders_note, &font_ui_22, 0);
+	lv_label_set_text(borders_note, tr("appearance_hide_borders_note"));
+
+	// The background the glass sits on: the supplied art, or a picture from
+	// the card's Wallpaper folder, shown on every glass surface at once. Its
+	// own row rather than a pill: the name is a file name from the card.
+	glass_bg_card = settingsrow_add(container, "appearance_glass_background", &glass_bg_value,
+									switch_screen_cb, glassbgpage_screen);
+
+	// How dark that background sits behind the glass -- darker to the right,
+	// lighter to the left, the whole interface following the one knob.
+	glass_dim_card = settingsrow_slider(container, "appearance_glass_dim", GLASS_DIM_COUNT,
+										&glass_dim_value, &glass_dim_slider, glass_dim_changed_cb);
+	lv_obj_add_event_cb(glass_dim_slider, glass_dim_released_cb, LV_EVENT_RELEASED, NULL);
+
+	glass_dim_note = lv_label_create(container);
+	lv_label_set_long_mode(glass_dim_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(glass_dim_note, lv_pct(100));
+	lv_obj_add_style(glass_dim_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(glass_dim_note, &font_ui_22, 0);
+	lv_label_set_text(glass_dim_note, tr("appearance_glass_dim_note"));
+
+	// The blurred-artwork background: the current album's cover, blurred, behind
+	// the menus and lists in place of the wallpaper. Liquid Glass alone, like the
+	// wallpaper rows above it; the same dim knob darkens it too.
+	glass_artwork_card = settingsrow_toggle(container, "appearance_glass_artwork", &glass_artwork_toggle, glass_artwork_cb);
+	if (glassbg_artwork_enabled()) {
+		lv_obj_add_state(glass_artwork_toggle, LV_STATE_CHECKED);
+	}
+	glass_artwork_note = lv_label_create(container);
+	lv_label_set_long_mode(glass_artwork_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(glass_artwork_note, lv_pct(100));
+	lv_obj_add_style(glass_artwork_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(glass_artwork_note, &font_ui_22, 0);
+	lv_label_set_text(glass_artwork_note, tr("appearance_glass_artwork_note"));
+
+	settingsrow_toggle(container, "appearance_hide_home_heading", &main_menu_heading_toggle, main_menu_heading_cb);
+	if (main_menu_hide_heading()) lv_obj_add_state(main_menu_heading_toggle, LV_STATE_CHECKED);
+
+	main_menu_icons_card = settingsrow_toggle_slider(container, "appearance_main_menu_icons_only", MAIN_MENU_ICON_SCALE_STEPS,
+									 &main_menu_icons_toggle, &main_menu_icon_scale_value, &main_menu_icon_scale_slider,
+									 main_menu_icons_cb, main_menu_icon_scale_cb);
+	lv_slider_set_value(main_menu_icon_scale_slider, (main_menu_icon_scale() - MAIN_MENU_ICON_SCALE_MIN) / MAIN_MENU_ICON_SCALE_STEP, LV_ANIM_OFF);
+	main_menu_icon_scale_show();
+	settingsrow_toggle_slider_expanded(main_menu_icons_card, main_menu_icons_only());
+	if (main_menu_icons_only()) lv_obj_add_state(main_menu_icons_toggle, LV_STATE_CHECKED);
 
 	// The two sheets, and which edge each is pulled from. Classic -- the control
 	// centre from the status bar, Cover Flow up from the main menu -- is what this
@@ -713,15 +1407,25 @@ void appearance_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_font(gesture_note, &font_ui_22, 0);
 	lv_label_set_text(gesture_note, tr("appearance_stock_gestures_note"));
 
+	settingsrow_toggle(container, "appearance_swipe_up_home", &swipe_up_home_toggle, swipe_up_home_cb);
+	if (gestures_swipe_up_home()) {
+		lv_obj_add_state(swipe_up_home_toggle, LV_STATE_CHECKED);
+	}
+	lv_obj_t *swipe_up_home_note = lv_label_create(container);
+	lv_label_set_long_mode(swipe_up_home_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(swipe_up_home_note, lv_pct(100));
+	lv_obj_add_style(swipe_up_home_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(swipe_up_home_note, &font_ui_22, 0);
+	lv_label_set_text(swipe_up_home_note, tr("appearance_swipe_up_home_note"));
+
 	settingsrow_toggle(container, "appearance_home_books", &main_menu_books_toggle, main_menu_books_cb);
 	if (main_menu_books()) lv_obj_add_state(main_menu_books_toggle, LV_STATE_CHECKED);
 	settingsrow_toggle(container, "appearance_home_browse", &main_menu_browse_toggle, main_menu_browse_cb);
 	if (main_menu_browse()) lv_obj_add_state(main_menu_browse_toggle, LV_STATE_CHECKED);
 
-	// A second card: which picture the next power-on shows. Unlike every
-	// other choice on this page it is not only a config value -- it also
-	// goes into the flash marker the boot script reads, so it takes effect
-	// at the next boot and not a moment before.
+	// Which picture the next power-on shows. Unlike every other choice on this
+	// page, it also goes into the flash marker the boot script reads, so it
+	// takes effect at the next boot and not a moment before.
 	lv_obj_t *boot_card = lv_obj_create(container);
 	lv_obj_set_width(boot_card, lv_pct(100));
 	lv_obj_set_height(boot_card, LV_SIZE_CONTENT);
@@ -762,14 +1466,19 @@ void appearance_init(gui_config_t *cfg) {
 		make_boot_choice(boot_row, "Travelling in space", BOOTLOGO_TRAVELLING, compact);
 	btn_boot[BOOTLOGO_CUSTOM] = make_boot_choice(boot_row, tr("appearance_boot_custom"), BOOTLOGO_CUSTOM, compact);
 
-	// Under the card, like the other notes on this page: when the change
-	// becomes visible.
-	lv_obj_t *boot_note = lv_label_create(container);
-	lv_label_set_long_mode(boot_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(boot_note, lv_pct(100));
-	lv_obj_add_style(boot_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(boot_note, &font_ui_22, 0);
-	lv_label_set_text(boot_note, tr("appearance_boot_screen_note"));
+	// How bright the panel is while that picture is on it. Same marker, same
+	// next-boot timing, so it belongs with the picture rather than with the
+	// live Screen brightness slider.
+	settingsrow_slider(container, "appearance_boot_brightness", BOOT_LIGHT_COUNT, &boot_light_value,
+					   &boot_light_slider, boot_light_changed_cb);
+	lv_obj_add_event_cb(boot_light_slider, boot_light_released_cb, LV_EVENT_RELEASED, NULL);
+	boot_light_show();
+	lv_obj_t *boot_light_note = lv_label_create(container);
+	lv_label_set_long_mode(boot_light_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(boot_light_note, lv_pct(100));
+	lv_obj_add_style(boot_light_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(boot_light_note, &font_ui_22, 0);
+	lv_label_set_text(boot_light_note, tr("appearance_boot_brightness_note"));
 
 	// Which picture "Custom" means, and the way to it. Its own row rather
 	// than a fifth pill with a name on it: the name is a file name from the
@@ -778,14 +1487,7 @@ void appearance_init(gui_config_t *cfg) {
 	settingsrow_add(container, "appearance_boot_picture", &boot_picture_value, switch_screen_cb,
 					bootpicpage_screen);
 
-	lv_obj_t *boot_picture_note = lv_label_create(container);
-	lv_label_set_long_mode(boot_picture_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(boot_picture_note, lv_pct(100));
-	lv_obj_add_style(boot_picture_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(boot_picture_note, &font_ui_22, 0);
-	lv_label_set_text(boot_picture_note, tr("appearance_boot_picture_note"));
-
-	// A third card: where the clock sits in the status bar.
+	// Where the clock sits in the status bar.
 	lv_obj_t *clock_card = lv_obj_create(container);
 	lv_obj_set_width(clock_card, lv_pct(100));
 	lv_obj_set_height(clock_card, LV_SIZE_CONTENT);
@@ -824,58 +1526,6 @@ void appearance_init(gui_config_t *cfg) {
 	btn_clock[TOPBAR_CLOCK_RIGHT] = make_clock_choice(clock_row, "right", TOPBAR_CLOCK_RIGHT, compact);
 	btn_clock[TOPBAR_CLOCK_HIDDEN] = make_clock_choice(clock_row, "hide", TOPBAR_CLOCK_HIDDEN, compact);
 
-	// A fourth card: the accent colour, as two rows of coloured circles.
-	lv_obj_t *accent_card = lv_obj_create(container);
-	lv_obj_set_width(accent_card, lv_pct(100));
-	lv_obj_set_height(accent_card, LV_SIZE_CONTENT);
-	lv_obj_add_style(accent_card, &theme_style_card, 0);
-	lv_obj_set_style_radius(accent_card, compact ? 10 : 12, 0);
-	lv_obj_set_style_border_width(accent_card, 0, 0);
-	lv_obj_set_style_shadow_width(accent_card, 0, 0);
-	lv_obj_set_style_pad_all(accent_card, compact ? 8 : 20, 0);
-	lv_obj_set_style_pad_gap(accent_card, compact ? 8 : 18, 0);
-	lv_obj_set_scrollable(accent_card, false);
-	lv_obj_set_event_bubble(accent_card, true);
-	lv_obj_set_flex_flow(accent_card, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(accent_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-
-	lv_obj_t *accent_name = lv_label_create(accent_card);
-	lv_label_set_text(accent_name, tr("appearance_accent_colour"));
-	lv_obj_add_style(accent_name, &theme_style_text, 0);
-	lv_obj_set_style_text_font(accent_name, compact ? &font_ui_18 : &font_ui_24, 0);
-
-	lv_obj_t *accent_row = lv_obj_create(accent_card);
-	lv_obj_set_size(accent_row, lv_pct(100), LV_SIZE_CONTENT);
-	lv_obj_set_style_bg_opa(accent_row, 0, 0);
-	lv_obj_set_style_border_width(accent_row, 0, 0);
-	lv_obj_set_style_pad_all(accent_row, 0, 0);
-	// Twelve circles do not fit on one line, so the row wraps onto two of
-	// six: at each size the gap is the widest that still keeps six on a line
-	// (the row runs 410 and 212 pixels wide on the two panel widths).
-	lv_obj_set_style_pad_gap(accent_row, compact ? 4 : 14, 0);
-	lv_obj_set_scrollable(accent_row, false);
-	lv_obj_set_event_bubble(accent_row, true);
-	lv_obj_set_flex_flow(accent_row, LV_FLEX_FLOW_ROW_WRAP);
-	lv_obj_set_flex_align(accent_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-	for (int i = 0; i < THEME_ACCENT_COUNT; i++) {
-		btn_accent[i] = make_accent_circle(accent_row, i, compact);
-	}
-
-	// Straight under the accent, because it is what the tint is made from: the
-	// same hue carried across the backgrounds, the cards and the status bar.
-	settingsrow_toggle(container, "appearance_dynamic_tint", &tint_toggle, dynamic_tint_cb);
-	if (theme_dynamic_tint()) {
-		lv_obj_add_state(tint_toggle, LV_STATE_CHECKED);
-	}
-
-	lv_obj_t *tint_note = lv_label_create(container);
-	lv_label_set_long_mode(tint_note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(tint_note, lv_pct(100));
-	lv_obj_add_style(tint_note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(tint_note, &font_ui_22, 0);
-	lv_label_set_text(tint_note, tr("appearance_dynamic_tint_note"));
-
 	// How big the text on every page is: secondary lines, notes, clocks and
 	// counters. See fonts.c for which sizes change and by how much.
 	lv_obj_t *text_size_pills;
@@ -900,8 +1550,7 @@ void appearance_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_font(font_note, &font_ui_22, 0);
 	lv_label_set_text(font_note, tr("appearance_font_note"));
 
-	// A fifth card, and the last plain switch on the page: whether the status
-	// bar prints the charge as a number as well as drawing it.
+	// Whether the status bar prints the charge as a number as well as drawing it.
 	settingsrow_toggle(container, "appearance_battery_percentage", &battery_percent_toggle, battery_percent_cb);
 	if (config_get_int("screen", "battery_percent", 1) != 0) {
 		lv_obj_add_state(battery_percent_toggle, LV_STATE_CHECKED);
@@ -925,6 +1574,10 @@ void appearance_init(gui_config_t *cfg) {
 	refresh_clock_buttons();
 	refresh_accent_buttons();
 	refresh_text_size_pills();
+	refresh_custom_theme_value();
+	refresh_iconset_value();
+	glass_bg_show();
+	glass_dim_show();
 	theme_register_refresh(refresh_buttons);
 	theme_register_refresh(refresh_boot_buttons);
 	theme_register_refresh(refresh_text_size_pills);
@@ -935,8 +1588,11 @@ void appearance_init(gui_config_t *cfg) {
 
 	// The card's fonts again on every visit: one copied over the USB cable
 	// while the player was running is offered the next time this page comes
-	// up, and one whose card has been pulled out is gone from the row.
+	// up, and one whose card has been pulled out is gone from the row. The
+	// two card-content rows re-read their names the same way, because the
+	// pages they open change them.
 	lv_obj_add_event_cb(appearance_screen, font_pills_reload_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	lv_obj_add_event_cb(appearance_screen, boot_card_refresh_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	lv_obj_add_event_cb(appearance_screen, custom_card_refresh_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(appearance_screen, card_rows_refresh_cb, LV_EVENT_SCREEN_LOADED, NULL);
 }

@@ -15,6 +15,7 @@
 #include "src/system/playback/sleeptimer.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/popover.h"
@@ -188,6 +189,7 @@ static bool refresh_notes(void);
 static void refresh_corner_buttons(void);
 static bool network_up(void);
 static void paint_pill(lv_obj_t *btn, bool on);
+static void row_pressed_cb(lv_event_t *e);
 static void row_clicked_cb(lv_event_t *e);
 static bool job_is_list(job_kind_t kind);
 static void list_nav_drop(void);
@@ -854,12 +856,12 @@ static void row_bind(row_t *row, int index) {
 
 	const char *title =
 		list_kind == JOB_EPISODES ? result_episodes[index].title : result_feeds[index].title;
-	lv_label_set_text(row->title, title);
+	scrolltext_set(row->title, title);
 
 	char detail[200];
 	row_detail(index, detail, sizeof(detail));
 	if (detail[0]) {
-		lv_label_set_text(row->detail, detail);
+		scrolltext_set(row->detail, detail);
 		lv_obj_set_hidden(row->detail, false);
 	} else {
 		lv_obj_set_hidden(row->detail, true);
@@ -1100,6 +1102,7 @@ static void build_rows(int width) {
 		// Gestures (back, and pulling the player in) often start on a row, and a
 		// button keeps the press to itself.
 		lv_obj_set_event_bubble(row->button, true);
+		lv_obj_add_event_cb(row->button, row_pressed_cb, LV_EVENT_PRESSED, NULL);
 		lv_obj_add_event_cb(row->button, row_clicked_cb, LV_EVENT_CLICKED, NULL);
 		lv_obj_add_event_cb(row->button, row_long_cb, LV_EVENT_LONG_PRESSED, NULL);
 
@@ -1127,18 +1130,20 @@ static void build_rows(int width) {
 		lv_obj_set_flex_align(texts, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
 		row->title = lv_label_create(texts);
-		lv_label_set_long_mode(row->title, LV_LABEL_LONG_DOT);
 		lv_obj_set_width(row->title, lv_pct(100));
 		lv_obj_set_height(row->title, lv_font_get_line_height(ROW_TITLE_FONT));
 		lv_obj_add_style(row->title, &theme_style_text, 0);
 		lv_obj_set_style_text_font(row->title, ROW_TITLE_FONT, 0);
+		scrolltext_apply(row->title);
+		scrolltext_set_active(row->title, false);
 
 		row->detail = lv_label_create(texts);
-		lv_label_set_long_mode(row->detail, LV_LABEL_LONG_DOT);
 		lv_obj_set_width(row->detail, lv_pct(100));
 		lv_obj_set_height(row->detail, lv_font_get_line_height(ROW_DETAIL_FONT));
 		lv_obj_add_style(row->detail, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(row->detail, ROW_DETAIL_FONT, 0);
+		scrolltext_apply(row->detail);
+		scrolltext_set_active(row->detail, false);
 
 		// The tick of an episode that has been heard, worn on the cover.
 		//
@@ -2250,6 +2255,19 @@ static void *worker_main(void *arg) {
 // tapping a row
 // ---------------------------------------------------------------------------
 
+static void row_pressed_cb(lv_event_t *e) {
+	lv_obj_t *btn = lv_event_get_current_target(e);
+	for (int i = 0; i < ROW_POOL; i++) {
+		bool on = (rows[i].button == btn);
+		if (rows[i].title) {
+			scrolltext_set_active(rows[i].title, on);
+		}
+		if (rows[i].detail) {
+			scrolltext_set_active(rows[i].detail, on);
+		}
+	}
+}
+
 static void row_clicked_cb(lv_event_t *e) {
 	if (switcher_back_drag_active() || player_sheet_drag_active()) {
 		return;
@@ -2642,8 +2660,9 @@ static void paint_pill(lv_obj_t *btn, bool on) {
 	if (!btn) {
 		return;
 	}
-	lv_obj_set_style_bg_color(btn, on ? theme()->accent : theme()->surface_pressed, 0);
-	lv_obj_set_style_text_color(lv_obj_get_child(btn, 0), on ? theme_on_accent() : theme()->text_primary, 0);
+	// Shared pill treatment: dark glass idle / accent active under Liquid
+	// Glass, solid elsewhere -- never a white blob.
+	settingsrow_pill_active(btn, on);
 	lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
 }
 
@@ -2833,12 +2852,12 @@ static void bulk_episode_sheet(lv_obj_t *anchor) {
 	popover_item_t actions[3];
 	int count = 0;
 	if (has_unheard) {
-		actions[count++] = (popover_item_t){"podcast_mark_listened", bulk_mark_heard_cb, NULL, false};
+		actions[count++] = (popover_item_t){"podcast_mark_listened", bulk_mark_heard_cb, NULL, false, false};
 	}
 	if (has_heard) {
-		actions[count++] = (popover_item_t){"podcast_mark_not_listened", bulk_mark_unheard_cb, NULL, false};
+		actions[count++] = (popover_item_t){"podcast_mark_not_listened", bulk_mark_unheard_cb, NULL, false, false};
 	}
-	actions[count++] = (popover_item_t){"podcast_download", bulk_download_selected_cb, NULL, false};
+	actions[count++] = (popover_item_t){"podcast_download", bulk_download_selected_cb, NULL, false, false};
 	popover_show(anchor, actions, count);
 }
 

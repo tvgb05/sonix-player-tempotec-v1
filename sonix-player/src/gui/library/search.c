@@ -11,6 +11,8 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
+#include "src/gui/shell/scrolltext.h"
+#include "src/gui/library/explicitmark.h"
 #include "src/gui/library/geniusui.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/library/playlistpage.h"
@@ -267,7 +269,7 @@ static void remove_menu_show_async(void *user) {
 	}
 	popover_item_t items[MENU_PLAYLISTS_MAX];
 	for (int i = 0; i < menu_playlist_count; i++) {
-		items[i] = (popover_item_t){menu_playlists[i], menu_remove_one_action, (void *)(intptr_t)i, false};
+		items[i] = (popover_item_t){menu_playlists[i], menu_remove_one_action, (void *)(intptr_t)i, false, false};
 	}
 	popover_show(menu_anchor, items, menu_playlist_count);
 }
@@ -321,12 +323,12 @@ static void track_long_pressed_cb(lv_event_t *e) {
 	int n = 0;
 	items[n++] = (popover_item_t){
 		library_fav_contains(menu_path) ? "remove_from_favourites" : "medialist_add_to_favourites", menu_fav_action, NULL,
-		false};
-	items[n++] = (popover_item_t){"smartmix_start", menu_genius_action, NULL, false};
-	items[n++] = (popover_item_t){"add_to_queue", menu_queue_action, NULL, false};
-	items[n++] = (popover_item_t){"add_to_playlist", menu_playlist_action, NULL, false};
+		false, false};
+	items[n++] = (popover_item_t){"smartmix_start", menu_genius_action, NULL, false, false};
+	items[n++] = (popover_item_t){"add_to_queue", menu_queue_action, NULL, false, false};
+	items[n++] = (popover_item_t){"add_to_playlist", menu_playlist_action, NULL, false, false};
 	if (menu_playlist_count > 0) {
-		items[n++] = (popover_item_t){"medialist_remove_from_playlist", menu_remove_action, NULL, false};
+		items[n++] = (popover_item_t){"medialist_remove_from_playlist", menu_remove_action, NULL, false, false};
 	}
 	popover_show(menu_anchor, items, n);
 }
@@ -382,13 +384,16 @@ static void row_bind(row_t *row, int index, const hit_t *hit) {
 	lv_obj_set_style_image_recolor_opa(row->icon, LV_OPA_COVER, 0);
 
 	// An album comes named by its value (name and key, see library.h).
-	char shown[256];
+	char shown[256], decorated[sizeof(shown) + sizeof(EXPLICIT_MARK)];
 	library_album_title(hit->name, shown, sizeof(shown));
-	lv_label_set_text(row->title, shown);
+	bool marked = current_cat == CAT_TRACKS ? library_track_explicit(hit->path)
+										   : (current_cat == CAT_ALBUMS && library_album_explicit(hit->name));
+	explicit_decorate(decorated, sizeof(decorated), shown, marked);
+	scrolltext_set(row->title, decorated);
 
 	// Who it is by, under the title: a track's artist, an album's artist.
 	if (current_cat != CAT_ARTISTS && hit->artist[0]) {
-		lv_label_set_text(row->subtitle, hit->artist);
+		scrolltext_set(row->subtitle, hit->artist);
 		lv_obj_set_hidden(row->subtitle, false);
 	} else {
 		lv_obj_set_hidden(row->subtitle, true);
@@ -472,6 +477,19 @@ static void scroll_cb(lv_event_t *e) {
 	window_update();
 }
 
+static void row_pressed_cb(lv_event_t *e) {
+	lv_obj_t *btn = lv_event_get_current_target(e);
+	for (int i = 0; i < SEARCH_POOL; i++) {
+		bool on = (rows[i].button == btn);
+		if (rows[i].title) {
+			scrolltext_set_active(rows[i].title, on);
+		}
+		if (rows[i].subtitle) {
+			scrolltext_set_active(rows[i].subtitle, on);
+		}
+	}
+}
+
 static void row_clicked_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active()) {
 		return;
@@ -524,6 +542,7 @@ static void row_create(row_t *row) {
 	lv_obj_set_flex_flow(button, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(button, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_column(button, 12, 0);
+	lv_obj_add_event_cb(button, row_pressed_cb, LV_EVENT_PRESSED, row);
 	lv_obj_add_event_cb(button, row_clicked_cb, LV_EVENT_CLICKED, row);
 	lv_obj_add_event_cb(button, track_long_pressed_cb, LV_EVENT_LONG_PRESSED, row);
 	lv_obj_set_hidden(button, true);
@@ -548,18 +567,20 @@ static void row_create(row_t *row) {
 	lv_obj_set_flex_flow(texts, LV_FLEX_FLOW_COLUMN);
 
 	row->title = lv_label_create(texts);
-	lv_label_set_long_mode(row->title, LV_LABEL_LONG_DOT);
 	lv_obj_set_width(row->title, lv_pct(100));
 	lv_obj_set_height(row->title, lv_font_get_line_height(&font_ui_24));
 	lv_obj_add_style(row->title, &theme_style_text, 0);
 	lv_obj_set_style_text_font(row->title, &font_ui_24, 0);
+	scrolltext_apply(row->title);
+	scrolltext_set_active(row->title, false);
 
 	row->subtitle = lv_label_create(texts);
-	lv_label_set_long_mode(row->subtitle, LV_LABEL_LONG_DOT);
 	lv_obj_set_width(row->subtitle, lv_pct(100));
 	lv_obj_set_height(row->subtitle, lv_font_get_line_height(&font_ui_18));
 	lv_obj_add_style(row->subtitle, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(row->subtitle, &font_ui_18, 0);
+	scrolltext_apply(row->subtitle);
+	scrolltext_set_active(row->subtitle, false);
 
 	row->chevron = lv_image_create(button);
 	lv_image_set_src(row->chevron, &icon_chevron_right);

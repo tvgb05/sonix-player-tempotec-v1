@@ -34,6 +34,11 @@ static FILE *fake_fopen(const char *path, const char *mode) {
 bool adb_switched_on(void) { return fake_adb_wanted; }
 bool adb_is_running(void) { return fake_adb_running; }
 bool usbaudio_handover_pending(void) { return fake_handover; }
+long config_get_int(const char *sec, const char *key, long def) { (void)sec; (void)key; return def; }
+void config_set_int(const char *sec, const char *key, long val) { (void)sec; (void)key; (void)val; }
+bool config_save(void) { return true; }
+bool usbdac_start(void) { return true; }
+void usbdac_stop(void) {}
 
 char *read_file_content(const char *path) {
 	// On a real kernel, uevent reflects the gadget driver immediately after a

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "src/gui/board_profile.h"
+#include "src/gui/library/explicitmark.h"
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/fonts/fonts.h"
@@ -1013,9 +1014,10 @@ static void relayout(void) {
 static void refresh_title(void) {
 	const cf_row_t *album = album_at(centre);
 	// The row's name is the album's value (name and key, see library.h).
-	char shown[256];
+	char shown[256], decorated[sizeof(shown) + sizeof(EXPLICIT_MARK)];
 	library_album_title(album ? album->name : "", shown, sizeof(shown));
-	scrolltext_set(title_label, shown);
+	explicit_decorate(decorated, sizeof(decorated), shown, library_album_explicit(album ? album->name : ""));
+	scrolltext_set(title_label, decorated);
 	if (album_count <= 0) {
 		lv_obj_set_hidden(empty_label, false);
 	} else {
@@ -1122,6 +1124,8 @@ static void poll_cb(lv_timer_t *timer) {
 typedef struct {
 	int written;
 	char artist[192];
+	lv_obj_t *labels[CF_BACK_ROWS];
+	char *paths[CF_BACK_ROWS];
 } track_fill_t;
 
 static void track_clicked_cb(lv_event_t *e) {
@@ -1143,6 +1147,7 @@ static void track_clicked_cb(lv_event_t *e) {
 		// overwrites its own buffer with dots, so a name too long for the card
 		// would be looked up in the library as "Somethin..." and never found.
 		playlist_set_album(back_album);
+		device_state_refresh_normalization();
 		player_refresh_now_playing();
 	}
 	sheet_park();
@@ -1150,7 +1155,6 @@ static void track_clicked_cb(lv_event_t *e) {
 }
 
 static bool track_fill_cb(const char *name, const char *path, const char *artist, void *user) {
-	(void)path;
 	track_fill_t *fill = user;
 	if (fill->written >= CF_BACK_ROWS) {
 		return false;
@@ -1190,7 +1194,9 @@ static bool track_fill_cb(const char *name, const char *path, const char *artist
 	lv_obj_set_height(label, lv_font_get_line_height(&font_ui_20));
 	lv_obj_set_style_text_color(label, theme()->text_primary, 0);
 	lv_obj_set_style_text_font(label, &font_ui_20, 0);
-	lv_label_set_text(label, name ? name : "");
+	lv_label_set_text(label, name);
+	fill->labels[number - 1] = label;
+	fill->paths[number - 1] = (path && path[0]) ? strdup(path) : NULL;
 
 	// A hairline under every row but the last, drawn as a child of the row so it
 	// travels with it and needs no second pass over the list.
@@ -1216,9 +1222,10 @@ static void back_fill(const char *album) {
 	lv_obj_clean(back_list);
 	back_close_index();
 	snprintf(back_album, sizeof(back_album), "%s", album ? album : "");
-	char shown[sizeof(back_album)];
+	char shown[sizeof(back_album)], decorated[sizeof(shown) + sizeof(EXPLICIT_MARK)];
 	library_album_title(back_album, shown, sizeof(shown));
-	lv_label_set_text(back_title, shown);
+	explicit_decorate(decorated, sizeof(decorated), shown, library_album_explicit(back_album));
+	lv_label_set_text(back_title, decorated);
 	lv_label_set_text(back_sub, "");
 	if (!back_album[0]) {
 		return;
@@ -1231,6 +1238,16 @@ static void back_fill(const char *album) {
 	}
 	track_fill_t fill = {0};
 	library_index_window(back_ix, 0, CF_BACK_ROWS, track_fill_cb, &fill);
+	for (int i = 0; i < fill.written; i++) {
+		if (fill.paths[i]) {
+			if (library_track_explicit(fill.paths[i])) {
+				char decorated[320];
+				explicit_decorate(decorated, sizeof(decorated), lv_label_get_text(fill.labels[i]), true);
+				lv_label_set_text(fill.labels[i], decorated);
+			}
+			free(fill.paths[i]);
+		}
+	}
 	back_count = library_index_count(back_ix);
 
 	if (fill.artist[0]) {
@@ -2057,7 +2074,60 @@ void coverflow_attach_edge(lv_obj_t *target, gui_config_t *cfg) {
 // thrown away and asked for again, which is a handful of reads from the
 // thumbnail database and happens when somebody changes the theme, not while
 // anything is moving.
+// Liquid Glass: the crate is a sheet over the live page, and the shared screen
+// style is zero-opacity under glass -- the menu, its mini-player and the
+// wallpaper all read straight through the records, which is the see-through
+// mess the crate used to open into. Ground the sheet in a uniform opaque dark
+// room (no vertical gradient, which bands across the 320 px RGB565 panel).
+// No wallpaper here on purpose -- the records are the picture, and they sit
+// in a quiet dark room instead of on top of the busy page behind. Other
+// themes keep the shared opaque screen style untouched.
+static void sheet_glass_ground_apply(void) {
+	if (!sheet) {
+		return;
+	}
+	if (theme_is_liquid_glass()) {
+		lv_color_t ground = theme_dynamic_tint() ? theme()->screen_bg : lv_color_make(16, 16, 16);
+		lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, 0);
+		lv_obj_set_style_bg_color(sheet, ground, 0);
+		lv_obj_set_style_bg_grad_color(sheet, ground, 0);
+		lv_obj_set_style_bg_grad_dir(sheet, LV_GRAD_DIR_NONE, 0);
+	} else {
+		lv_obj_remove_local_style_prop(sheet, LV_STYLE_BG_OPA, 0);
+		lv_obj_remove_local_style_prop(sheet, LV_STYLE_BG_COLOR, 0);
+		lv_obj_remove_local_style_prop(sheet, LV_STYLE_BG_GRAD_COLOR, 0);
+		lv_obj_remove_local_style_prop(sheet, LV_STYLE_BG_GRAD_DIR, 0);
+	}
+}
+
+// The back of the record -- the track list shown when an album is opened --
+// must read as a solid panel, not a window onto the crate. Under Liquid Glass
+// the shared card style is a 10% frost and the veil a 60% wash, so the sleeves
+// beside it showed straight through the list. Ground the veil in the opaque
+// screen colour and give the card the same opaque frosted treatment as a
+// dialog. Other themes keep the translucent-over-opaque look they always had.
+static void back_glass_apply(void) {
+	if (!back_veil || !back_card) {
+		return;
+	}
+	if (theme_is_liquid_glass()) {
+		lv_obj_set_style_bg_opa(back_veil, LV_OPA_COVER, 0);
+		lv_obj_set_style_bg_color(back_veil, theme()->screen_bg, 0);
+	} else {
+		lv_obj_set_style_bg_opa(back_veil, LV_OPA_60, 0);
+		lv_obj_set_style_bg_color(back_veil, lv_color_black(), 0);
+	}
+	theme_glass_dialog(back_card);
+	// theme_glass_dialog removes the local border_width on flat themes, which
+	// uncovers LVGL's default card border; restore the edge-free look here.
+	if (!theme_is_liquid_glass()) {
+		lv_obj_set_style_border_width(back_card, 0, 0);
+	}
+}
+
 static void refresh_theme(void) {
+	sheet_glass_ground_apply();
+	back_glass_apply();
 	if (title_label) {
 		lv_obj_set_style_text_color(title_label, theme()->text_primary, 0);
 	}

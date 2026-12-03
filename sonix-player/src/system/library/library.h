@@ -251,8 +251,9 @@ void library_set_log_database(bool enabled);
 // carry their exact length and an empty payload, and must be rejected by the
 // callback before dereferencing that length. Callback runs under
 // the existing index lock and must not call the library. False on SQL error,
-// cancellation or callback refusal. The bounded stream delivers at most 4097
-// rows: a Smart Mix builder accepts at most 4096, rejecting the extra row.
+// cancellation or callback refusal. The bounded stream delivers at most one
+// row past the builder's limit (GENIUSBUILD_MAX_TRACKS + 1): a Smart Mix
+// builder rejects the extra row rather than growing without bound.
 // revision identifies the input view and must still match before publication.
 typedef struct {
 	const char *path, *artist, *album, *genre;
@@ -345,6 +346,14 @@ void library_album_title(const char *value, char *out, size_t size);
 // form of it, so a record remembered before albums were told apart is still
 // found.
 bool library_album_same(const char *a, const char *b);
+
+// Whether a track carries the iTunes explicit advisory flag. False for a
+// path that is not indexed and on an index written before the flag existed.
+bool library_track_explicit(const char *path);
+
+// Whether any track of an album (name, or name+key value as the Albums list
+// carries it) carries the flag. One explicit song marks the whole record.
+bool library_album_explicit(const char *album_value);
 
 // The album a track belongs to, as its name. False when the file is not
 // indexed or carries no album tag.
@@ -587,6 +596,11 @@ typedef enum {
 typedef void (*library_search_cb_t)(library_search_type_t type, const char *name, const char *path, void *user);
 int library_search(const char *query, int per_category, library_search_cb_t cb, void *user);
 
+// Manual lyrics correction in milliseconds (positive shows words sooner).
+// Missing entries read as zero; saving zero removes the correction.
+int library_lyrics_offset(const char *path);
+bool library_set_lyrics_offset(const char *path, int ms);
+
 // ---------------------------------------------------------------------------
 // Play counts
 //
@@ -603,6 +617,79 @@ int library_play_count(const char *path);
 // Bumped whenever a play count is recorded or cleared, so an open Most played
 // view knows to reload its ordering without invalidating active queue row ids.
 uint32_t library_play_counts_revision(void);
+
+// One play of a track, already holding the database lock: how a flush of
+// listening statistics adds a whole minute of plays in one transaction. Not
+// for anything else -- library_record_play() is the public one.
+void library_record_play_locked(const char *path, const char *name, const char *artist, int count);
+
+// ---------------------------------------------------------------------------
+// Listening statistics
+//
+// The day-by-day history behind the Music page's Stats view. Written by
+// listeningstats.c a minute at a time; read by the page when it opens.
+// ---------------------------------------------------------------------------
+
+// Today, as a count of days since 1970-01-01 (UTC).
+int library_stats_today(void);
+
+// One play banked for a flush: the track and how many times it was played.
+typedef struct {
+	char path[512];
+	int plays;
+} library_stats_play_t;
+
+// One day's row of the chart.
+typedef struct {
+	long seconds;
+	int tracks;
+} stats_day_row_t;
+
+// The summary cards of one range (0 week, 1 month, 2 year, 3 all time).
+typedef struct {
+	long seconds;
+	unsigned long plays;
+	int tracks;
+	int albums;
+	int artists;
+} listening_stats_summary_t;
+
+// One row of a top list: a track, a record or an artist.
+typedef struct {
+	char name[256];
+	char value[300];  // albums: the album's value (see library_album_title)
+	char artist[128]; // tracks and albums: whose it is
+	char genre[128];  // artists: what they mostly play
+	int plays;
+} listening_stats_entry_t;
+
+// Writes `seconds` of playback on `day` and the plays banked with them, in one
+// transaction. False when nothing was written, and the caller keeps its
+// counters.
+bool library_stats_add(int day, long seconds, const library_stats_play_t *plays, int play_count);
+
+// Merges the per-day rows of `count` days starting at `first_day` into `out`,
+// which the caller has already given its day numbers. Days with nothing played
+// are left at zero.
+void library_stats_daily(int first_day, int count, stats_day_row_t *out);
+
+// Calendar dates and current-year month totals, using the UTC day index.
+bool library_stats_calendar(int today, int *first_month, int *month_days, int *month, int *year);
+void library_stats_monthly(int today, int64_t out[12]);
+// Allocated year totals from first history through today, including zero years.
+// Returns NULL on failure; the caller must free a successful result.
+int64_t *library_stats_yearly(int today, int *first_year, int *count);
+
+// The summary cards of one range: see listening_stats_summary_t.
+void library_stats_summary(int range, listening_stats_summary_t *out);
+
+// The leaders of one kind (0 tracks, 1 albums, 2 artists) in one range,
+// `count` of them from `offset`. The whole list is ordered by plays, so the
+// "See all" page pages through it.
+int library_stats_top(int kind, int range, int offset, int count, listening_stats_entry_t *out);
+
+// How many rows that page holds.
+int library_stats_top_count(int kind, int range);
 
 // ---------------------------------------------------------------------------
 // Playlists
