@@ -1061,7 +1061,11 @@ void gui_init(gui_config_t *cfg) {
 
 	usb_mode_t boot_mode = usb_get_mode();
 	if (boot_mode == USB_MODE_DAC || boot_mode == USB_MODE_STORAGE) {
-		switch_screen(dacpage_screen);
+		// Do not push LVGL's initial blank white default screen onto the
+		// back-history stack; backing out of Modes should go straight to
+		// main_menu_screen.
+		screen_history_reset();
+		switch_screen_no_history(dacpage_screen);
 	} else {
 		switch_screen(main_menu_screen);
 	}

@@ -60,6 +60,7 @@ static lv_obj_t *led_bright_value, *led_bright_slider;
 static lv_obj_t *led_trans_value, *led_trans_slider;
 static lv_obj_t *key_lock_switch;
 static lv_obj_t *hold_menu_switch;
+static lv_obj_t *auto_boot_usb_switch;
 static lv_obj_t *standby_switch;
 static lv_obj_t *charge_note;
 static lv_obj_t *axp_limit_switch, *axp_current_switch; // the R1's two, instead of the slider
@@ -192,6 +193,7 @@ static void refresh_labels(void) {
 
 	set_checked(key_lock_switch, config_get_bool("power", "lock_keys_screen_off", false));
 	set_checked(hold_menu_switch, config_get_bool("power", "hold_power_menu", true));
+	set_checked(auto_boot_usb_switch, !config_get_bool("power", "charge_screen", true));
 
 	if (config_get_bool("power", "standby_mem", true)) {
 		lv_obj_add_state(standby_switch, LV_STATE_CHECKED);
@@ -324,6 +326,14 @@ static void hold_menu_toggled_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
+static void auto_boot_usb_toggled_cb(lv_event_t *e) {
+	(void)e;
+	bool auto_boot = lv_obj_has_state(auto_boot_usb_switch, LV_STATE_CHECKED);
+	config_set_bool("power", "charge_screen", !auto_boot);
+	config_save();
+	refresh_labels();
+}
+
 static void auto_off_toggled_cb(lv_event_t *e) {
 	(void)e;
 	config_set_bool("power", "auto_off", lv_obj_has_state(auto_off_switch, LV_STATE_CHECKED));
@@ -429,6 +439,16 @@ void powersettings_init(gui_config_t *cfg) {
 	lv_obj_add_style(hold_menu_note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(hold_menu_note, &font_ui_22, 0);
 	lv_label_set_text(hold_menu_note, tr("power_hold_for_menu_note"));
+
+	// Boot straight into the player instead of the charging screen when USB
+	// power is plugged in while switched off (chargemode.c reads [power] charge_screen).
+	settingsrow_toggle(container, "power_auto_boot_usb", &auto_boot_usb_switch, auto_boot_usb_toggled_cb);
+	lv_obj_t *auto_boot_note = lv_label_create(container);
+	lv_label_set_long_mode(auto_boot_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(auto_boot_note, lv_pct(100));
+	lv_obj_add_style(auto_boot_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(auto_boot_note, &font_ui_22, 0);
+	lv_label_set_text(auto_boot_note, tr("power_auto_boot_usb_note"));
 
 	// The lock gesture for the buttons on the case (system.c).
 	settingsrow_toggle(container, "power_lock_keys_screen_off", &key_lock_switch, key_lock_toggled_cb);
