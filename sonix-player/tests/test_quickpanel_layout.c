@@ -622,6 +622,14 @@ static void test_radios_held_by_receiver(void) {
 	session_in_use = true;
 	assert(radios_held_by_receiver() && popups == 2);
 	session_in_use = false;
+
+	// Background session left behind with no active sender or card: must clear
+	// itself and release radios instead of trapping the user behind a ghost card.
+	background_on = true;
+	session_in_use = true;
+	receiver_active = false;
+	session_ends = 0;
+	assert(!radios_held_by_receiver() && popups == 2 && session_ends == 1 && !session_in_use);
 }
 
 static void answer_and_run_async(bool yes) {

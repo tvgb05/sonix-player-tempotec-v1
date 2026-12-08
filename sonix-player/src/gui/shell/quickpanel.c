@@ -2819,7 +2819,7 @@ static void receiver_leave_confirmed(void *unused) {
 // waits for the yes -- and is dropped on a no. With nothing playing the session
 // is ended quietly and `then` runs at once.
 static void leave_receiver_then(after_receiver_t then, void *user) {
-	if (btreceiversession_background()) {
+	if (btreceiversession_background() && btreceiver_is_active()) {
 		then(user);
 		return;
 	}
@@ -2838,6 +2838,10 @@ static void leave_receiver_then(after_receiver_t then, void *user) {
 // The two switches that end the stream. True when the tap was dealt with here.
 static bool radios_held_by_receiver(void) {
 	if (!receiver_session()) {
+		return false;
+	}
+	if (btreceiversession_background() && !btreceiver_is_active()) {
+		btreceiversession_end();
 		return false;
 	}
 	gui_notify_popup(btreceiversession_background() ? "btreceiver_stop_from_card" : "btreceiver_radios_held");

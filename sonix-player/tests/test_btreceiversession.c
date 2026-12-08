@@ -33,7 +33,9 @@ void bluetooth_set_receiver_profile(bool on) {
 	}
 }
 static bool radio_on = true;
+static bool receiver_active;
 bool bluetooth_get_enabled(void) { return radio_on; }
+bool btreceiver_is_active(void) { return receiver_active; }
 
 // The back-stack, and the three ways the switcher moves along it.
 static lv_obj_t *history[8];
@@ -92,6 +94,7 @@ static world_t make_world(void) {
 	// page-only behaviour the older tests were written for.
 	btreceiversession_background_set(false);
 	radio_on = true;
+	receiver_active = false;
 	w.display = lv_display_create(240, 320);
 	w.menu = lv_obj_create(NULL);
 	w.page = lv_obj_create(NULL);
@@ -338,12 +341,13 @@ static void test_init_is_idempotent(void) {
 	free_world(&w);
 }
 
-// With background reception on, no route out of the page ends the session:
-// not a forward step, not a swipe home that removes the way back, not another
-// page on top. It ends only when the user stops it.
+// With background reception on and an active stream, no route out of the page
+// ends the session. An idle background receiver with no stream ends on leave
+// and when a stream later drops off-page.
 static void test_background_survives_every_way_out(void) {
 	world_t w = make_world();
 	btreceiversession_background_set(true);
+	receiver_active = true;
 
 	go(w.other);
 	assert(btreceiversession_in_use() && !is_parked());
@@ -371,6 +375,7 @@ static void test_background_survives_every_way_out(void) {
 static void test_a_radio_going_away_ends_the_background_session(void) {
 	world_t w = make_world();
 	btreceiversession_background_set(true);
+	receiver_active = true;
 	go(w.other);
 	assert(btreceiversession_in_use());
 
@@ -387,6 +392,7 @@ static void test_a_radio_going_away_ends_the_background_session(void) {
 static void test_background_ignores_a_hold_and_can_be_switched_off(void) {
 	world_t w = make_world();
 	btreceiversession_background_set(true);
+	receiver_active = true;
 
 	btreceiversession_hold_for(w.other);
 	go(w.other);
@@ -396,6 +402,26 @@ static void test_background_ignores_a_hold_and_can_be_switched_off(void) {
 	go(w.page);
 	btreceiversession_background_set(false);
 	go(w.peq);
+	assert(!btreceiversession_in_use() && mode_stops == 1 && profile_off == 1);
+	free_world(&w);
+}
+
+static void test_idle_background_ends_on_leave_and_when_sender_drops(void) {
+	world_t w = make_world();
+	btreceiversession_background_set(true);
+	receiver_active = false;
+
+	go(w.other);
+	assert(!btreceiversession_in_use() && mode_stops == 1 && profile_off == 1);
+
+	go(w.page);
+	mode_stops = profile_off = 0;
+	receiver_active = true;
+	go(w.other);
+	assert(btreceiversession_in_use() && mode_stops == 0 && profile_off == 0);
+
+	receiver_active = false;
+	btreceiversession_tick();
 	assert(!btreceiversession_in_use() && mode_stops == 1 && profile_off == 1);
 	free_world(&w);
 }
@@ -415,6 +441,7 @@ int main(void) {
 	test_background_survives_every_way_out();
 	test_a_radio_going_away_ends_the_background_session();
 	test_background_ignores_a_hold_and_can_be_switched_off();
+	test_idle_background_ends_on_leave_and_when_sender_drops();
 
 	puts("btreceiversession: the receiver can park behind the equaliser or keep playing in the background until stopped");
 	return 0;

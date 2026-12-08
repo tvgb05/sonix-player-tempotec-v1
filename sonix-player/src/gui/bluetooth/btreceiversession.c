@@ -55,9 +55,11 @@ void btreceiversession_page_unloaded(void) {
 		return;
 	}
 
-	// Background reception is the point of the feature: the session outlives
-	// every page, and the card is where the user can come back to it or stop it.
-	if (background) {
+	// Background reception only stays alive while a sender is actually connected
+	// or playing; when idle with no stream there is no control-centre card to
+	// stop it from, so leaving an empty receiver page must still give back
+	// the sink and radios unless parked behind an equaliser page.
+	if (background && btreceiver_is_active()) {
 		parked = false;
 		fprintf(stderr, "btreceiver: continuing in the background\n");
 		return;
@@ -97,8 +99,16 @@ static void screen_loaded_cb(lv_event_t *e) {
 }
 
 void btreceiversession_tick(void) {
-	if (session && !bluetooth_get_enabled()) {
+	if (!session) {
+		return;
+	}
+	if (!bluetooth_get_enabled()) {
 		fprintf(stderr, "btreceiver: Bluetooth is off; ending the receiver\n");
+		btreceiversession_end();
+		return;
+	}
+	if (background && !parked && !btreceiver_is_active() && lv_screen_active() != receiver_page) {
+		fprintf(stderr, "btreceiver: no sender active off the receiver page; ending the background session\n");
 		btreceiversession_end();
 	}
 }

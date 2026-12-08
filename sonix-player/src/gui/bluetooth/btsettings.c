@@ -23,6 +23,7 @@
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
 #include "src/system/bluetooth/bluetooth.h"
+#include "src/system/bluetooth/btreceiver.h"
 #include "src/system/core/lang.h"
 #include "src/system/remote/sonixlink.h"
 
@@ -150,10 +151,16 @@ static void pairing_watch_cb(lv_timer_t *timer) {
 		gui_notify_popup("bt_pairing_failed");
 		return;
 	}
-	if (result == BT_OP_NEEDS_RECEIVER || result == BT_OP_PAIRED) {
+	if (result == BT_OP_NEEDS_RECEIVER) {
 		pairing_watch_stop();
 		topbar_refresh_radios();
 		open_receiver_mode();
+		return;
+	}
+	if (result == BT_OP_PAIRED) {
+		pairing_watch_stop();
+		topbar_refresh_radios();
+		toast_success("bt_device_paired");
 		return;
 	}
 	if (result == BT_OP_OK) {
@@ -630,6 +637,9 @@ static void switch_changed_cb(lv_event_t *e) {
 	// screen. Turning the radio off here would cut a stream the user cannot see
 	// from this page; stop it from the receiver's card first, as the control
 	// centre already requires.
+	if (!on && btreceiversession_in_use() && btreceiversession_background() && !btreceiver_is_active()) {
+		btreceiversession_end();
+	}
 	if (!on && btreceiversession_in_use()) {
 		lv_obj_remove_state(bt_switch, LV_STATE_CHECKED);
 		gui_notify_popup("btreceiver_radios_held");

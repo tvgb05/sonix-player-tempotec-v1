@@ -925,31 +925,39 @@ static void adb_keep_controller(void) {
 bool usb_vbus_present(void) { return vbus_present(); }
 
 void usb_suspend_prepare(void) {
-	if (!sd_device[0]) {
-		return; // USB mode was never started (host build, or no card)
-	}
+#ifndef HOST_BUILD
 	pthread_mutex_lock(&storage_lock);
 	if (!usb_external_host_reserved()) {
-		// Every gadget, not just ours: ADB may own the controller.
+		// Every gadget, not just ours: ADB (started independently of SD card
+		// presence) or UAC DAC mode may own the controller.
 		int rc = system("for u in /sys/kernel/config/usb_gadget/*/UDC; do echo '' > $u 2>/dev/null; done");
 		(void)rc;
 		fprintf(stderr, "usb: gadgets unbound for suspend\n");
 	}
 	pthread_mutex_unlock(&storage_lock);
+#endif
 }
 
 void usb_resume_restore(void) {
-	if (!sd_device[0]) {
-		return;
-	}
+#ifndef HOST_BUILD
 	pthread_mutex_lock(&storage_lock);
 	if (!usb_external_host_reserved()) {
-		if (storage_active && !dac_owns_usb) {
+		if (dac_owns_usb) {
+			if (gadget_rebind()) {
+				fprintf(stderr, "usb: DAC gadget rebound after resume\n");
+			}
+		} else if (adb_switched_on() && adb_is_running()) {
+			adb_keep_controller();
+			if (adb_gadget_bound()) {
+				fprintf(stderr, "usb: ADB gadget rebound after resume\n");
+			}
+		} else if (sd_device[0] && storage_active) {
 			ensure_storage_gadget();
 			fprintf(stderr, "usb: storage gadget rebound after resume\n");
 		}
 	}
 	pthread_mutex_unlock(&storage_lock);
+#endif
 }
 
 #ifndef STORAGE_LUN_PATH

@@ -20,6 +20,7 @@ void config_set_int(const char *section, const char *key, long value) {
 // cases set these two and put them back.
 static const char *fake_car_mode;
 static const char *fake_car_codec;
+static const char *fake_ldac_quality;
 
 const char *config_get(const char *section, const char *key, const char *fallback) {
 	if (strcmp(section, "bluetooth") == 0 && strcmp(key, "car_mode") == 0 && fake_car_mode) {
@@ -27,6 +28,9 @@ const char *config_get(const char *section, const char *key, const char *fallbac
 	}
 	if (strcmp(section, "bluetooth") == 0 && strcmp(key, "car_codec") == 0 && fake_car_codec) {
 		return fake_car_codec;
+	}
+	if (strcmp(section, "wireless") == 0 && strcmp(key, "bt_ldac_quality") == 0 && fake_ldac_quality) {
+		return fake_ldac_quality;
 	}
 	return fallback;
 }
@@ -276,6 +280,27 @@ static void test_alsa_template(void) {
 	assert(slurp(path, text, sizeof(text)));
 	assert(strstr(text, "pcm.bt_alsa_sink {") && strstr(text, "device XX:XX:XX:XX:XX:XX"));
 	assert(strstr(text, "ldac_eqmid \"LDAC_ABR\"") && strstr(text, "uat_eqmid \"UAT_600\""));
+
+	/* Rewriting for a sink and LDAC quality must update ldac_eqmid in lockstep,
+	 * and a quality-only rewrite (mac == NULL) must preserve the paired address. */
+	fake_ldac_quality = "high";
+	rewrite_alsa_conf_at(path, "B8:20:8E:EA:E4:50");
+	assert(slurp(path, text, sizeof(text)));
+	assert(strstr(text, "pcm.bluealsa:DEV=B8:20:8E:EA:E4:50 {"));
+	assert(strstr(text, "device B8:20:8E:EA:E4:50"));
+	assert(strstr(text, "ldac_eqmid \"LDAC_HQ\""));
+
+	fake_ldac_quality = "standard";
+	rewrite_alsa_conf_at(path, NULL);
+	assert(slurp(path, text, sizeof(text)));
+	assert(strstr(text, "pcm.bluealsa:DEV=B8:20:8E:EA:E4:50 {"));
+	assert(strstr(text, "ldac_eqmid \"LDAC_SQ\""));
+
+	fake_ldac_quality = "abr";
+	rewrite_alsa_conf_at(path, NULL);
+	assert(slurp(path, text, sizeof(text)));
+	assert(strstr(text, "ldac_eqmid \"LDAC_ABR\""));
+	fake_ldac_quality = NULL;
 
 	/* A legacy or user-edited template is never replaced. */
 	FILE *f = fopen(path, "w");
@@ -1710,6 +1735,34 @@ static void test_spawn_daemon_releases_card_descriptors(void) {
 	rmdir(root);
 }
 
+static void test_do_set_codec_skips_when_already_selected(void) {
+	pthread_mutex_lock(&lock);
+	g_paired_count = 1;
+	memset(&g_paired[0], 0, sizeof(g_paired[0]));
+	snprintf(g_paired[0].mac, sizeof(g_paired[0].mac), "B8:20:8E:EA:E4:50");
+	g_paired[0].connected = true;
+	pthread_mutex_unlock(&lock);
+
+	fake_offers_aac = true;
+	select_codec_calls = 0;
+
+	do_set_codec("SBC");
+	assert(select_codec_calls == 0);
+	char op_text[64] = {0};
+	assert(bluetooth_take_op_result(op_text, sizeof(op_text)) == BT_OP_OK);
+
+	do_set_codec("AAC");
+	assert(select_codec_calls == 1);
+	assert(bluetooth_take_op_result(op_text, sizeof(op_text)) == BT_OP_FAILED);
+
+	fake_offers_aac = false;
+	select_codec_calls = 0;
+	pthread_mutex_lock(&lock);
+	g_paired_count = 0;
+	g_codec_selected[0] = '\0';
+	pthread_mutex_unlock(&lock);
+}
+
 int main(void) {
 	car_restart = fake_car_restart; // never the real one here, see the stubs at the top
 	test_rx_request_queue();
@@ -1730,6 +1783,7 @@ int main(void) {
 	test_scan_pairing_window();
 	test_usb_route_survives_a_radio_teardown();
 	test_spawn_daemon_releases_card_descriptors();
+	test_do_set_codec_skips_when_already_selected();
 	printf("PASS bluetooth (A2DP directions, RX profile/pairing, sink profile invitation, scan visibility, startup, ALSA template, radio switch, boot cleanup and daemon fd isolation)\n");
 	return 0;
 }

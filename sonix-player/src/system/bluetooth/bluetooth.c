@@ -1626,6 +1626,8 @@ static bool wait_bluealsa_or_exit(int timeout_ms) {
 	return false;
 }
 
+static void rewrite_alsa_conf(const char *mac);
+
 static bool ensure_bluealsa(void) {
 	// Before the daemon, not after: the help text comes from running the binary
 	// with -h, not from the bus, and the -c arguments below are built out of it.
@@ -1741,6 +1743,7 @@ static bool ensure_bluealsa(void) {
 		if (ldac[0]) {
 			fprintf(stderr, "bluetooth: LDAC %s\n", ldac);
 		}
+		rewrite_alsa_conf(NULL);
 
 		char codecs[BT_MAX_CODECS][BT_CODEC_MAX];
 		int codec_count = codecs_to_ask_for(codecs, BT_MAX_CODECS);
@@ -2015,12 +2018,23 @@ static bool ensure_alsa_conf_template(const char *path) {
 	return true;
 }
 
-static void rewrite_alsa_conf(const char *mac) {
+static const char *ldac_eqmid_for_quality(const char *quality) {
+	if (quality && strcmp(quality, "high") == 0) {
+		return "LDAC_HQ";
+	}
+	if (quality && strcmp(quality, "standard") == 0) {
+		return "LDAC_SQ";
+	}
+	return "LDAC_ABR";
+}
+
+static void rewrite_alsa_conf_at(const char *path, const char *mac) {
 	char before[4096];
-	if (!ensure_alsa_conf_template(BT_ALSA_CONF) || !slurp(BT_ALSA_CONF, before, sizeof(before))) {
+	if (!ensure_alsa_conf_template(path) || !slurp(path, before, sizeof(before))) {
 		return;
 	}
 
+	const char *eqmid_val = ldac_eqmid_for_quality(bluetooth_ldac_quality());
 	char after[4096];
 	size_t used = 0;
 	char *save = NULL;
@@ -2029,14 +2043,22 @@ static void rewrite_alsa_conf(const char *mac) {
 		char rewritten[256];
 		const char *emit = line;
 
-		if (strncmp(line, "pcm.", 4) == 0) {
+		if (mac && mac[0] && strncmp(line, "pcm.", 4) == 0) {
 			snprintf(rewritten, sizeof(rewritten), "pcm.bluealsa:DEV=%s {", mac);
 			emit = rewritten;
-		} else {
+		} else if (mac && mac[0] && strstr(line, "device ")) {
 			const char *device = strstr(line, "device ");
-			if (device) {
-				int keep = (int)(device - line) + (int)strlen("device ");
-				snprintf(rewritten, sizeof(rewritten), "%.*s%s", keep, line, mac);
+			int keep = (int)(device - line) + (int)strlen("device ");
+			snprintf(rewritten, sizeof(rewritten), "%.*s%s", keep, line, mac);
+			emit = rewritten;
+		} else {
+			const char *eqmid = strstr(line, "ldac_eqmid");
+			if (eqmid && (eqmid[10] == ' ' || eqmid[10] == '\t')) {
+				int keep = (int)(eqmid - line) + 10;
+				while (line[keep] == ' ' || line[keep] == '\t') {
+					keep++;
+				}
+				snprintf(rewritten, sizeof(rewritten), "%.*s\"%s\"", keep, line, eqmid_val);
 				emit = rewritten;
 			}
 		}
@@ -2048,13 +2070,15 @@ static void rewrite_alsa_conf(const char *mac) {
 		used += (size_t)written;
 	}
 
-	FILE *f = fopen(BT_ALSA_CONF, "w");
+	FILE *f = fopen(path, "w");
 	if (!f) {
 		return;
 	}
 	fwrite(after, 1, used, f);
 	fclose(f);
 }
+
+static void rewrite_alsa_conf(const char *mac) { rewrite_alsa_conf_at(BT_ALSA_CONF, mac); }
 
 // The bluealsa PCM object is the truth for "is there anything to write to", and
 // it is also allowed to blink. A track change closes the PCM and opens it again;
@@ -3442,6 +3466,15 @@ static void do_set_codec(const char *codec) {
 		return;
 	}
 
+	do_read_codecs();
+	pthread_mutex_lock(&lock);
+	bool already = g_codec_selected[0] && strcasecmp(g_codec_selected, codec) == 0;
+	pthread_mutex_unlock(&lock);
+	if (already) {
+		set_op(BT_OP_OK, codec);
+		return;
+	}
+
 	bool done = btstack_select_codec(mac, codec);
 	// Renegotiating tears the stream down and builds it again; the PCM comes
 	// back a moment later and the codec with it.
@@ -4037,6 +4070,7 @@ static void restart_bluealsa_ex(const char *why, bool resume) {
 		for (int attempt = 0; attempt < 4; attempt++) {
 			sleep_ms(attempt == 0 ? 800 : 1500);
 			if (btstack_connect_a2dp(playing, CONNECT_TIMEOUT_MS)) {
+				wait_for_a2dp(playing, A2DP_CONFIRM_MS);
 				break;
 			}
 		}
@@ -4737,6 +4771,7 @@ static void *bluetooth_worker(void *arg) {
 				break;
 
 			case JOB_LDAC_QUALITY:
+				rewrite_alsa_conf(NULL);
 				if (process_running("bluealsa")) {
 					char why[48];
 					snprintf(why, sizeof(why), "LDAC %s", bluetooth_ldac_quality());
