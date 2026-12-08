@@ -502,6 +502,34 @@ bool adb_set_enabled(bool enabled) {
 	return true;
 }
 
+void adb_suspend_for_usb(void) {
+	pthread_mutex_lock(&apply_lock);
+	if (access(ADB_GADGET, F_OK) == 0) {
+		adb_gadget_stop();
+	} else if (adb_is_running()) {
+		run_script(adb_script(), "stop");
+		wait_until_adbd_gone(2000);
+	}
+	pthread_mutex_unlock(&apply_lock);
+}
+
+void adb_resume_after_usb(void) {
+	if (!adb_switched_on()) {
+		return;
+	}
+	pthread_mutex_lock(&apply_lock);
+	if (adb_switched_on() && !adb_is_running()) {
+		if (usb_gadget_yield_to_adb()) {
+			if (configfs_is_ours()) {
+				adb_gadget_start();
+			} else {
+				run_script(adb_script(), "start");
+			}
+		}
+	}
+	pthread_mutex_unlock(&apply_lock);
+}
+
 void adb_apply_saved_state(void) {
 	if (!config_get_bool("system", "adb", false)) {
 		return;

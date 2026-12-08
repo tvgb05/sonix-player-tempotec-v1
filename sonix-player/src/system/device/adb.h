@@ -30,4 +30,13 @@ bool adb_switched_on(void);
 // Applies the remembered choice. Call once at startup, after config_init().
 void adb_apply_saved_state(void);
 
+// Temporarily stops adbd and unbinds the ADB gadget so another USB mode
+// (Mass Storage or USB DAC) can own the single UDC without adbd's
+// usb_adb_open_thread reclaiming it via /sbin/usb_adb_enable.sh.
+// Does not modify the saved user preference.
+void adb_suspend_for_usb(void);
+
+// Restarts ADB if the user preference is enabled and adbd is not running.
+void adb_resume_after_usb(void);
+
 #endif /* ADB_H */

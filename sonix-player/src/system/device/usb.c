@@ -215,7 +215,7 @@ static atomic_bool dac_owns_usb;
 // disponibile" or "Collegato al PC" for something the user did not do and
 // cannot see. The popups are silenced for the duration of the transition.
 static atomic_bool suppress_popups;
-static void ensure_storage_gadget(void);
+static bool ensure_storage_gadget(void);
 static bool take_card_back(const char *why);
 
 bool usb_set_dac_mode(bool on) {
@@ -270,6 +270,12 @@ static bool mode_busy = false;
 static bool mode_worker_started = false;
 static unsigned mode_serial = 0;
 
+static void revert_mode_music_cb(void *unused) {
+	(void)unused;
+	config_set_int("system", "usb_mode", (int)USB_MODE_MUSIC);
+	config_save();
+}
+
 static void *mode_worker(void *arg) {
 	(void)arg;
 	thread_be_background("usb mode");
@@ -289,14 +295,26 @@ static void *mode_worker(void *arg) {
 			usbdac_stop();
 			usb_storage_restore_manual();
 			usb_set_dac_mode(false);
+			adb_resume_after_usb();
 			break;
 		case USB_MODE_DAC:
 			usb_storage_restore_manual();
-			usbdac_start();
+			if (!usbdac_start()) {
+				adb_resume_after_usb();
+			}
 			break;
 		case USB_MODE_STORAGE:
 			usbdac_stop();
-			usb_storage_export_manual();
+			if (!usb_storage_export_manual()) {
+				pthread_mutex_lock(&mode_lock);
+				if (!mode_request_pending && desired_mode == USB_MODE_STORAGE) {
+					cached_mode = USB_MODE_MUSIC;
+					desired_mode = USB_MODE_MUSIC;
+					gui_post(revert_mode_music_cb, NULL);
+				}
+				pthread_mutex_unlock(&mode_lock);
+				adb_resume_after_usb();
+			}
 			break;
 		}
 
@@ -475,9 +493,20 @@ static void typec_force_sink(void) {
 // makes the same distinction the same way, with its UAC gadget. Exporting is
 // then just writing the block device into lun.0/file (the medium clicks in);
 // un-exporting writes it empty again. The gadget itself never unbinds.
-static void ensure_storage_gadget(void) {
+static bool storage_gadget_bound(void) {
+	char *content = read_file_content(STORAGE_UDC_PATH);
+	if (!content) {
+		return false;
+	}
+	content[strcspn(content, "\r\n")] = '\0';
+	bool bound = content[0] != '\0';
+	free(content);
+	return bound;
+}
+
+static bool ensure_storage_gadget(void) {
 	if (dac_owns_usb || usbaudio_active()) {
-		return;
+		return false;
 	}
 
 	// The role first, every time: the gadget below is only worth binding to a
@@ -537,6 +566,7 @@ static void ensure_storage_gadget(void) {
 			 product, USB_MANUFACTURER, product, inquiry);
 	int rc = system(cmd);
 	(void)rc;
+	return storage_gadget_bound();
 }
 
 // Makes the host enumerate the gadget again, without rebuilding it: the same
@@ -1260,9 +1290,20 @@ bool usb_storage_export_manual(void) {
 		return false;
 	}
 
-	// Unbind ADB gadget if it holds the controller so android0 can bind cleanly.
-	unbind_adb_gadget();
-	ensure_storage_gadget();
+	// Stop adbd and unbind ADB gadget so adbd's usb_adb_open_thread cannot
+	// reclaim the single UDC via /sbin/usb_adb_enable.sh while android0 binds.
+	adb_suspend_for_usb();
+	if (!ensure_storage_gadget()) {
+		fprintf(stderr, "usb: storage gadget failed to bind UDC; restoring card\n");
+		export_mode = EXPORT_NONE;
+		storage_saw_vbus = false;
+		(void)resume_card(false);
+		storage_usb_end();
+		gadget_unbind();
+		if (!suppress_popups) gui_post(popup_export_failed_cb, NULL);
+		pthread_mutex_unlock(&storage_lock);
+		return false;
+	}
 
 	export_mode = EXPORT_OWN_GADGET;
 	bool inserted = write_lun(sd_device);
@@ -1447,8 +1488,8 @@ static void *usb_thread(void *arg) {
 					parked = true;
 					fprintf(stderr, "usb: no cable and the screen is dark; gadget unbound\n");
 				} else if (parked && power_screen_is_on()) {
-					// Unless ADB has been switched on meanwhile: its gadget wins.
-					if (!adb_switched_on() && !gadget_rebind()) {
+					// Unless ADB has been switched on meanwhile (and storage is not active): its gadget wins.
+					if ((!adb_switched_on() || storage_active) && !gadget_rebind()) {
 						ensure_storage_gadget();
 					}
 					parked = false;
@@ -1472,7 +1513,7 @@ static void *usb_thread(void *arg) {
 			pthread_mutex_lock(&storage_lock);
 			if (!usb_external_host_reserved() && !dac_owns_usb && !usbaudio_handover_pending() && storage_active) {
 				typec_force_sink();
-				if (!adb_switched_on() && !gadget_rebind()) {
+				if ((!adb_switched_on() || storage_active) && !gadget_rebind()) {
 					ensure_storage_gadget();
 				}
 				parked = false;

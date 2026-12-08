@@ -6,6 +6,9 @@
 #define _GNU_SOURCE 1
 #include "../src/system/audio/usbdac.c"
 
+void adb_suspend_for_usb(void) {}
+void adb_resume_after_usb(void) {}
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

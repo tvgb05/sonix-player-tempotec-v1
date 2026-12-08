@@ -38,6 +38,8 @@ static int fake_system(const char *command) { (void)command; return 0; }
 
 bool adb_switched_on(void) { return adb_wanted; }
 bool adb_is_running(void) { return adb_running; }
+void adb_suspend_for_usb(void) { adb_running = false; }
+void adb_resume_after_usb(void) { if (adb_wanted) adb_running = true; }
 bool usbaudio_handover_pending(void) { return handover; }
 bool storage_usb_begin(void) { begin_calls++; return true; }
 void storage_usb_end(void) { end_calls++; }

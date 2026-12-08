@@ -7,6 +7,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/device/adb.h"
 #include "src/system/device/power.h"
 #include "src/system/device/system.h"
 #include "src/system/device/usb.h"
@@ -368,9 +369,9 @@ static bool gadget_build(void) {
 	}
 
 	// Off the controller first: one controller takes one gadget, and a bound
-	// configuration cannot be changed. Neither write is required to succeed --
-	// the gadget may not exist, or may already be idle.
-	write_file("/sys/kernel/config/usb_gadget/adb_demo/UDC", "\n");
+	// configuration cannot be changed. Stop adbd so usb_adb_open_thread does
+	// not reclaim the UDC via /sbin/usb_adb_enable.sh.
+	adb_suspend_for_usb();
 	write_file(GADGET "/UDC", "\n");
 
 	if (!path_exists(GADGET)) {
@@ -818,6 +819,9 @@ static void *start_main(void *arg) {
 
 	if (!running || !gadget_build()) {
 		usb_set_dac_mode(false);
+		if (running) {
+			adb_resume_after_usb();
+		}
 		goto failed;
 	}
 

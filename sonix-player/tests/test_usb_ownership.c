@@ -33,6 +33,8 @@ static FILE *fake_fopen(const char *path, const char *mode) {
 
 bool adb_switched_on(void) { return fake_adb_wanted; }
 bool adb_is_running(void) { return fake_adb_running; }
+void adb_suspend_for_usb(void) { fake_adb_running = false; }
+void adb_resume_after_usb(void) { if (fake_adb_wanted) fake_adb_running = true; }
 bool usbaudio_handover_pending(void) { return fake_handover; }
 long config_get_int(const char *sec, const char *key, long def) { (void)sec; (void)key; return def; }
 void config_set_int(const char *sec, const char *key, long val) { (void)sec; (void)key; (void)val; }
