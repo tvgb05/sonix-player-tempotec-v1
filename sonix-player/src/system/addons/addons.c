@@ -27,6 +27,7 @@ static const addon_t ADDONS[] = {
 	{"subsonic", "subsonic", "addon_subsonic_note", "plugins_section_services"},
 	{"jellyfin", "jellyfin", "addon_jellyfin_note", "plugins_section_services"},
 	{"soundcloud", "soundcloud", "addon_soundcloud_note", "plugins_section_services"},
+	{"nctflow", "nctflow", "addon_nctflow_note", "plugins_section_services"},
 	// What talks to a pair of earbuds over the Bluetooth link: the AirPods'
 	// battery and noise control through Apple's own protocol. Off means the
 	// worker that speaks it is never started and its page is not built.
@@ -96,7 +97,7 @@ const addon_t *addons_find(const char *id) {
 // are different in kind -- they fetch from the network and write to the card
 // on their own -- so they wait to be asked for.
 static bool addon_is_opt_in(const char *id) {
-	return id && strcmp(id, "podcastcatcher") == 0;
+	return id && (strcmp(id, "podcastcatcher") == 0 || strcmp(id, "nctflow") == 0);
 }
 
 // Fresh install defaults: a lean set. Everything not named here starts off.

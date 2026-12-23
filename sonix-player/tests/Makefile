@@ -19,6 +19,7 @@ LDFLAGS += -Wl,--gc-sections
 CORE = $(ROOT)/src/system/streaming/subsonic.c \
        $(ROOT)/src/system/streaming/streambridge.c \
        $(ROOT)/src/system/streaming/subsonicstream.c \
+       $(ROOT)/src/system/streaming/nctteststream.c \
        $(ROOT)/src/system/image/png_scaled.c \
        $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
        $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/md5.c \
@@ -62,8 +63,19 @@ $(BUILD)/test_gbdb: test_gbdb.c $(ROOT)/src/system/gearboy/gbdb.c $(ROOT)/src/sy
 
 # Everything Subsonic: the bridge and its mock server, the download worker
 # against a real temporary card, and the pages drawn with LVGL.
-.PHONY: subsonic-all
+.PHONY: subsonic-all ncttest
 subsonic-all: test subsonicdl subsonic-ui
+
+ncttest: $(BUILD)/test_nctteststream
+	python3 run_ncttest_tests.py $(BUILD)/test_nctteststream $(NCT_MEDIA_DIR)
+
+$(BUILD)/test_nctteststream: test_nctteststream.c support.c $(CORE) $(ROOT)/src/system/addons/addons.c \
+                             $(filter-out %/wavpackdec.c %/opusdec.c,$(wildcard $(ROOT)/src/system/decode/*.c)) \
+                             $(ROOT)/src/system/decode/alac/alac.c $(ROOT)/src/system/decode/ape/apecore.c \
+                             $(ROOT)/src/system/library/cue.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 -DNCTTEST_STUB_EXTRA_CODECS=1 \
+		-o $@ $^ $(LDFLAGS) $(LDLIBS)
 
 # Pseudo-files (procfs/configfs) can have zero size or reject seeking.
 .PHONY: readfile

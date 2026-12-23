@@ -49,6 +49,12 @@ streambridge_t *subsonicstream_acquire(const char *path, int *duration, int *bit
 	return NULL;
 }
 void subsonicstream_release(streambridge_t *sb) { (void)sb; }
+bool nctteststream_owns(const char *path) { (void)path; return false; }
+bool nctteststream_metadata(const char *path, song_metadata_t *out) { (void)path; (void)out; return false; }
+streambridge_t *nctteststream_acquire(const char *path, int *duration, int *bitrate) {
+	(void)path; (void)duration; (void)bitrate; return NULL;
+}
+void nctteststream_release(streambridge_t *sb) { (void)sb; }
 
 struct opusdec {
 	int dummy;

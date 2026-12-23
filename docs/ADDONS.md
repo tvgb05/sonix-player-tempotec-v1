@@ -17,7 +17,7 @@ the section heading on the Plugins page.
 
 | Section | Module (id) | What switching it off removes |
 | --- | --- | --- |
-| Streaming services | `tidal`, `qobuz`, `podcasts`, `podcastcatcher`, `radio`, `soundcloud`, `subsonic`, `jellyfin` | The service's pages and its Streaming tile or list row. (`tidal` and `qobuz` also require API keys, which can be extracted on-device via **Set up from stock firmware**; see [qobuz-stock-firmware.md](qobuz-stock-firmware.md). See [soundcloud.md](soundcloud.md) for SoundCloud setup and [jellyfin.md](jellyfin.md) for Jellyfin setup.) |
+| Streaming services | `tidal`, `qobuz`, `podcasts`, `podcastcatcher`, `radio`, `soundcloud`, `subsonic`, `jellyfin`, `nctflow` | The service's pages and its Streaming tile or list row. (`tidal` and `qobuz` also require API keys, which can be extracted on-device via **Set up from stock firmware**; see [qobuz-stock-firmware.md](qobuz-stock-firmware.md). See [soundcloud.md](soundcloud.md) for SoundCloud setup and [jellyfin.md](jellyfin.md) for Jellyfin setup. `nctflow` is an opt-in controlled Test Playback prototype; see [nct-test-urls.example.ini](nct-test-urls.example.ini).) |
 | Earbuds | `airpods` | The AirPods worker and its page. |
 | Library | `ebook` | The Books shelf and the EPUB reader (home Books tile). |
 | Player | `coverflow` | The album carousel and its larger cover cache. |
@@ -34,9 +34,10 @@ not listed.
 
 ## The podcast catcher (opt-in)
 
-`podcastcatcher` is the one module that is never switched on by an update,
-even for a device that is seeded as an existing install. It fetches from the
-network and writes to the card on its own, so it waits to be asked for.
+`podcastcatcher` and `nctflow` are opt-in modules that are never switched on by
+an update, even for a device that is seeded as an existing install. `podcastcatcher`
+fetches from the network and writes to the card on its own, and `nctflow` is an
+experimental local Test Playback prototype, so both wait to be asked for.
 
 It reads `feeds.txt` on the card -- one feed address a line, `#` for comments --
 whenever Wi-Fi joins a network, and once at start-up if the radio is already
