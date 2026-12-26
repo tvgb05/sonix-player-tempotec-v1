@@ -23,7 +23,7 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t session_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static nctflow_account_status_t acct = {.state = NCTFLOW_ACCT_UNAVAILABLE};
+static nctflow_account_status_t account_state = {.state = NCTFLOW_ACCT_UNAVAILABLE};
 static char session_token[NCTFLOW_TOKEN_MAX];
 static char session_path[640];
 static char card_root[512];
@@ -554,8 +554,8 @@ bool nctflow_online_busy(void) {
 
 bool nctflow_online_has_entitlement(void) {
 	pthread_mutex_lock(&lock);
-	bool ok = acct.has_session &&
-			  (acct.state == NCTFLOW_ACCT_VIP_FOUNDER || acct.state == NCTFLOW_ACCT_VIP_FLOW);
+	bool ok = account_state.has_session &&
+			  (account_state.state == NCTFLOW_ACCT_VIP_FOUNDER || account_state.state == NCTFLOW_ACCT_VIP_FLOW);
 	pthread_mutex_unlock(&lock);
 	return ok;
 }
@@ -565,7 +565,7 @@ void nctflow_online_status(nctflow_account_status_t *out) {
 		return;
 	}
 	pthread_mutex_lock(&lock);
-	*out = acct;
+	*out = account_state;
 	if (login_inflight) {
 		out->state = NCTFLOW_ACCT_BUSY;
 	}
@@ -624,25 +624,25 @@ void nctflow_online_init(void) {
 
 	pthread_mutex_lock(&lock);
 	nctflow_secure_zero(session_token, sizeof(session_token));
-	memset(&acct, 0, sizeof(acct));
-	acct.auth_generation++;
-	if (!acct.auth_generation) {
-		acct.auth_generation = 1;
+	memset(&account_state, 0, sizeof(account_state));
+	account_state.auth_generation++;
+	if (!account_state.auth_generation) {
+		account_state.auth_generation = 1;
 	}
 	if (have) {
 		snprintf(session_token, sizeof(session_token), "%s", loaded_tok);
-		snprintf(acct.display_name, sizeof(acct.display_name), "%s", loaded_name);
-		acct.has_session = true;
-		acct.session_expires_at = loaded_exp;
-		acct.store_mode = NCTFLOW_STORE_INTERNAL_0600;
+		snprintf(account_state.display_name, sizeof(account_state.display_name), "%s", loaded_name);
+		account_state.has_session = true;
+		account_state.session_expires_at = loaded_exp;
+		account_state.store_mode = NCTFLOW_STORE_INTERNAL_0600;
 		// Loaded sessions MUST be re-verified with the server before granting access.
-		acct.state = configured ? NCTFLOW_ACCT_SESSION_UNVERIFIED : NCTFLOW_ACCT_UNAVAILABLE;
-		snprintf(acct.error_key, sizeof(acct.error_key), "%s",
+		account_state.state = configured ? NCTFLOW_ACCT_SESSION_UNVERIFIED : NCTFLOW_ACCT_UNAVAILABLE;
+		snprintf(account_state.error_key, sizeof(account_state.error_key), "%s",
 				 configured ? "nctflow_state_unverified" : "nctflow_service_unavailable");
 	} else {
-		acct.store_mode = (ram_only || !path_copy[0]) ? NCTFLOW_STORE_RAM_ONLY : NCTFLOW_STORE_NONE;
-		acct.state = configured ? NCTFLOW_ACCT_SIGNED_OUT : NCTFLOW_ACCT_UNAVAILABLE;
-		snprintf(acct.error_key, sizeof(acct.error_key), "%s",
+		account_state.store_mode = (ram_only || !path_copy[0]) ? NCTFLOW_STORE_RAM_ONLY : NCTFLOW_STORE_NONE;
+		account_state.state = configured ? NCTFLOW_ACCT_SIGNED_OUT : NCTFLOW_ACCT_UNAVAILABLE;
+		snprintf(account_state.error_key, sizeof(account_state.error_key), "%s",
 				 configured ? "" : "nctflow_service_unavailable");
 	}
 	pthread_mutex_unlock(&lock);
@@ -698,19 +698,19 @@ static bool do_api_json(const char *url, const char *method, const char *body, c
 
 static void clear_session_locked(nctflow_acct_state_t next_state, const char *err_key, char *path_out, size_t path_size) {
 	nctflow_secure_zero(session_token, sizeof(session_token));
-	acct.auth_generation++;
-	if (!acct.auth_generation) {
-		acct.auth_generation = 1;
+	account_state.auth_generation++;
+	if (!account_state.auth_generation) {
+		account_state.auth_generation = 1;
 	}
-	acct.has_session = false;
-	acct.founder_verified = false;
-	acct.founder_no = 0;
-	acct.flow_vip_verified = false;
-	acct.session_expires_at = 0;
-	acct.entitlement_checked_at = 0;
-	acct.display_name[0] = '\0';
-	acct.state = next_state;
-	snprintf(acct.error_key, sizeof(acct.error_key), "%s", err_key ? err_key : "");
+	account_state.has_session = false;
+	account_state.founder_verified = false;
+	account_state.founder_no = 0;
+	account_state.flow_vip_verified = false;
+	account_state.session_expires_at = 0;
+	account_state.entitlement_checked_at = 0;
+	account_state.display_name[0] = '\0';
+	account_state.state = next_state;
+	snprintf(account_state.error_key, sizeof(account_state.error_key), "%s", err_key ? err_key : "");
 	if (path_out && path_size) {
 		snprintf(path_out, path_size, "%s", session_path);
 	}
@@ -784,13 +784,13 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 	if (!ok || status >= 500 || status == 0) {
 		free(resp);
 		pthread_mutex_lock(&lock);
-		if (acct.auth_generation == expected_gen && acct.has_session) {
+		if (account_state.auth_generation == expected_gen && account_state.has_session) {
 			// NEVER log out on a single network error or 5xx.
-			if (acct.state == NCTFLOW_ACCT_SESSION_UNVERIFIED) {
-				snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_err_network");
+			if (account_state.state == NCTFLOW_ACCT_SESSION_UNVERIFIED) {
+				snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_err_network");
 			} else {
-				acct.state = NCTFLOW_ACCT_TRANSIENT_ERROR;
-				snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_err_network");
+				account_state.state = NCTFLOW_ACCT_TRANSIENT_ERROR;
+				snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_err_network");
 			}
 		}
 		pthread_mutex_unlock(&lock);
@@ -807,7 +807,7 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 		if (revoked) {
 			char spath[sizeof(session_path)] = "";
 			pthread_mutex_lock(&lock);
-			if (acct.auth_generation == expected_gen) {
+			if (account_state.auth_generation == expected_gen) {
 				clear_session_locked(NCTFLOW_ACCT_SESSION_REVOKED, "nctflow_err_session_revoked", spath, sizeof(spath));
 			}
 			pthread_mutex_unlock(&lock);
@@ -848,7 +848,7 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 	if (logged_out_elsewhere) {
 		char spath[sizeof(session_path)] = "";
 		pthread_mutex_lock(&lock);
-		if (acct.auth_generation == expected_gen) {
+		if (account_state.auth_generation == expected_gen) {
 			clear_session_locked(NCTFLOW_ACCT_SESSION_REVOKED, "nctflow_err_session_revoked", spath, sizeof(spath));
 		}
 		pthread_mutex_unlock(&lock);
@@ -884,7 +884,7 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 			free(resp);
 			char spath[sizeof(session_path)] = "";
 			pthread_mutex_lock(&lock);
-			if (acct.auth_generation == expected_gen) {
+			if (account_state.auth_generation == expected_gen) {
 				clear_session_locked(NCTFLOW_ACCT_SESSION_REVOKED, "nctflow_err_session_revoked", spath, sizeof(spath));
 			}
 			pthread_mutex_unlock(&lock);
@@ -922,7 +922,7 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 			free(resp);
 			char spath[sizeof(session_path)] = "";
 			pthread_mutex_lock(&lock);
-			if (acct.auth_generation == expected_gen) {
+			if (account_state.auth_generation == expected_gen) {
 				clear_session_locked(NCTFLOW_ACCT_SESSION_REVOKED, "nctflow_err_session_revoked", spath, sizeof(spath));
 			}
 			pthread_mutex_unlock(&lock);
@@ -944,31 +944,31 @@ static bool verify_session_internal(unsigned expected_gen, const char *api_base,
 
 	int64_t now_ts = (int64_t)time(NULL);
 	pthread_mutex_lock(&lock);
-	if (acct.auth_generation != expected_gen) {
+	if (account_state.auth_generation != expected_gen) {
 		// Stale response after logout/account switch: discard silently.
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, "nctflow_login_required");
 		return false;
 	}
 	if (display_name[0]) {
-		snprintf(acct.display_name, sizeof(acct.display_name), "%s", display_name);
+		snprintf(account_state.display_name, sizeof(account_state.display_name), "%s", display_name);
 	}
 	if (session_exp > 0) {
-		acct.session_expires_at = session_exp;
+		account_state.session_expires_at = session_exp;
 	}
-	acct.founder_verified = founder_verified;
-	acct.founder_no = founder_no;
-	acct.flow_vip_verified = flow_vip;
-	acct.entitlement_checked_at = now_ts;
+	account_state.founder_verified = founder_verified;
+	account_state.founder_no = founder_no;
+	account_state.flow_vip_verified = flow_vip;
+	account_state.entitlement_checked_at = now_ts;
 	if (founder_verified) {
-		acct.state = NCTFLOW_ACCT_VIP_FOUNDER;
-		acct.error_key[0] = '\0';
+		account_state.state = NCTFLOW_ACCT_VIP_FOUNDER;
+		account_state.error_key[0] = '\0';
 	} else if (flow_vip) {
-		acct.state = NCTFLOW_ACCT_VIP_FLOW;
-		acct.error_key[0] = '\0';
+		account_state.state = NCTFLOW_ACCT_VIP_FLOW;
+		account_state.error_key[0] = '\0';
 	} else {
-		acct.state = NCTFLOW_ACCT_NO_ENTITLEMENT;
-		snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_no_entitlement");
+		account_state.state = NCTFLOW_ACCT_NO_ENTITLEMENT;
+		snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_no_entitlement");
 	}
 	pthread_mutex_unlock(&lock);
 
@@ -997,8 +997,8 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 
 	pthread_mutex_lock(&lock);
 	if (!has_api_base_locked()) {
-		acct.state = NCTFLOW_ACCT_UNAVAILABLE;
-		snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_service_unavailable");
+		account_state.state = NCTFLOW_ACCT_UNAVAILABLE;
+		snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_service_unavailable");
 		pthread_mutex_unlock(&lock);
 		nctflow_secure_zero(password_buf, password_buf_size);
 		set_err(error_out, error_size, "nctflow_service_unavailable");
@@ -1033,7 +1033,7 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 	}
 	login_inflight = true;
 	inflight_count++;
-	unsigned gen_before = acct.auth_generation;
+	unsigned gen_before = account_state.auth_generation;
 	pthread_mutex_unlock(&lock);
 
 	size_t used = 0;
@@ -1072,9 +1072,9 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 		pthread_mutex_lock(&lock);
 		login_inflight = false;
 		inflight_count--;
-		if (acct.auth_generation == gen_before) {
-			acct.state = next_state;
-			snprintf(acct.error_key, sizeof(acct.error_key), "%s", err_key);
+		if (account_state.auth_generation == gen_before) {
+			account_state.state = next_state;
+			snprintf(account_state.error_key, sizeof(account_state.error_key), "%s", err_key);
 		}
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, err_key);
@@ -1111,9 +1111,9 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 		pthread_mutex_lock(&lock);
 		login_inflight = false;
 		inflight_count--;
-		if (acct.auth_generation == gen_before) {
-			acct.state = next_state;
-			snprintf(acct.error_key, sizeof(acct.error_key), "%s", err_key);
+		if (account_state.auth_generation == gen_before) {
+			account_state.state = next_state;
+			snprintf(account_state.error_key, sizeof(account_state.error_key), "%s", err_key);
 		}
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, err_key);
@@ -1131,7 +1131,7 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 
 	unsigned new_gen = 0;
 	pthread_mutex_lock(&lock);
-	if (acct.auth_generation != gen_before) {
+	if (account_state.auth_generation != gen_before) {
 		// Logged out or switched while login POST was in flight: drop session immediately.
 		login_inflight = false;
 		inflight_count--;
@@ -1147,21 +1147,21 @@ bool nctflow_online_login(const char *raw_phone, char *password_buf, size_t pass
 	}
 	nctflow_secure_zero(session_token, sizeof(session_token));
 	snprintf(session_token, sizeof(session_token), "%s", token_copy);
-	acct.auth_generation++;
-	if (!acct.auth_generation) {
-		acct.auth_generation = 1;
+	account_state.auth_generation++;
+	if (!account_state.auth_generation) {
+		account_state.auth_generation = 1;
 	}
-	new_gen = acct.auth_generation;
-	acct.has_session = true;
-	acct.founder_verified = false;
-	acct.founder_no = 0;
-	acct.flow_vip_verified = false;
-	acct.session_expires_at = session_exp;
-	acct.entitlement_checked_at = 0;
-	acct.store_mode = saved ? NCTFLOW_STORE_INTERNAL_0600 : NCTFLOW_STORE_RAM_ONLY;
-	acct.state = NCTFLOW_ACCT_SESSION_UNVERIFIED;
-	snprintf(acct.display_name, sizeof(acct.display_name), "%s", display_name);
-	snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_state_unverified");
+	new_gen = account_state.auth_generation;
+	account_state.has_session = true;
+	account_state.founder_verified = false;
+	account_state.founder_no = 0;
+	account_state.flow_vip_verified = false;
+	account_state.session_expires_at = session_exp;
+	account_state.entitlement_checked_at = 0;
+	account_state.store_mode = saved ? NCTFLOW_STORE_INTERNAL_0600 : NCTFLOW_STORE_RAM_ONLY;
+	account_state.state = NCTFLOW_ACCT_SESSION_UNVERIFIED;
+	snprintf(account_state.display_name, sizeof(account_state.display_name), "%s", display_name);
+	snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_state_unverified");
 	pthread_mutex_unlock(&lock);
 
 	// Immediately verify profile + founder + Flow grant against server.
@@ -1184,13 +1184,13 @@ bool nctflow_online_verify_session(char *error_out, size_t error_size) {
 
 	pthread_mutex_lock(&lock);
 	if (!has_api_base_locked()) {
-		acct.state = NCTFLOW_ACCT_UNAVAILABLE;
-		snprintf(acct.error_key, sizeof(acct.error_key), "nctflow_service_unavailable");
+		account_state.state = NCTFLOW_ACCT_UNAVAILABLE;
+		snprintf(account_state.error_key, sizeof(account_state.error_key), "nctflow_service_unavailable");
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, "nctflow_service_unavailable");
 		return false;
 	}
-	if (!acct.has_session || !session_token[0]) {
+	if (!account_state.has_session || !session_token[0]) {
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, "nctflow_login_required");
 		return false;
@@ -1198,7 +1198,7 @@ bool nctflow_online_verify_session(char *error_out, size_t error_size) {
 	snprintf(api_base, sizeof(api_base), "%s", cfg_api_base);
 	snprintf(token_copy, sizeof(token_copy), "%s", session_token);
 	allow_http = cfg_allow_http_loopback;
-	gen = acct.auth_generation;
+	gen = account_state.auth_generation;
 	inflight_count++;
 	pthread_mutex_unlock(&lock);
 
@@ -1221,7 +1221,7 @@ void nctflow_online_logout(bool notify_server) {
 
 	pthread_mutex_lock(&lock);
 	bool configured = has_api_base_locked();
-	if (notify_server && configured && acct.has_session && session_token[0]) {
+	if (notify_server && configured && account_state.has_session && session_token[0]) {
 		snprintf(api_base, sizeof(api_base), "%s", cfg_api_base);
 		snprintf(token_copy, sizeof(token_copy), "%s", session_token);
 		allow_http = cfg_allow_http_loopback;
@@ -1230,7 +1230,7 @@ void nctflow_online_logout(bool notify_server) {
 	clear_session_locked(configured ? NCTFLOW_ACCT_SIGNED_OUT : NCTFLOW_ACCT_UNAVAILABLE,
 						 configured ? "" : "nctflow_service_unavailable",
 						 spath, sizeof(spath));
-	acct.store_mode = (test_cfg_active && cfg_force_ram_only) ? NCTFLOW_STORE_RAM_ONLY : NCTFLOW_STORE_NONE;
+	account_state.store_mode = (test_cfg_active && cfg_force_ram_only) ? NCTFLOW_STORE_RAM_ONLY : NCTFLOW_STORE_NONE;
 	pthread_mutex_unlock(&lock);
 
 	if (spath[0]) {
@@ -1312,14 +1312,14 @@ bool nctflow_online_resolve_track(const char *track_key, nctflow_quality_t quali
 		set_err(error_out, error_size, "nctflow_service_unavailable");
 		return false;
 	}
-	if (!acct.has_session || !session_token[0]) {
+	if (!account_state.has_session || !session_token[0]) {
 		pthread_mutex_unlock(&lock);
 		set_err(error_out, error_size, "nctflow_login_required");
 		return false;
 	}
-	if (acct.state != NCTFLOW_ACCT_VIP_FOUNDER && acct.state != NCTFLOW_ACCT_VIP_FLOW) {
+	if (account_state.state != NCTFLOW_ACCT_VIP_FOUNDER && account_state.state != NCTFLOW_ACCT_VIP_FLOW) {
 		pthread_mutex_unlock(&lock);
-		set_err(error_out, error_size, acct.state == NCTFLOW_ACCT_SESSION_UNVERIFIED
+		set_err(error_out, error_size, account_state.state == NCTFLOW_ACCT_SESSION_UNVERIFIED
 										   ? "nctflow_state_unverified"
 										   : "nctflow_no_entitlement");
 		return false;
@@ -1328,7 +1328,7 @@ bool nctflow_online_resolve_track(const char *track_key, nctflow_quality_t quali
 	snprintf(allowed_host, sizeof(allowed_host), "%s", cfg_allowed_cdn_host);
 	snprintf(token_copy, sizeof(token_copy), "%s", session_token);
 	allow_http = cfg_allow_http_loopback;
-	gen = acct.auth_generation;
+	gen = account_state.auth_generation;
 	inflight_count++;
 	pthread_mutex_unlock(&lock);
 
@@ -1352,7 +1352,7 @@ bool nctflow_online_resolve_track(const char *track_key, nctflow_quality_t quali
 
 	pthread_mutex_lock(&lock);
 	inflight_count--;
-	bool still_current = (acct.auth_generation == gen && acct.has_session);
+	bool still_current = (account_state.auth_generation == gen && account_state.has_session);
 	pthread_mutex_unlock(&lock);
 
 	if (!still_current) {
@@ -1373,7 +1373,7 @@ bool nctflow_online_resolve_track(const char *track_key, nctflow_quality_t quali
 		nctflow_secure_zero(token_copy, sizeof(token_copy));
 		char spath[sizeof(session_path)] = "";
 		pthread_mutex_lock(&lock);
-		if (acct.auth_generation == gen) {
+		if (account_state.auth_generation == gen) {
 			clear_session_locked(NCTFLOW_ACCT_SESSION_REVOKED, "nctflow_err_session_revoked", spath, sizeof(spath));
 		}
 		pthread_mutex_unlock(&lock);
@@ -1656,8 +1656,8 @@ void nctflow_online_set_test_config(const nctflow_test_config_t *cfg) {
 void nctflow_online_reset_for_test(void) {
 	pthread_mutex_lock(&lock);
 	nctflow_secure_zero(session_token, sizeof(session_token));
-	memset(&acct, 0, sizeof(acct));
-	acct.state = NCTFLOW_ACCT_UNAVAILABLE;
+	memset(&account_state, 0, sizeof(account_state));
+	account_state.state = NCTFLOW_ACCT_UNAVAILABLE;
 	session_path[0] = '\0';
 	card_root[0] = '\0';
 	inflight_count = 0;
