@@ -15,6 +15,7 @@
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
 #include "src/system/playback/device_state.h"
+#include "src/system/playback/playlist.h"
 #include "src/system/streaming/nctflow_online.h"
 #include "src/system/streaming/nctteststream.h"
 #include "src/system/streaming/streamturn.h"
@@ -43,6 +44,10 @@ static lv_obj_t *rows[NCTTEST_TRACK_COUNT];
 
 static lv_obj_t *phone_value;
 static lv_obj_t *password_value;
+static lv_obj_t *phone_row;
+static lv_obj_t *password_row;
+static lv_obj_t *signin_row;
+static lv_obj_t *verify_row;
 static lv_obj_t *account_note;
 
 static lv_timer_t *poll_timer;
@@ -183,13 +188,28 @@ static void track_row_cb(lv_event_t *e);
 static void refresh_account_ui(void) {
 	nctflow_account_status_t st;
 	nctflow_online_status(&st);
+	bool configured = nctflow_online_configured();
 	const char *state_text = tr(nctflow_acct_state_key(st.state));
+	const char *short_text = tr(nctflow_acct_short_key(st.state));
 	if (acct_value) {
 		if (st.display_name[0] && (st.state == NCTFLOW_ACCT_VIP_FOUNDER || st.state == NCTFLOW_ACCT_VIP_FLOW)) {
 			lv_label_set_text(acct_value, st.display_name);
 		} else {
-			lv_label_set_text(acct_value, state_text);
+			lv_label_set_text(acct_value, short_text);
 		}
+	}
+	lv_opa_t auth_opa = configured ? LV_OPA_COVER : LV_OPA_50;
+	if (phone_row) {
+		lv_obj_set_style_opa(phone_row, auth_opa, 0);
+	}
+	if (password_row) {
+		lv_obj_set_style_opa(password_row, auth_opa, 0);
+	}
+	if (signin_row) {
+		lv_obj_set_style_opa(signin_row, auth_opa, 0);
+	}
+	if (verify_row) {
+		lv_obj_set_style_opa(verify_row, auth_opa, 0);
 	}
 	if (phone_value) {
 		lv_label_set_text(phone_value, draft_phone[0] ? draft_phone : tr("nctflow_not_set"));
@@ -305,6 +325,10 @@ static void edit_cb(lv_event_t *e) {
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
+	if (!nctflow_online_configured()) {
+		toast_error("nctflow_service_unavailable");
+		return;
+	}
 	editing = (int)(intptr_t)lv_event_get_user_data(e);
 	bool is_pw = (editing == 1);
 	lv_label_set_text(edit_title, tr(is_pw ? "password" : "nctflow_phone"));
@@ -362,6 +386,12 @@ static void signin_cb(lv_event_t *e) {
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
+	if (!nctflow_online_configured()) {
+		clear_draft_password();
+		refresh_account_ui();
+		toast_error("nctflow_service_unavailable");
+		return;
+	}
 	job_t job;
 	memset(&job, 0, sizeof(job));
 	job.kind = JOB_LOGIN;
@@ -376,6 +406,10 @@ static void signin_cb(lv_event_t *e) {
 static void verify_cb(lv_event_t *e) {
 	(void)e;
 	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	if (!nctflow_online_configured()) {
+		toast_error("nctflow_service_unavailable");
 		return;
 	}
 	job_t job;
@@ -471,6 +505,57 @@ static lv_obj_t *add_note_label(lv_obj_t *parent, const char *text) {
 	return note;
 }
 
+static void resume_online_async(void *user) {
+	char *finalized = user;
+	if (!finalized) {
+		return;
+	}
+	if (nctteststream_ready_current(finalized)) {
+		unsigned fgen = 0;
+		int fidx = -1;
+		char fext[16] = "";
+		char cur[512] = "";
+		if (sscanf(finalized, "ncttest://%u/%d.%15s", &fgen, &fidx, fext) == 3 &&
+			playlist_current_path(cur, sizeof(cur)) && nctteststream_owns(cur)) {
+			unsigned cgen = 0;
+			int cidx = -1;
+			char cext[16] = "";
+			if (sscanf(cur, "ncttest://%u/%d.%15s", &cgen, &cidx, cext) == 3 &&
+				cgen == fgen && cidx == fidx) {
+				int qidx = playlist_current_index();
+				if (qidx >= 0) {
+					device_state_play_queue_index(qidx);
+					player_refresh_now_playing();
+				}
+			}
+		}
+	}
+	free(finalized);
+}
+
+static void online_ready_cb(const char *finalized_path, void *user) {
+	(void)user;
+	if (!finalized_path || !finalized_path[0]) {
+		return;
+	}
+	char *copy = strdup(finalized_path);
+	if (!copy) {
+		return;
+	}
+	if (!gui_post(resume_online_async, copy)) {
+		free(copy);
+	}
+}
+
+static void constrain_row_value(lv_obj_t *label) {
+	if (!label) {
+		return;
+	}
+	lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_max_width(label, lv_pct(48), 0);
+	lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_RIGHT, 0);
+}
+
 static void build_account_screens(gui_config_t *cfg) {
 	account_screen = lv_obj_create(NULL);
 	lv_obj_add_style(account_screen, &theme_style_screen, 0);
@@ -478,12 +563,14 @@ static void build_account_screens(gui_config_t *cfg) {
 	switcher_attach_back_gesture(account_screen);
 
 	lv_obj_t *ac = settingsrow_page(account_screen, cfg, "nctflow_account");
-	settingsrow_add(ac, "nctflow_phone", &phone_value, edit_cb, (void *)(intptr_t)0);
-	settingsrow_add(ac, "password", &password_value, edit_cb, (void *)(intptr_t)1);
-	lv_obj_t *row = settingsrow_action(ac, "nctflow_sign_in", signin_cb, NULL);
-	settingsrow_add_icon(row, &icon_check, THEME_SEMANTIC_GREEN);
-	settingsrow_action(ac, "nctflow_verify_session", verify_cb, NULL);
-	row = settingsrow_action(ac, "nctflow_sign_out", signout_cb, NULL);
+	phone_row = settingsrow_add(ac, "nctflow_phone", &phone_value, edit_cb, (void *)(intptr_t)0);
+	constrain_row_value(phone_value);
+	password_row = settingsrow_add(ac, "password", &password_value, edit_cb, (void *)(intptr_t)1);
+	constrain_row_value(password_value);
+	signin_row = settingsrow_action(ac, "nctflow_sign_in", signin_cb, NULL);
+	settingsrow_add_icon(signin_row, &icon_check, THEME_SEMANTIC_GREEN);
+	verify_row = settingsrow_action(ac, "nctflow_verify_session", verify_cb, NULL);
+	lv_obj_t *row = settingsrow_action(ac, "nctflow_sign_out", signout_cb, NULL);
 	settingsrow_add_icon(row, &icon_log_out, THEME_SEMANTIC_RED);
 	account_note = add_note_label(ac, "");
 	player_sheet_attach_drag(ac, true);
@@ -509,6 +596,7 @@ static void build_account_screens(gui_config_t *cfg) {
 void nctflowpage_init(gui_config_t *cfg) {
 	config = cfg;
 	nctteststream_set_card_root(storage_sd_root());
+	nctteststream_set_ready_cb(online_ready_cb, NULL);
 	nctflow_online_init();
 	device_state_add_prepare_cb(nctteststream_prepare);
 	streamturn_register_abandon(nctteststream_cancel);
@@ -519,6 +607,7 @@ void nctflowpage_init(gui_config_t *cfg) {
 
 	list = settingsrow_page(nctflow_screen, cfg, "nctflow");
 	settingsrow_add(list, "nctflow_account", &acct_value, open_account_cb, NULL);
+	constrain_row_value(acct_value);
 
 	lv_obj_t *mp;
 	settingsrow_pills(list, "nctflow_mode", &mp);

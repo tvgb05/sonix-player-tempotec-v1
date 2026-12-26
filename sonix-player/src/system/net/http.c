@@ -358,7 +358,7 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open_observed(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size,
+static bool conn_open_observed(conn_t *c, const url_t *u, int timeout_secs, bool force_strict, char *err, size_t err_size,
 							   http_socket_cb observe, void *user) {
 	c->observe = observe;
 	c->observer_user = user;
@@ -379,7 +379,7 @@ static bool conn_open_observed(conn_t *c, const url_t *u, int timeout_secs, char
 		return true;
 	}
 
-	c->tls = tls_client(c->fd, u->host, err, err_size);
+	c->tls = tls_client_ex(c->fd, u->host, force_strict, err, err_size);
 	if (!c->tls) {
 		fprintf(stderr, "http: TLS to %s failed: %s\n", u->host, (err && err[0]) ? err : "?");
 		if (err && err[0]) {
@@ -393,10 +393,6 @@ static bool conn_open_observed(conn_t *c, const url_t *u, int timeout_secs, char
 		return false;
 	}
 	return true;
-}
-
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
-	return conn_open_observed(c, u, timeout_secs, err, err_size, NULL, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -957,7 +953,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	}
 
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open_observed(&conn, u, timeout_secs, req->require_strict_tls, err, err_size, NULL, NULL)) {
 		return false;
 	}
 
@@ -1278,6 +1274,10 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			set_last_error(req->no_https_downgrade ? "subsonic_invalid_url" : tr("http_bad_address"), current);
 			return false;
 		}
+		if (req->no_cross_origin_redirect && !same_origin(&u, &next_u)) {
+			set_last_error("http_redirect_blocked");
+			return false;
+		}
 		if (hop_req.extra_headers && !same_origin(&u, &next_u)) {
 			if (!strip_sensitive_headers(hop_req.extra_headers, safe_headers, sizeof(safe_headers))) {
 				return false;
@@ -1308,7 +1308,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open_observed(&conn, &u, timeout_secs, err, sizeof(err),
+	if (!conn_open_observed(&conn, &u, timeout_secs, false, err, sizeof(err),
 							options ? options->socket_cb : NULL, options ? options->socket_user : NULL)) {
 		return false;
 	}

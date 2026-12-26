@@ -102,6 +102,11 @@ typedef struct tls_conn tls_conn_t;
 // player. The socket is left alone: the caller still owns and closes it.
 tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size);
 
+// Same as tls_client(), but when `force_strict` is true the connection always
+// enforces full CA chain + hostname + date verification even if global
+// [network] tls_verify is relaxed, and fails if no CA bundle is loaded.
+tls_conn_t *tls_client_ex(int fd, const char *hostname, bool force_strict, char *err, size_t err_size);
+
 // Same shapes as recv()/send(): >0 bytes moved, 0 for a clean end of stream,
 // -1 on error (a socket timeout included).
 int tls_read(tls_conn_t *c, void *buf, int len);

@@ -475,7 +475,7 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
 	}
 }
 
-tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+tls_conn_t *tls_client_ex(int fd, const char *hostname, bool force_strict, char *err, size_t err_size) {
 	if (err && err_size) {
 		err[0] = '\0';
 	}
@@ -493,8 +493,15 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	// change at any moment; taking the reference here is what makes it safe
 	// for that rebuild to free the one in the table.
 	pthread_mutex_lock(&load_lock);
-	SSL *ssl = shared_ctx ? api.SSL_new(shared_ctx) : NULL;
+	bool have_ca = ca_source[0] != '\0';
+	SSL *ssl = (shared_ctx && (!force_strict || have_ca)) ? api.SSL_new(shared_ctx) : NULL;
 	pthread_mutex_unlock(&load_lock);
+	if (force_strict && !have_ca) {
+		if (err) {
+			snprintf(err, err_size, "%s", tr("tls_unsupported"));
+		}
+		return NULL;
+	}
 	if (!ssl) {
 		if (err) {
 			snprintf(err, err_size, "%s", tr("tls_no_memory"));
@@ -519,9 +526,9 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	// The mode is read here, per connection, which is what lets the switch in
 	// the interface take effect on the next connection: in relaxed mode the
 	// chain errors are forgiven by the callback, while the hostname set just
-	// above and the certificate's dates are still enforced. In strict mode
-	// there is no callback at all and every error fails the handshake.
-	if (mode_from_config() == TLS_VERIFY_RELAXED) {
+	// above and the certificate's dates are still enforced. Callers requiring
+	// strict auth TLS override global relaxed mode via force_strict.
+	if (!force_strict && mode_from_config() == TLS_VERIFY_RELAXED) {
 		api.SSL_set_verify(ssl, SSL_VERIFY_PEER, relaxed_verify_cb);
 	}
 
@@ -549,6 +556,10 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	}
 	c->ssl = ssl;
 	return c;
+}
+
+tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+	return tls_client_ex(fd, hostname, false, err, err_size);
 }
 
 int tls_read(tls_conn_t *c, void *buf, int len) {

@@ -50,6 +50,11 @@ void streambridge_set_reader_abort(streambridge_abort_fn fn);
 // condition variable, never a socket. Abort checks only during starvation.
 bool streambridge_prime(streambridge_t *bridge);
 
+// Waits until the producer finishes opening response headers (opened, failed,
+// or canceled), bounded by timeout_ms. Wakes immediately on cancel.
+bool streambridge_wait_open(streambridge_t *bridge, int timeout_ms, streambridge_abort_fn abort,
+							streambridge_state_t *out);
+
 // Refill hysteresis before the next decode block: under 64 KiB wait for
 // 512 KiB (or EOF), rather than trickling a few bytes per underrun. An optional
 // abort includes pause/seek, since no codec is in progress at this boundary.

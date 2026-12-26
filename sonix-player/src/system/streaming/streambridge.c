@@ -474,6 +474,58 @@ bool streambridge_prime(streambridge_t *b) {
 	return ok;
 }
 
+bool streambridge_wait_open(streambridge_t *b, int timeout_ms, streambridge_abort_fn abort,
+							streambridge_state_t *out) {
+	if (out) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (!b) {
+		if (out) {
+			out->canceled = true;
+		}
+		return false;
+	}
+	if (timeout_ms <= 0) {
+		timeout_ms = 12000;
+	}
+	struct timespec deadline = after_ms(timeout_ms);
+	pthread_mutex_lock(&b->lock);
+	unsigned generation = b->generation;
+	while (current(b, generation) && !b->opened && !b->failed) {
+		if (aborted_locked(b, abort)) {
+			if (out) {
+				out->canceled = true;
+			}
+			pthread_mutex_unlock(&b->lock);
+			return false;
+		}
+		if (!current(b, generation) || b->opened || b->failed || expired(deadline)) {
+			break;
+		}
+		struct timespec tick = after_ms(100);
+		if (tick.tv_sec > deadline.tv_sec ||
+			(tick.tv_sec == deadline.tv_sec && tick.tv_nsec > deadline.tv_nsec)) {
+			tick = deadline;
+		}
+		pthread_cond_timedwait(&b->changed, &b->lock, &tick);
+	}
+	if (out) {
+		out->buffered = buffered(b);
+		out->capacity = b->capacity;
+		out->received = b->live_generation == b->generation ? b->write_pos : 0;
+		out->http_status = b->live_generation == b->generation ? b->http_status : 0;
+		out->opened = b->opened;
+		out->eof = b->eof;
+		out->failed = b->failed;
+		out->canceled = b->canceled;
+		out->fetching = b->pending || b->fetching;
+		snprintf(out->error, sizeof(out->error), "%s", b->error);
+	}
+	bool ok = current(b, generation) && b->opened && !b->failed;
+	pthread_mutex_unlock(&b->lock);
+	return ok;
+}
+
 bool streambridge_wait_decode(streambridge_t *b, streambridge_abort_fn abort) {
 	pthread_mutex_lock(&b->lock);
 	bool ok = !b->canceled;

@@ -114,6 +114,14 @@ typedef struct {
 	// from HTTPS down to plaintext HTTP. Defaults false for legacy radio URLs.
 	bool no_https_downgrade;
 
+	// Authenticated APIs (including POST login) must never follow a redirect
+	// to a different origin, because 307/308 preserve the request body.
+	bool no_cross_origin_redirect;
+
+	// Force strict TLS certificate chain + hostname + date verification for
+	// this request regardless of global [network] tls_verify = relaxed.
+	bool require_strict_tls;
+
 	// Advertise Accept-Encoding: gzip, deflate instead of identity. Large API
 	// JSON lists compress 10-15x over Wi-Fi; http_request() inflates gzip and
 	// deflate replies either way so a proxy that compresses uninvited still

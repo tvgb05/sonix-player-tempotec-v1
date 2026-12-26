@@ -19,19 +19,34 @@ typedef enum {
 } nctflow_quality_t;
 
 typedef enum {
+	NCTFLOW_VERDICT_UNVERIFIED = 0,
+	NCTFLOW_VERDICT_ALLOWED,
+	NCTFLOW_VERDICT_DENIED,
+} nctflow_verdict_t;
+
+typedef enum {
 	NCTFLOW_ACCT_SIGNED_OUT = 0,
 	NCTFLOW_ACCT_BUSY,
 	NCTFLOW_ACCT_UNAVAILABLE,
 	NCTFLOW_ACCT_SESSION_UNVERIFIED,
+	NCTFLOW_ACCT_SESSION_EXPIRED,
 	NCTFLOW_ACCT_VIP_FOUNDER,
 	NCTFLOW_ACCT_VIP_FLOW,
 	NCTFLOW_ACCT_NO_ENTITLEMENT,
+	NCTFLOW_ACCT_ENTITLEMENT_UNVERIFIED,
 	NCTFLOW_ACCT_OTP_REQUIRED,
 	NCTFLOW_ACCT_DEVICE_LIMIT,
 	NCTFLOW_ACCT_CLOCK_SKEW,
 	NCTFLOW_ACCT_SESSION_REVOKED,
 	NCTFLOW_ACCT_TRANSIENT_ERROR,
 } nctflow_acct_state_t;
+
+typedef enum {
+	NCTFLOW_EXP_UNKNOWN = 0,
+	NCTFLOW_EXP_CLOCK_UNSYNCED,
+	NCTFLOW_EXP_EXPIRED,
+	NCTFLOW_EXP_VALID,
+} nctflow_exp_status_t;
 
 typedef enum {
 	NCTFLOW_STORE_NONE = 0,
@@ -43,8 +58,10 @@ typedef struct {
 	nctflow_acct_state_t state;
 	nctflow_store_mode_t store_mode;
 	bool has_session;
+	nctflow_verdict_t founder_verdict;
 	bool founder_verified;
 	int founder_no;
+	nctflow_verdict_t flow_vip_verdict;
 	bool flow_vip_verified;
 	int64_t session_expires_at;
 	int64_t entitlement_checked_at;
@@ -61,6 +78,7 @@ typedef struct {
 	int claimed_sample_rate;
 	int duration_sec;
 	int64_t url_expires_at;
+	nctflow_verdict_t full_track_verdict;
 	bool full_track_verified;
 } nctflow_resolved_source_t;
 
@@ -81,12 +99,17 @@ typedef struct {
 	const char *api_base;
 	const char *allowed_cdn_host;
 	bool allow_http_loopback;
+	bool allow_relaxed_tls_for_test;
 	const char *session_dir_override;
 	bool force_ram_only;
+	int64_t now_override;
+	bool fail_session_save;
 } nctflow_test_config_t;
 
 void nctflow_secure_zero(void *ptr, size_t len);
 bool nctflow_normalize_vn_phone(const char *raw, char *out, size_t out_size);
+int64_t nctflow_online_now(void);
+nctflow_exp_status_t nctflow_check_expiry(int64_t expires_at, int64_t now_sec);
 
 void nctflow_online_set_card_root(const char *sd_root);
 void nctflow_online_init(void);
@@ -111,8 +134,9 @@ bool nctflow_online_verify_audio_props(const nctflow_resolved_source_t *src, nct
 									   bool is_lossy, int measured_kbps, int actual_sample_rate, int actual_bits,
 									   nctflow_audio_verify_t *out, char *error_out, size_t error_size);
 
-// Translation key for the current account state.
+// Full explanation and short row-value translation keys for the account state.
 const char *nctflow_acct_state_key(nctflow_acct_state_t state);
+const char *nctflow_acct_short_key(nctflow_acct_state_t state);
 
 // Test harness hooks (safe no-op defaults when unused).
 void nctflow_online_set_test_config(const nctflow_test_config_t *cfg);

@@ -50,11 +50,23 @@ bool nctteststream_queue_online(int start_index, const nctflow_list_t *displayed
 								const char *pointers[NCTTEST_TRACK_COUNT], int *queued, int *selected,
 								char *error, size_t error_size);
 
+typedef void (*nctteststream_ready_cb)(const char *finalized_path, void *user);
+
+void nctteststream_set_ready_cb(nctteststream_ready_cb cb, void *user);
+bool nctteststream_ready_current(const char *finalized_path);
+
+bool nctteststream_validate_opened(const char *path, bool is_lossy, int measured_kbps,
+								   int actual_sample_rate, int actual_bits,
+								   char *error, size_t error_size);
+bool nctteststream_last_verified_audio(nctflow_audio_verify_t *out);
+
 bool nctteststream_verify_audio_props(const char *path, bool is_lossy, int measured_kbps,
 									  int actual_sample_rate, int actual_bits,
 									  nctflow_audio_verify_t *out, char *error, size_t error_size);
 
 // Registered with device_state_add_prepare_cb() when the nctflow addon is on.
+// For online mode, the first call queues async resolution and returns false so
+// LVGL never waits on HTTP; ready_cb restarts playback with the finalized path.
 bool nctteststream_prepare(char *path, size_t path_size);
 void nctteststream_cancel(void);
 bool nctteststream_network_wanted(void);
@@ -64,7 +76,8 @@ void nctteststream_release(streambridge_t *bridge);
 bool nctteststream_metadata(const char *path, song_metadata_t *out);
 bool nctteststream_take_error(char *out, size_t size);
 
-// For test teardown only: joins worker threads and frees unleased slot memory.
+// For test teardown/sync only.
+bool nctteststream_wait_prepare_for_test(int timeout_ms);
 void nctteststream_destroy_for_test(void);
 
 #endif /* NCTTESTSTREAM_H */

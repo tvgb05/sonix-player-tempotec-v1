@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate and optionally serve reproducible controlled test audio for V1-NCT-PLAYBACK-01.
 
-Generates two clearly distinguishable files (each >= 65s and > 1 MiB, moderate volume):
-  - test-mp3-320.mp3:      MP3 CBR 320 kbps, 44100 Hz, stereo
+Generates three clearly distinguishable synthetic files (each >= 60s, moderate volume):
+  - test-mp3-320.mp3:        MP3 CBR 320 kbps, 44100 Hz, stereo
+  - test-mp3-128.mp3:        MP3 CBR 128 kbps, 44100 Hz, stereo (for fake-320 rejection tests)
   - test-flac-44100-16.flac: FLAC lossless, 44100 Hz, stereo, 16-bit
 
 Serves ONLY --out-dir (never the repository directory). Defaults to 127.0.0.1.
@@ -20,6 +21,7 @@ import sys
 import time
 
 MP3_NAME = "test-mp3-320.mp3"
+MP3_128_NAME = "test-mp3-128.mp3"
 FLAC_NAME = "test-flac-44100-16.flac"
 
 
@@ -69,6 +71,7 @@ def generate_media(ffmpeg, ffprobe, out_dir, duration=68):
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     mp3_path = out_dir / MP3_NAME
+    mp3_128_path = out_dir / MP3_128_NAME
     flac_path = out_dir / FLAC_NAME
 
     # Track 1 (MP3 320 CBR): warm A4/C#5 dual-tone chime pulsing gently at moderate volume (-14 dBFS peak ~0.2).
@@ -94,6 +97,24 @@ def generate_media(ffmpeg, ffprobe, out_dir, duration=68):
             "-metadata", "album=Test Playback",
             "-metadata", "track=1/2",
             str(mp3_path),
+        ],
+        check=True,
+    )
+
+    # Synthetic MP3 128 CBR fixture for verifying decoder-measured fake-320 rejection.
+    mp3_128_expr_l = "0.10*sin(2*PI*392.00*t)+0.08*sin(2*PI*493.88*t)"
+    mp3_128_expr_r = "0.10*sin(2*PI*392.00*t)+0.08*sin(2*PI*587.33*t)"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i",
+            f"aevalsrc='{mp3_128_expr_l}|{mp3_128_expr_r}':s=44100:d={duration}",
+            "-c:a", "libmp3lame", "-b:a", "128k", "-minrate", "128k", "-maxrate", "128k", "-bufsize", "128k",
+            "-compression_level", "0", "-id3v2_version", "3",
+            "-metadata", "title=NCT Test MP3 128",
+            "-metadata", "artist=Sonix Test Fixture",
+            "-metadata", "album=Test Fixture",
+            str(mp3_128_path),
         ],
         check=True,
     )
@@ -126,6 +147,7 @@ def generate_media(ffmpeg, ffprobe, out_dir, duration=68):
     )
 
     mp3_info = probe(ffprobe, mp3_path)
+    mp3_128_info = probe(ffprobe, mp3_128_path)
     flac_info = probe(ffprobe, flac_path)
 
     assert mp3_info["codec"] == "mp3", mp3_info
@@ -133,12 +155,17 @@ def generate_media(ffmpeg, ffprobe, out_dir, duration=68):
     assert mp3_info["duration_s"] >= 60.0 and mp3_info["size_bytes"] > 1024 * 1024, mp3_info
     assert 315000 <= mp3_info["stream_bit_rate"] <= 325000, mp3_info
 
+    assert mp3_128_info["codec"] == "mp3", mp3_128_info
+    assert mp3_128_info["sample_rate"] == 44100 and mp3_128_info["channels"] == 2, mp3_128_info
+    assert mp3_128_info["duration_s"] >= 60.0 and mp3_128_info["size_bytes"] > 900 * 1024, mp3_128_info
+    assert 124000 <= mp3_128_info["stream_bit_rate"] <= 132000, mp3_128_info
+
     assert flac_info["codec"] == "flac", flac_info
     assert flac_info["sample_rate"] == 44100 and flac_info["channels"] == 2, flac_info
     assert flac_info["sample_fmt"] == "s16", flac_info
     assert flac_info["duration_s"] >= 60.0 and flac_info["size_bytes"] > 1024 * 1024, flac_info
 
-    return mp3_info, flac_info
+    return mp3_info, mp3_128_info, flac_info
 
 
 class ThrottledHandler(http.server.SimpleHTTPRequestHandler):
@@ -169,14 +196,15 @@ class ThrottledHandler(http.server.SimpleHTTPRequestHandler):
                     data = fp.read(chunk_size)
                     if not data:
                         break
-                    self.wfile.write(data)
-                    self.wfile.flush()
-                    sent += len(data)
-                    if rate_bps > 0:
+                    # Throttle BEFORE subsequent chunks; never sleep after flushing final chunk.
+                    if rate_bps > 0 and sent > 0:
                         target_t = sent / rate_bps
                         delay = target_t - (time.monotonic() - start)
                         if delay > 0:
                             time.sleep(delay)
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    sent += len(data)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -198,8 +226,8 @@ def main():
     if not args.serve_only:
         ffmpeg = find_tool("ffmpeg", args.ffmpeg)
         ffprobe = find_tool("ffprobe", args.ffprobe)
-        mp3_info, flac_info = generate_media(ffmpeg, ffprobe, out_dir, args.duration)
-        print(json.dumps({"mp3": mp3_info, "flac": flac_info}, indent=2))
+        mp3_info, mp3_128_info, flac_info = generate_media(ffmpeg, ffprobe, out_dir, args.duration)
+        print(json.dumps({"mp3": mp3_info, "mp3_128": mp3_128_info, "flac": flac_info}, indent=2))
     if args.generate_only:
         return
 

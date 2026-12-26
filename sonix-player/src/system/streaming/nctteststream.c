@@ -35,7 +35,33 @@ typedef struct {
 	unsigned ticket;
 } slot_t;
 
+typedef struct {
+	unsigned ticket;
+	unsigned qgen;
+	unsigned auth_gen;
+	int index;
+	nctflow_track_t track;
+} prep_job_t;
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t prep_cond;
+static bool prep_cond_ready;
+static pthread_t prep_worker;
+static bool prep_worker_started;
+static bool prep_worker_quit;
+static bool prep_pending;
+static bool prep_inflight;
+static prep_job_t prep_job;
+
+static bool prep_ready;
+static unsigned prep_ready_ticket;
+static unsigned prep_ready_qgen;
+static int prep_ready_index;
+static char prep_ready_path[96];
+
+static nctteststream_ready_cb ready_cb;
+static void *ready_cb_user;
+
 static slot_t slots[2];
 static char card_root[512];
 static nctflow_list_t queue_list;
@@ -45,6 +71,61 @@ static unsigned prepare_ticket;
 static unsigned queue_generation;
 static int wanted_slot = -1;
 static char last_error[192];
+static nctflow_audio_verify_t last_verified;
+static bool have_last_verified;
+
+static struct timespec after_ms(long ms) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	t.tv_sec += ms / 1000;
+	t.tv_nsec += (ms % 1000) * 1000000L;
+	if (t.tv_nsec >= 1000000000L) {
+		t.tv_sec++;
+		t.tv_nsec -= 1000000000L;
+	}
+	return t;
+}
+
+static bool ensure_prep_cond_locked(void) {
+	if (prep_cond_ready) {
+		return true;
+	}
+	pthread_condattr_t attr;
+	if (pthread_condattr_init(&attr) != 0) {
+		return false;
+	}
+	int err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	if (!err) {
+		err = pthread_cond_init(&prep_cond, &attr);
+	}
+	pthread_condattr_destroy(&attr);
+	if (err) {
+		return false;
+	}
+	prep_cond_ready = true;
+	return true;
+}
+
+void nctteststream_set_ready_cb(nctteststream_ready_cb cb, void *user) {
+	pthread_mutex_lock(&lock);
+	ready_cb = cb;
+	ready_cb_user = user;
+	pthread_mutex_unlock(&lock);
+}
+
+bool nctteststream_ready_current(const char *finalized_path) {
+	if (!finalized_path || !finalized_path[0]) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	bool ok = prep_ready &&
+			  prep_ready_ticket == prepare_ticket &&
+			  prep_ready_qgen == queue_generation &&
+			  strcmp(prep_ready_path, finalized_path) == 0 &&
+			  wanted_slot >= 0 && !slots[wanted_slot].leased;
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
 
 static void set_err(char *out, size_t size, const char *msg) {
 	if (out && size) {
@@ -686,6 +767,12 @@ static void clear_slot_meta_locked(slot_t *s) {
 
 static void cancel_locked(void) {
 	prepare_ticket++;
+	prep_pending = false;
+	prep_ready = false;
+	prep_ready_ticket = 0;
+	prep_ready_qgen = 0;
+	prep_ready_index = -1;
+	prep_ready_path[0] = '\0';
 	for (int i = 0; i < 2; i++) {
 		if (slots[i].bridge) {
 			streambridge_cancel(slots[i].bridge);
@@ -696,6 +783,183 @@ static void cancel_locked(void) {
 	}
 	wanted_slot = -1;
 	last_error[0] = '\0';
+	if (prep_cond_ready) {
+		pthread_cond_broadcast(&prep_cond);
+	}
+}
+
+static void *prep_worker_main(void *arg) {
+	(void)arg;
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		while (!prep_pending && !prep_worker_quit) {
+			pthread_cond_wait(&prep_cond, &lock);
+		}
+		if (prep_worker_quit) {
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			break;
+		}
+		prep_job_t job = prep_job;
+		prep_pending = false;
+		prep_inflight = true;
+		pthread_mutex_unlock(&lock);
+
+		nctflow_account_status_t st;
+		nctflow_online_status(&st);
+		if (!st.has_session || st.auth_generation != job.auth_gen) {
+			pthread_mutex_lock(&lock);
+			if (job.ticket == prepare_ticket) {
+				set_err(last_error, sizeof(last_error), "nctflow_login_required");
+			}
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+
+		nctflow_quality_t req_q = nctflow_online_quality();
+		nctflow_resolved_source_t resolved;
+		memset(&resolved, 0, sizeof(resolved));
+		char err[192] = "";
+		bool url_refresh_used = false;
+		bool ok = nctflow_online_resolve_track(job.track.key, req_q, &resolved, err, sizeof(err));
+
+		if (ok) {
+			nctflow_exp_status_t exp_st = nctflow_check_expiry(resolved.url_expires_at, nctflow_online_now());
+			if (exp_st == NCTFLOW_EXP_CLOCK_UNSYNCED) {
+				ok = false;
+				set_err(err, sizeof(err), "nctflow_err_clock_skew");
+			} else if (exp_st == NCTFLOW_EXP_EXPIRED) {
+				// Check cancellation before spending the single shared refresh budget.
+				bool still_wanted = false;
+				nctflow_online_status(&st);
+				pthread_mutex_lock(&lock);
+				still_wanted = (job.ticket == prepare_ticket && st.has_session &&
+								st.auth_generation == job.auth_gen);
+				pthread_mutex_unlock(&lock);
+				if (still_wanted) {
+					url_refresh_used = true;
+					nctflow_secure_zero(&resolved, sizeof(resolved));
+					ok = nctflow_online_resolve_track(job.track.key, req_q, &resolved, err, sizeof(err));
+					if (ok) {
+						nctflow_exp_status_t exp2 = nctflow_check_expiry(resolved.url_expires_at, nctflow_online_now());
+						if (exp2 == NCTFLOW_EXP_CLOCK_UNSYNCED) {
+							ok = false;
+							set_err(err, sizeof(err), "nctflow_err_clock_skew");
+						} else if (exp2 == NCTFLOW_EXP_EXPIRED) {
+							ok = false;
+							set_err(err, sizeof(err), "nctflow_source_expired");
+						}
+					}
+				} else {
+					ok = false;
+				}
+			}
+		}
+
+		nctflow_online_status(&st);
+		nctteststream_ready_cb cb = NULL;
+		void *cb_user = NULL;
+		char finalized[96] = "";
+
+		pthread_mutex_lock(&lock);
+		if (job.ticket != prepare_ticket || !st.has_session || st.auth_generation != job.auth_gen) {
+			nctflow_secure_zero(&resolved, sizeof(resolved));
+			if (job.ticket == prepare_ticket && (!st.has_session || st.auth_generation != job.auth_gen)) {
+				set_err(last_error, sizeof(last_error), "nctflow_login_required");
+			}
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+		int free_slot = slots[0].leased ? 1 : 0;
+		if (!ok || slots[free_slot].leased || !slots[free_slot].bridge) {
+			nctflow_secure_zero(&resolved, sizeof(resolved));
+			set_err(last_error, sizeof(last_error), err[0] ? err : "nctflow_stream_failed");
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+		int fn = snprintf(finalized, sizeof(finalized), "ncttest://%u/%d.%s",
+						  job.qgen, job.index, resolved.flac ? "flac" : "mp3");
+		if (fn <= 0 || fn >= (int)sizeof(finalized)) {
+			nctflow_secure_zero(&resolved, sizeof(resolved));
+			set_err(last_error, sizeof(last_error), "nctflow_stream_failed");
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+		bool started = streambridge_start_ex(slots[free_slot].bridge, resolved.url, false, resolved.extra_headers);
+		if (!started) {
+			nctflow_secure_zero(&resolved, sizeof(resolved));
+			set_err(last_error, sizeof(last_error), "nctflow_stream_failed");
+			prep_inflight = false;
+			pthread_cond_broadcast(&prep_cond);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+		slot_t *s = &slots[free_slot];
+		snprintf(s->path, sizeof(s->path), "%s", finalized);
+		snprintf(s->track_key, sizeof(s->track_key), "%s", job.track.key);
+		s->error_reported = false;
+		s->online = true;
+		// Shared single refresh budget across pre-open expiry AND CDN 403/410.
+		s->online_refreshed = url_refresh_used;
+		s->resolved_flac = resolved.flac;
+		s->resolved_claimed_kbps = resolved.claimed_kbps;
+		s->resolved_duration_sec = resolved.duration_sec;
+		s->resolved_url_expires_at = resolved.url_expires_at;
+		s->requested_quality = req_q;
+		s->auth_generation = job.auth_gen;
+		s->ticket = job.ticket;
+		wanted_slot = free_slot;
+		last_error[0] = '\0';
+		prep_ready = true;
+		prep_ready_ticket = job.ticket;
+		prep_ready_qgen = job.qgen;
+		prep_ready_index = job.index;
+		snprintf(prep_ready_path, sizeof(prep_ready_path), "%s", finalized);
+		cb = ready_cb;
+		cb_user = ready_cb_user;
+		nctflow_secure_zero(&resolved, sizeof(resolved));
+		prep_inflight = false;
+		pthread_cond_broadcast(&prep_cond);
+		pthread_mutex_unlock(&lock);
+
+		if (cb) {
+			cb(finalized, cb_user);
+		}
+	}
+	return NULL;
+}
+
+static bool ensure_prep_worker_locked(void) {
+	if (!ensure_prep_cond_locked()) {
+		return false;
+	}
+	if (prep_worker_started) {
+		return true;
+	}
+	prep_worker_quit = false;
+	pthread_attr_t attr;
+	int err = pthread_attr_init(&attr);
+	if (!err) {
+		err = pthread_attr_setstacksize(&attr, 256 * 1024);
+		if (!err) {
+			err = pthread_create(&prep_worker, &attr, prep_worker_main, NULL);
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (err) {
+		return false;
+	}
+	prep_worker_started = true;
+	return true;
 }
 
 bool nctteststream_prepare(char *path, size_t path_size) {
@@ -712,94 +976,45 @@ bool nctteststream_prepare(char *path, size_t path_size) {
 		return true;
 	}
 
+	if (queue_online) {
+		// Second invocation after async prepare finished: finalize extension
+		// (.auto -> .mp3/.flac) right before decode_detect_format()/decoder_open().
+		if (prep_ready && prep_ready_ticket == prepare_ticket &&
+			prep_ready_qgen == queue_generation && prep_ready_index == index &&
+			wanted_slot >= 0 && !slots[wanted_slot].leased) {
+			size_t fn = strlen(prep_ready_path);
+			if (path_size > fn) {
+				memcpy(path, prep_ready_path, fn + 1);
+			}
+			prep_ready = false;
+			prep_ready_path[0] = '\0';
+			pthread_mutex_unlock(&lock);
+			return true;
+		}
+		// First invocation: defer HTTP resolve off LVGL thread and return false.
+		cancel_locked();
+		if (!ensure_prep_worker_locked()) {
+			set_err(last_error, sizeof(last_error), "nctflow_stream_failed");
+			pthread_mutex_unlock(&lock);
+			return true;
+		}
+		prep_job.ticket = prepare_ticket;
+		prep_job.qgen = queue_generation;
+		prep_job.auth_gen = queue_auth_gen;
+		prep_job.index = index;
+		prep_job.track = queue_list.tracks[index];
+		prep_pending = true;
+		pthread_cond_broadcast(&prep_cond);
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+
 	cancel_locked();
 	unsigned ticket = prepare_ticket;
-	unsigned qgen = queue_generation;
-	bool online = queue_online;
-	unsigned expected_auth_gen = queue_auth_gen;
 	nctflow_track_t track = queue_list.tracks[index];
 	pthread_mutex_unlock(&lock);
 
-	if (online) {
-		nctflow_account_status_t st;
-		nctflow_online_status(&st);
-		if (!st.has_session || st.auth_generation != expected_auth_gen) {
-			pthread_mutex_lock(&lock);
-			if (ticket == prepare_ticket) {
-				set_err(last_error, sizeof(last_error), "nctflow_login_required");
-			}
-			pthread_mutex_unlock(&lock);
-			return true;
-		}
-		nctflow_quality_t req_q = nctflow_online_quality();
-		nctflow_resolved_source_t resolved;
-		char err[192] = "";
-		bool ok = nctflow_online_resolve_track(track.key, req_q, &resolved, err, sizeof(err));
-		// If URL is already expired before even opening, perform one refresh right away.
-		if (ok && resolved.url_expires_at > 0 && (int64_t)time(NULL) >= resolved.url_expires_at) {
-			nctflow_secure_zero(&resolved, sizeof(resolved));
-			ok = nctflow_online_resolve_track(track.key, req_q, &resolved, err, sizeof(err));
-		}
-
-		nctflow_online_status(&st);
-		pthread_mutex_lock(&lock);
-		if (ticket != prepare_ticket || !st.has_session || st.auth_generation != expected_auth_gen) {
-			nctflow_secure_zero(&resolved, sizeof(resolved));
-			if (ticket == prepare_ticket && (!st.has_session || st.auth_generation != expected_auth_gen)) {
-				set_err(last_error, sizeof(last_error), "nctflow_login_required");
-			}
-			pthread_mutex_unlock(&lock);
-			return true;
-		}
-		int free_slot = slots[0].leased ? 1 : 0;
-		if (!ok || slots[free_slot].leased || !slots[free_slot].bridge) {
-			nctflow_secure_zero(&resolved, sizeof(resolved));
-			set_err(last_error, sizeof(last_error), err[0] ? err : "nctflow_stream_failed");
-			pthread_mutex_unlock(&lock);
-			return true;
-		}
-		// Late codec finalization: rewrite URI extension BEFORE decode_detect_format()/decoder_open().
-		char finalized[96];
-		int fn = snprintf(finalized, sizeof(finalized), "ncttest://%u/%d.%s",
-						  qgen, index, resolved.flac ? "flac" : "mp3");
-		if (fn <= 0 || fn >= (int)sizeof(finalized) || (path_size > 0 && (size_t)fn >= path_size)) {
-			nctflow_secure_zero(&resolved, sizeof(resolved));
-			set_err(last_error, sizeof(last_error), "nctflow_stream_failed");
-			pthread_mutex_unlock(&lock);
-			return true;
-		}
-		bool started = streambridge_start_ex(slots[free_slot].bridge, resolved.url, false, resolved.extra_headers);
-		if (!started) {
-			nctflow_secure_zero(&resolved, sizeof(resolved));
-			set_err(last_error, sizeof(last_error), "nctflow_stream_failed");
-			pthread_mutex_unlock(&lock);
-			return true;
-		}
-		if (path_size > 0) {
-			memcpy(path, finalized, (size_t)fn + 1);
-		}
-		slot_t *s = &slots[free_slot];
-		snprintf(s->path, sizeof(s->path), "%s", finalized);
-		snprintf(s->track_key, sizeof(s->track_key), "%s", track.key);
-		s->error_reported = false;
-		s->online = true;
-		s->online_refreshed = false;
-		s->resolved_flac = resolved.flac;
-		s->resolved_claimed_kbps = resolved.claimed_kbps;
-		s->resolved_duration_sec = resolved.duration_sec;
-		s->resolved_url_expires_at = resolved.url_expires_at;
-		s->requested_quality = req_q;
-		s->auth_generation = expected_auth_gen;
-		s->ticket = ticket;
-		wanted_slot = free_slot;
-		last_error[0] = '\0';
-		nctflow_secure_zero(&resolved, sizeof(resolved));
-		pthread_mutex_unlock(&lock);
-		return true;
-	}
-
-	// Read the latest mapping outside the mutex. A concurrent stop, new
-	// queue or next-track request invalidates this in-flight preparation.
+	// Legacy TSV/INI path: read local file mapping outside mutex.
 	char url[NCTTEST_URL_MAX];
 	const char *failure = resolve_track(&track, url);
 	pthread_mutex_lock(&lock);
@@ -839,7 +1054,7 @@ void nctteststream_cancel(void) {
 
 bool nctteststream_network_wanted(void) {
 	pthread_mutex_lock(&lock);
-	bool wanted = false;
+	bool wanted = prep_inflight || prep_pending;
 	for (int i = 0; i < 2; i++) {
 		if (slots[i].bridge && slots[i].path[0]) {
 			streambridge_state_t state;
@@ -890,25 +1105,44 @@ streambridge_t *nctteststream_acquire(const char *path, int *duration, int *bitr
 		return NULL;
 	}
 
-	// Single refresh retry on CDN 403/410 while session remains valid. Never logs out.
+	// Single shared refresh retry on CDN 403/410 while session remains valid.
+	// Wait is interruptible via streambridge_wait_open(). Never logs out.
 	if (check_refresh) {
 		streambridge_state_t bst;
-		int waited_ms = 0;
-		for (;;) {
-			streambridge_state(bridge, &bst);
-			if (bst.opened || bst.failed || bst.canceled || waited_ms >= 12000) {
-				break;
+		(void)streambridge_wait_open(bridge, 12000, NULL, &bst);
+
+		pthread_mutex_lock(&lock);
+		bool stale = (ticket != prepare_ticket);
+		pthread_mutex_unlock(&lock);
+		if (stale || bst.canceled) {
+			pthread_mutex_lock(&lock);
+			slots[slot].leased = false;
+			clear_slot_meta_locked(&slots[slot]);
+			if (wanted_slot == slot) {
+				wanted_slot = -1;
 			}
-			usleep(10 * 1000);
-			waited_ms += 10;
+			pthread_mutex_unlock(&lock);
+			return NULL;
 		}
-		if (bst.failed && !bst.canceled && (bst.http_status == 403 || bst.http_status == 410)) {
+
+		if (bst.failed && (bst.http_status == 403 || bst.http_status == 410)) {
 			nctflow_account_status_t ast;
 			nctflow_online_status(&ast);
 			nctflow_resolved_source_t refreshed;
+			memset(&refreshed, 0, sizeof(refreshed));
 			char err[192] = "";
 			bool ok = ast.has_session && ast.auth_generation == expected_auth_gen &&
 					  nctflow_online_resolve_track(track_key, req_q, &refreshed, err, sizeof(err));
+			if (ok) {
+				nctflow_exp_status_t exp_st = nctflow_check_expiry(refreshed.url_expires_at, nctflow_online_now());
+				if (exp_st == NCTFLOW_EXP_CLOCK_UNSYNCED) {
+					ok = false;
+					set_err(err, sizeof(err), "nctflow_err_clock_skew");
+				} else if (exp_st == NCTFLOW_EXP_EXPIRED) {
+					ok = false;
+					set_err(err, sizeof(err), "nctflow_source_expired");
+				}
+			}
 			nctflow_online_status(&ast);
 			pthread_mutex_lock(&lock);
 			if (ticket != prepare_ticket || !ast.has_session || ast.auth_generation != expected_auth_gen) {
@@ -953,6 +1187,66 @@ streambridge_t *nctteststream_acquire(const char *path, int *duration, int *bitr
 		*bitrate = out_kbps;
 	}
 	return bridge;
+}
+
+bool nctteststream_validate_opened(const char *path, bool is_lossy, int measured_kbps,
+								   int actual_sample_rate, int actual_bits,
+								   char *error, size_t error_size) {
+	set_err(error, error_size, "");
+	if (!path || !nctteststream_owns(path)) {
+		return true;
+	}
+	pthread_mutex_lock(&lock);
+	int match = -1;
+	for (int i = 0; i < 2; i++) {
+		if (slots[i].path[0] && strcmp(slots[i].path, path) == 0) {
+			match = i;
+			break;
+		}
+	}
+	if (match < 0 || !slots[match].online) {
+		pthread_mutex_unlock(&lock);
+		return true;
+	}
+	nctflow_resolved_source_t src;
+	memset(&src, 0, sizeof(src));
+	src.flac = slots[match].resolved_flac;
+	src.claimed_kbps = slots[match].resolved_claimed_kbps;
+	src.duration_sec = slots[match].resolved_duration_sec;
+	nctflow_quality_t req_q = slots[match].requested_quality;
+	pthread_mutex_unlock(&lock);
+
+	nctflow_audio_verify_t v;
+	char err[192] = "";
+	bool ok = nctflow_online_verify_audio_props(&src, req_q, is_lossy, measured_kbps, actual_sample_rate, actual_bits,
+												&v, err, sizeof(err));
+	pthread_mutex_lock(&lock);
+	last_verified = v;
+	have_last_verified = true;
+	if (!ok && match >= 0 && match < 2) {
+		set_err(last_error, sizeof(last_error), err[0] ? err : "nctflow_quality_mismatch");
+		slots[match].error_reported = true;
+	}
+	pthread_mutex_unlock(&lock);
+	if (!ok) {
+		set_err(error, error_size, err[0] ? err : "nctflow_quality_mismatch");
+	}
+	return ok;
+}
+
+bool nctteststream_last_verified_audio(nctflow_audio_verify_t *out) {
+	if (!out) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	bool have = have_last_verified;
+	if (have) {
+		*out = last_verified;
+	} else {
+		memset(out, 0, sizeof(*out));
+	}
+	pthread_mutex_unlock(&lock);
+	return have;
 }
 
 bool nctteststream_verify_audio_props(const char *path, bool is_lossy, int measured_kbps,
@@ -1075,10 +1369,41 @@ bool nctteststream_take_error(char *out, size_t size) {
 	return have;
 }
 
+bool nctteststream_wait_prepare_for_test(int timeout_ms) {
+	if (timeout_ms <= 0) {
+		timeout_ms = 5000;
+	}
+	struct timespec deadline = after_ms(timeout_ms);
+	pthread_mutex_lock(&lock);
+	if (!ensure_prep_cond_locked()) {
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	while (prep_pending || prep_inflight) {
+		if (pthread_cond_timedwait(&prep_cond, &lock, &deadline) == ETIMEDOUT) {
+			break;
+		}
+	}
+	bool done = !prep_pending && !prep_inflight;
+	pthread_mutex_unlock(&lock);
+	return done;
+}
+
 void nctteststream_destroy_for_test(void) {
 	streambridge_t *to_destroy[2] = {NULL, NULL};
+	bool join_prep = false;
+	pthread_t prep_th;
 	pthread_mutex_lock(&lock);
 	cancel_locked();
+	if (prep_worker_started) {
+		prep_worker_quit = true;
+		prep_th = prep_worker;
+		prep_worker_started = false;
+		join_prep = true;
+		if (prep_cond_ready) {
+			pthread_cond_broadcast(&prep_cond);
+		}
+	}
 	for (int i = 0; i < 2; i++) {
 		if (!slots[i].leased) {
 			to_destroy[i] = slots[i].bridge;
@@ -1088,9 +1413,16 @@ void nctteststream_destroy_for_test(void) {
 		}
 	}
 	memset(&queue_list, 0, sizeof(queue_list));
+	memset(&last_verified, 0, sizeof(last_verified));
+	have_last_verified = false;
 	queue_online = false;
 	queue_auth_gen = 0;
+	ready_cb = NULL;
+	ready_cb_user = NULL;
 	pthread_mutex_unlock(&lock);
+	if (join_prep) {
+		pthread_join(prep_th, NULL);
+	}
 	for (int i = 0; i < 2; i++) {
 		if (to_destroy[i]) {
 			streambridge_destroy(to_destroy[i]);

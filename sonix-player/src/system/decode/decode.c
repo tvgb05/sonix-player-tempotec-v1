@@ -1911,6 +1911,16 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 	if (!dec->total_pcm_frames && duration > 0 && dec->sample_rate > 0) {
 		dec->total_pcm_frames = (uint64_t)duration * (uint64_t)dec->sample_rate;
 	}
+	if (is_nct) {
+		char nct_err[192] = "";
+		if (!nctteststream_validate_opened(path, decoder_is_lossy(dec), decoder_bitrate_kbps(dec),
+											decoder_sample_rate(dec), decoder_source_bits(dec),
+											nct_err, sizeof(nct_err))) {
+			streambridge_fail(source, nct_err[0] ? nct_err : "nctflow_quality_mismatch");
+			decoder_close(dec);
+			return NULL;
+		}
+	}
 	return dec;
 }
 
