@@ -1775,6 +1775,44 @@ static void release_buffered_source(const char *path, streambridge_t *source) {
 	}
 }
 
+// Measures MP3 bitrate directly from buffered frame headers without consuming
+// bytes or seeking. Distinguishes server-claimed 320 kbps from actual 128 kbps.
+static int mp3_probe_buffered_bitrate(streambridge_t *source) {
+	const size_t cap = 32 * 1024;
+	unsigned char *buf = malloc(cap);
+	if (!buf) {
+		return 0;
+	}
+	size_t got = streambridge_peek(source, buf, cap);
+	size_t at = 0;
+	if (got >= 10 && memcmp(buf, "ID3", 3) == 0) {
+		size_t tag = (((size_t)buf[6] & 0x7f) << 21) | (((size_t)buf[7] & 0x7f) << 14) |
+					 (((size_t)buf[8] & 0x7f) << 7) | ((size_t)buf[9] & 0x7f);
+		at = 10 + tag;
+	}
+	long total_kbps = 0;
+	int frames = 0;
+	while (at + 4 <= got && frames < 16) {
+		if (!drmp3_hdr_valid(buf + at)) {
+			at++;
+			continue;
+		}
+		int bytes = drmp3_hdr_frame_bytes(buf + at, 0) + drmp3_hdr_padding(buf + at);
+		if (bytes <= 0 || at + (size_t)bytes > got) {
+			break;
+		}
+		int kbps = (int)drmp3_hdr_bitrate_kbps(buf + at);
+		if (kbps <= 0) {
+			break;
+		}
+		total_kbps += kbps;
+		frames++;
+		at += (size_t)bytes;
+	}
+	free(buf);
+	return frames > 0 ? (int)(total_kbps / frames) : 0;
+}
+
 static decoder_t *decoder_open_buffered(const char *path, decode_format_t format) {
 	int duration = 0;
 	bool is_nct = nctteststream_owns(path);
@@ -1836,6 +1874,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		}
 		dec->channels = (int)dec->impl.mp3.channels;
 		dec->sample_rate = (int)dec->impl.mp3.sampleRate;
+		dec->bitrate_kbps = mp3_probe_buffered_bitrate(source);
 		dec->total_pcm_frames = dec->impl.mp3.totalPCMFrameCount != DRMP3_UINT64_MAX
 			? drmp3_get_pcm_frame_count(&dec->impl.mp3) : 0;
 		// Known Xing/LAME counts honour encoder delay/padding without a scan.

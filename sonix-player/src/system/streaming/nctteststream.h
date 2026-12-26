@@ -3,13 +3,26 @@
 
 #include "streambridge.h"
 #include "src/system/library/metadata.h"
+#include "src/system/streaming/nctflow_online.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 
 #define NCTTEST_URL_MAX 1024
 #define NCTTEST_CONFIG_FILENAME "nct-test-urls.ini"
-#define NCTTEST_TRACK_COUNT 2
+#define NCTTEST_TRACK_COUNT 16
+
+typedef struct {
+	char key[41];
+	char title[128];
+	char artist[96];
+	bool flac;
+} nctflow_track_t;
+
+typedef struct {
+	int count;
+	nctflow_track_t tracks[NCTTEST_TRACK_COUNT];
+} nctflow_list_t;
 
 typedef enum {
 	NCTTEST_CFG_OK = 0,
@@ -22,10 +35,24 @@ bool nctteststream_validate_url(const char *raw, char *out, size_t out_size);
 ncttest_cfg_status_t nctteststream_load_urls(char *mp3_url, size_t mp3_size, char *flac_url, size_t flac_size,
 											 char *error, size_t error_size);
 
+// Empty keys identify the two legacy test rows. Never expose media URLs to LVGL.
+ncttest_cfg_status_t nctteststream_list(nctflow_list_t *list, char *error, size_t error_size);
 bool nctteststream_owns(const char *path);
-bool nctteststream_queue(int start_index, char paths[NCTTEST_TRACK_COUNT][96],
+bool nctteststream_queue(int start_index, const nctflow_list_t *displayed,
+						 char paths[NCTTEST_TRACK_COUNT][96],
 						 const char *pointers[NCTTEST_TRACK_COUNT], int *queued, int *selected,
 						 char *error, size_t error_size);
+
+// Online Flow queue (strictly separated from v2 TSV/INI test playback).
+// Uses opaque .auto URIs finalized to .mp3/.flac inside nctteststream_prepare().
+bool nctteststream_queue_online(int start_index, const nctflow_list_t *displayed,
+								char paths[NCTTEST_TRACK_COUNT][96],
+								const char *pointers[NCTTEST_TRACK_COUNT], int *queued, int *selected,
+								char *error, size_t error_size);
+
+bool nctteststream_verify_audio_props(const char *path, bool is_lossy, int measured_kbps,
+									  int actual_sample_rate, int actual_bits,
+									  nctflow_audio_verify_t *out, char *error, size_t error_size);
 
 // Registered with device_state_add_prepare_cb() when the nctflow addon is on.
 bool nctteststream_prepare(char *path, size_t path_size);

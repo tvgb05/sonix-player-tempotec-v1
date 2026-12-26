@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Host integration harness for V1-NCT-PLAYBACK-01 (reuses tls_fixtures.py)."""
+"""Host integration harness for V1-NCT-FLOW-03 (reuses tls_fixtures.py)."""
 import argparse
+import json
 import pathlib
 import ssl
 import subprocess
@@ -9,7 +10,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import tls_fixtures
 
@@ -18,10 +19,12 @@ class NCTTestServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, mp3_bytes, flac_bytes, cert=None, key=None):
+    def __init__(self, mp3_bytes, mp3_128_bytes, flac_bytes, cert=None, key=None, role="primary"):
         super().__init__(("127.0.0.1", 0), NCTHandler)
         self.mp3_bytes = mp3_bytes
+        self.mp3_128_bytes = mp3_128_bytes
         self.flac_bytes = flac_bytes
+        self.role = role
         self.lock = threading.Lock()
         self.bytes_sent = {}
         self.mark_ts = {}
@@ -29,6 +32,17 @@ class NCTTestServer(ThreadingHTTPServer):
         self.eof_ms = {}
         self.req_counts = {}
         self.errors = []
+        self.seen_headers = []
+        self.cdn_b_headers = []
+        self.api_mode = "founder"
+        self.verify_mode = "ok"
+        self.cdn_b_base = ""
+        self.https_self_base = ""
+        self.expire_once_used = False
+        self.logout_calls = 0
+        self.force_logout_calls = 0
+        self.resolve_counts = {}
+        self.cdn_auth_hits = 0
         if cert:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
@@ -44,9 +58,28 @@ class NCTHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def _record_headers(self, path):
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        with self.server.lock:
+            self.server.seen_headers.append((path, hdrs.get("user-agent", ""), hdrs.get("x-app-key", ""), hdrs.get("x-os", "")))
+            if self.server.role == "cdn_b":
+                self.server.cdn_b_headers.append(hdrs)
+            if "authorization" in hdrs and path.startswith("/cdn/"):
+                self.server.cdn_auth_hits += 1
+
     def _bump_req(self, key):
         with self.server.lock:
             self.server.req_counts[key] = self.server.req_counts.get(key, 0) + 1
+
+    def _send_json(self, obj, status=200):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.wfile.flush()
 
     def _send_bytes(self, data, mime, status=200, key=None, rate_kbps=0, declared_len=None, drop_at=None):
         self.send_response(status)
@@ -88,12 +121,179 @@ class NCTHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    def _read_body(self):
+        clen = int(self.headers.get("Content-Length", "0"))
+        if clen <= 0:
+            return b""
+        return self.rfile.read(clen)
+
+    def _base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def _handle_song_detail(self, raw_key):
+        key = unquote(raw_key)
+        with self.server.lock:
+            self.server.resolve_counts[key] = self.server.resolve_counts.get(key, 0) + 1
+            rcount = self.server.resolve_counts[key]
+            cdn_b = self.server.cdn_b_base
+            https_self = self.server.https_self_base
+            expire_used = self.server.expire_once_used
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            self._send_json({"code": "SESSION_REVOKED"}, status=401)
+            return
+        base = self._base_url()
+        now_exp = int(time.time()) + 300
+        if key == "KeyMixedA":
+            self._send_json({"data": {"key": "KeyMixedA", "durationSec": 68, "isVip": True, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/flac?id=on_flac"},
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 320, "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/mp3?id=on_mp3_320"},
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 128, "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/mp3_128?id=on_mp3_128"},
+            ]}})
+        elif key == "KeyMixeda":
+            self._send_json({"data": {"key": "KeyMixeda", "durationSec": 68, "streamUrls": [
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 320, "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/mp3?id=on_lower_a"},
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 128, "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/mp3_128"},
+            ]}})
+        elif key == "KeyOnly128":
+            self._send_json({"data": {"key": "KeyOnly128", "durationSec": 65, "streamUrls": [
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 128, "sampleRate": 44100, "durationSec": 65, "expiresAt": now_exp, "url": f"{base}/cdn/mp3_128"},
+            ]}})
+        elif key == "KeyDownloadOnly":
+            self._send_json({"data": {"key": "KeyDownloadOnly", "durationSec": 68, "downloadUrls": [
+                {"format": "flac", "mime": "audio/flac", "url": f"{base}/cdn/flac"},
+            ]}})
+        elif key == "KeyPreview30":
+            self._send_json({"data": {"key": "KeyPreview30", "isVip": True, "label": "SQ", "durationSec": 210, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "streamDurationSec": 30, "url": f"{base}/cdn/flac"},
+            ]}})
+        elif key == "KeyPreviewFlag":
+            self._send_json({"data": {"key": "KeyPreviewFlag", "isVip": True, "isPreview": True, "durationSec": 68, "streamUrls": [
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 320, "url": f"{base}/cdn/mp3"},
+            ]}})
+        elif key == "KeyHLS":
+            self._send_json({"data": {"key": "KeyHLS", "durationSec": 68, "streamUrls": [
+                {"format": "hls", "mime": "application/vnd.apple.mpegurl", "url": f"{base}/cdn/master.m3u8"},
+            ]}})
+        elif key == "KeyDRM":
+            self._send_json({"data": {"key": "KeyDRM", "drm": True, "drmScheme": "widevine", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "url": f"{base}/cdn/flac"},
+            ]}})
+        elif key == "KeyFake320":
+            self._send_json({"data": {"key": "KeyFake320", "durationSec": 65, "streamUrls": [
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 320, "sampleRate": 44100, "durationSec": 65, "expiresAt": now_exp, "url": f"{base}/cdn/mp3_128?id=fake320"},
+            ]}})
+        elif key == "KeyExpireOnce":
+            if rcount == 1 and not expire_used:
+                url = f"{base}/cdn/expire_once"
+            else:
+                url = f"{base}/cdn/flac?id=expire_recovered"
+            self._send_json({"data": {"key": "KeyExpireOnce", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": url},
+            ]}})
+        elif key == "KeyExpireAlways":
+            self._send_json({"data": {"key": "KeyExpireAlways", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/expire_always"},
+            ]}})
+        elif key == "KeyRedirectXOrigin":
+            self._send_json({"data": {"key": "KeyRedirectXOrigin", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/cdn/redir_to_b"},
+            ]}})
+        elif key == "KeyOverlongUrl":
+            pad = "a" * 1200
+            self._send_json({"data": {"key": "KeyOverlongUrl", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "url": f"{base}/cdn/flac?p={pad}"},
+            ]}})
+        elif key == "KeyHttpsFlac":
+            self._send_json({"data": {"key": "KeyHttpsFlac", "durationSec": 68, "streamUrls": [
+                {"format": "flac", "mime": "audio/flac", "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{https_self}/cdn/flac"},
+            ]}})
+        elif key == "KeySlowMP3":
+            self._send_json({"data": {"key": "KeySlowMP3", "durationSec": 68, "streamUrls": [
+                {"format": "mp3", "mime": "audio/mpeg", "bitrateKbps": 320, "sampleRate": 44100, "durationSec": 68, "expiresAt": now_exp, "url": f"{base}/slow/mp3?id=on_slow_mp3&rate_kbps=400"},
+            ]}})
+        else:
+            self._send_json({"code": "NOT_FOUND"}, status=404)
+
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        p = parsed.path
+        self._record_headers(p)
+        body = self._read_body()
+        try:
+            if p == "/v1/user/login/loginByAccount":
+                with self.server.lock:
+                    mode = self.server.api_mode
+                if mode == "login_slow":
+                    time.sleep(0.45)
+                    mode = "founder"
+                if mode == "bad_creds":
+                    self._send_json({"code": "INVALID_CREDENTIALS"}, status=401)
+                elif mode == "otp":
+                    self._send_json({"code": "OTP_REQUIRED"}, status=403)
+                elif mode == "device_limit":
+                    self._send_json({"code": "DEVICE_LIMIT"}, status=403)
+                elif mode == "clock_skew":
+                    self._send_json({"code": "CLOCK_SKEW"}, status=403)
+                elif mode == "login_500":
+                    self._send_json({"code": "SERVER_ERROR"}, status=500)
+                else:
+                    tok = {
+                        "founder": "tok_founder_001",
+                        "flow_vip": "tok_flow_002",
+                        "generic_vip": "tok_gen_003",
+                    }.get(mode, "tok_founder_001")
+                    self._send_json({"code": 0, "data": {
+                        "sessionToken": tok,
+                        "displayName": f"User-{mode}",
+                        "sessionExpiresAt": int(time.time()) + 86400,
+                    }})
+                return
+            if p == "/v1/user/login/logOut":
+                with self.server.lock:
+                    self.server.logout_calls += 1
+                self._send_json({"code": 0})
+                return
+            if "force" in p.lower() and "logout" in p.lower():
+                with self.server.lock:
+                    self.server.force_logout_calls += 1
+                self._send_json({"code": "FORBIDDEN"}, status=403)
+                return
+            self._send_json({"code": "NOT_FOUND"}, status=404)
+        except Exception as exc:
+            with self.server.lock:
+                self.server.errors.append(repr(exc))
+
     def do_GET(self):
         parsed = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         p = parsed.path
         key = q.get("id")
+        self._record_headers(p)
         try:
+            if p == "/__set":
+                with self.server.lock:
+                    if "api_mode" in q:
+                        self.server.api_mode = q["api_mode"]
+                    if "verify_mode" in q:
+                        self.server.verify_mode = q["verify_mode"]
+                    if q.get("reset_counts") == "1":
+                        self.server.resolve_counts.clear()
+                        self.server.expire_once_used = False
+                        self.server.logout_calls = 0
+                self._send_bytes(b"ok\n", "application/octet-stream", 200)
+                return
+            if p == "/__api_stats":
+                with self.server.lock:
+                    info = {
+                        "logout_calls": self.server.logout_calls,
+                        "force_logout_calls": self.server.force_logout_calls,
+                        "expire_once_hits": self.server.req_counts.get("expire_once", 0),
+                        "expire_always_hits": self.server.req_counts.get("expire_always", 0),
+                        "cdn_auth_hits": self.server.cdn_auth_hits,
+                    }
+                self._send_json(info)
+                return
             if p == "/__mark":
                 k = q.get("key", "")
                 with self.server.lock:
@@ -109,10 +309,75 @@ class NCTHandler(BaseHTTPRequestHandler):
                 body = f"{b} {fb:.1f} {e:.1f}\n".encode("ascii")
                 self._send_bytes(body, "application/octet-stream", 200)
                 return
-            if p == "/mp3":
+
+            # Mock NCT Flow API endpoints
+            if p == "/v1/user/account/info":
+                with self.server.lock:
+                    vmode = self.server.verify_mode
+                auth = self.headers.get("Authorization", "")
+                if vmode == "revoked_401" or not auth.startswith("Bearer "):
+                    self._send_json({"code": "SESSION_REVOKED"}, status=401)
+                elif vmode == "transient_503":
+                    self._send_json({"code": "UNAVAILABLE"}, status=503)
+                elif vmode == "logged_out_elsewhere":
+                    self._send_json({"data": {"loggedOutElsewhere": True}})
+                else:
+                    is_gen = auth.endswith("tok_gen_003")
+                    self._send_json({"data": {
+                        "displayName": "VerifiedUser",
+                        "isVip": is_gen,
+                        "sessionExpiresAt": int(time.time()) + 86400,
+                    }})
+                return
+            if p == "/v1/vip/early":
+                auth = self.headers.get("Authorization", "")
+                if auth.endswith("tok_founder_001"):
+                    self._send_json({"data": {"earlyUser": True, "founderNo": 42}})
+                else:
+                    self._send_json({"data": {"earlyUser": False, "founderNo": 0}})
+                return
+            if p == "/v1/vip/grant":
+                auth = self.headers.get("Authorization", "")
+                if auth.endswith("tok_flow_002"):
+                    self._send_json({"data": {"flowVip": True, "grantActive": True}})
+                else:
+                    self._send_json({"data": {"flowVip": False, "grantActive": False}})
+                return
+            if p.startswith("/v1/song/detail/"):
+                self._handle_song_detail(p[len("/v1/song/detail/"):])
+                return
+
+            # CDN endpoints
+            if p == "/cdn/expire_once":
+                self._bump_req("expire_once")
+                with self.server.lock:
+                    self.server.expire_once_used = True
+                self._send_bytes(b"expired", "text/plain", status=403)
+                return
+            if p == "/cdn/expire_always":
+                self._bump_req("expire_always")
+                self._send_bytes(b"expired", "text/plain", status=403)
+                return
+            if p == "/cdn/redir_to_b":
+                self.send_response(302)
+                self.send_header("Location", f"{self.server.cdn_b_base}/b/flac")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if p == "/b/flac":
+                self._send_bytes(self.server.flac_bytes, "audio/flac", key="cdn_b_flac")
+                return
+            if p == "/cdn/master.m3u8":
+                self._send_bytes(b"#EXTM3U\n", "application/vnd.apple.mpegurl", status=200)
+                return
+            if p == "/mp3" or p == "/cdn/mp3":
                 self._bump_req("mp3")
                 self._send_bytes(self.server.mp3_bytes, "audio/mpeg", key=key)
-            elif p == "/flac":
+            elif p == "/cdn/mp3_128":
+                self._bump_req("mp3_128")
+                self._send_bytes(self.server.mp3_128_bytes, "audio/mpeg", key=key)
+            elif p == "/flac" or p == "/cdn/flac":
                 self._bump_req("flac")
                 self._send_bytes(self.server.flac_bytes, "audio/flac", key=key)
             elif p == "/slow/mp3":
@@ -149,7 +414,7 @@ class NCTHandler(BaseHTTPRequestHandler):
                 self.server.errors.append(repr(exc))
 
 
-def start_tls(mp3_bytes, flac_bytes, tmpdir):
+def start_tls(mp3_bytes, mp3_128_bytes, flac_bytes, tmpdir):
     certs = {
         "self_signed": (tls_fixtures.GOOD_CERT, tls_fixtures.GOOD_KEY),
         "wrong_host": (tls_fixtures.WRONG_NAME_CERT, tls_fixtures.WRONG_NAME_KEY),
@@ -161,7 +426,7 @@ def start_tls(mp3_bytes, flac_bytes, tmpdir):
         kp = pathlib.Path(tmpdir) / f"{name}.key"
         cp.write_text(cert, encoding="utf-8")
         kp.write_text(key, encoding="utf-8")
-        srv = NCTTestServer(mp3_bytes, flac_bytes, str(cp), str(kp))
+        srv = NCTTestServer(mp3_bytes, mp3_128_bytes, flac_bytes, str(cp), str(kp), role=name)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         servers.append(srv)
     return servers
@@ -180,9 +445,45 @@ def check_language_files():
         "nctflow_config_missing",
         "nctflow_config_invalid",
         "nctflow_config_hint",
+        "nctflow_source_missing",
+        "nctflow_source_expired",
         "nctflow_stream_failed",
         "nctflow_stream_timeout",
         "nctflow_codec_mismatch",
+        "nctflow_mode",
+        "nctflow_mode_online",
+        "nctflow_mode_test",
+        "nctflow_quality",
+        "nctflow_q_mp3_320",
+        "nctflow_q_flac_only",
+        "nctflow_q_prefer_flac",
+        "nctflow_account",
+        "nctflow_phone",
+        "nctflow_not_set",
+        "nctflow_sign_in",
+        "nctflow_verify_session",
+        "nctflow_sign_out",
+        "nctflow_service_unavailable",
+        "nctflow_state_signed_out",
+        "nctflow_state_unverified",
+        "nctflow_state_founder",
+        "nctflow_state_flow_vip",
+        "nctflow_no_entitlement",
+        "nctflow_login_required",
+        "nctflow_store_internal",
+        "nctflow_store_ram",
+        "nctflow_err_bad_phone",
+        "nctflow_err_bad_credentials",
+        "nctflow_err_otp_required",
+        "nctflow_err_device_limit",
+        "nctflow_err_clock_skew",
+        "nctflow_err_session_revoked",
+        "nctflow_err_network",
+        "nctflow_manifest_unsupported",
+        "nctflow_drm_unsupported",
+        "nctflow_preview_only",
+        "nctflow_quality_unavailable",
+        "nctflow_quality_mismatch",
     ]
     files = sorted(lang_dir.glob("*.ini"))
     assert len(files) == 11, f"expected 11 language ini files, got {len(files)}"
@@ -218,14 +519,20 @@ def main():
 
     media_dir = pathlib.Path(args.media_dir).resolve()
     mp3_bytes = (media_dir / "test-mp3-320.mp3").read_bytes()
+    mp3_128_bytes = (media_dir / "test-mp3-128.mp3").read_bytes()
     flac_bytes = (media_dir / "test-flac-44100-16.flac").read_bytes()
 
-    http_srv = NCTTestServer(mp3_bytes, flac_bytes)
+    http_srv = NCTTestServer(mp3_bytes, mp3_128_bytes, flac_bytes, role="primary")
+    cdn_b_srv = NCTTestServer(mp3_bytes, mp3_128_bytes, flac_bytes, role="cdn_b")
+    http_srv.cdn_b_base = f"http://127.0.0.1:{cdn_b_srv.server_port}"
     t_http = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    t_b = threading.Thread(target=cdn_b_srv.serve_forever, daemon=True)
     t_http.start()
+    t_b.start()
     try:
         with tempfile.TemporaryDirectory(prefix="sonix-ncttest-") as tmpdir:
-            tls_srvs = start_tls(mp3_bytes, flac_bytes, tmpdir)
+            tls_srvs = start_tls(mp3_bytes, mp3_128_bytes, flac_bytes, tmpdir)
+            http_srv.https_self_base = f"https://127.0.0.1:{tls_srvs[0].server_port}"
             try:
                 tls_urls = [f"https://127.0.0.1:{s.server_port}" for s in tls_srvs]
                 cmd = [
@@ -237,7 +544,7 @@ def main():
                     str(args.mp3_frames),
                     str(args.flac_frames),
                 ]
-                res = subprocess.run(cmd, text=True, capture_output=True, timeout=120)
+                res = subprocess.run(cmd, text=True, capture_output=True, timeout=180)
             finally:
                 for s in tls_srvs:
                     s.shutdown()
@@ -246,26 +553,46 @@ def main():
         sys.stdout.write(res.stdout)
         sys.stderr.write(res.stderr)
         assert not http_srv.errors, http_srv.errors
+        assert not cdn_b_srv.errors, cdn_b_srv.errors
         for s in tls_srvs:
             assert not s.errors, s.errors
         if res.returncode != 0:
             raise SystemExit(res.returncode)
 
-        # Verify no retry storm on error endpoints (each error fetched exactly once).
+        # Verify zero Android impersonation headers and zero force-logout calls.
+        for path, ua, xapp, xos in http_srv.seen_headers:
+            assert "okhttp" not in ua.lower(), f"Android UA leak on {path}: {ua}"
+            assert "flow-android" not in xapp.lower(), f"Android app key leak on {path}: {xapp}"
+            assert "android" not in xos.lower(), f"Android X-OS leak on {path}: {xos}"
+        assert http_srv.force_logout_calls == 0, f"Unexpected force logout calls: {http_srv.force_logout_calls}"
+
+        # Verify cross-origin redirect stripped sensitive headers on CDN B.
+        assert cdn_b_srv.cdn_b_headers, "Expected cross-origin redirect hit on CDN B"
+        for hdrs in cdn_b_srv.cdn_b_headers:
+            for secret_h in ("authorization", "cookie", "proxy-authorization", "x-auth-token", "x-session-token", "x-access-token", "x-token"):
+                assert secret_h not in hdrs, f"Cross-origin redirect leaked header {secret_h} to CDN B"
+
+        # Verify no retry storm on error endpoints or expired URLs.
         for k in ("e404", "ehtml", "egarb", "edrop", "estop"):
             assert http_srv.req_counts.get(k, 0) == 1, f"{k} req_count={http_srv.req_counts.get(k, 0)}"
-        # Verify canceled rapid-switch transfer stopped before sending the whole file.
+        assert http_srv.req_counts.get("expire_once", 0) == 1, f"expire_once={http_srv.req_counts.get('expire_once', 0)}"
+        assert http_srv.req_counts.get("expire_always", 0) == 2, f"expire_always={http_srv.req_counts.get('expire_always', 0)} (expected 1 initial + 1 retry)"
+
         print(f"REQ_COUNTS: {http_srv.req_counts}")
+        print(f"CDN_AUTH_HITS: {http_srv.cdn_auth_hits}, CDN_B_HITS: {len(cdn_b_srv.cdn_b_headers)}")
         print(f"SERVER_BYTES_SENT: {http_srv.bytes_sent}")
         print(f"SERVER_FIRST_BYTE_MS: {http_srv.first_byte_ms}")
         print(f"SERVER_EOF_MS: {http_srv.eof_ms}")
         assert http_srv.bytes_sent.get("estop", 0) < len(mp3_bytes), "Stop while buffering did not abort transfer"
         check_language_files()
-        print("PASS server-side checks: no retry storms, stop aborted transfer early, zero errors")
+        print("PASS server-side checks: no Android spoofing, no cross-origin header leak, no force-logout, no retry storms, stop aborted early, zero errors")
     finally:
         http_srv.shutdown()
         http_srv.server_close()
+        cdn_b_srv.shutdown()
+        cdn_b_srv.server_close()
         t_http.join(timeout=2)
+        t_b.join(timeout=2)
 
 
 if __name__ == "__main__":

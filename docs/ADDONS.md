@@ -17,7 +17,7 @@ the section heading on the Plugins page.
 
 | Section | Module (id) | What switching it off removes |
 | --- | --- | --- |
-| Streaming services | `tidal`, `qobuz`, `podcasts`, `podcastcatcher`, `radio`, `soundcloud`, `subsonic`, `jellyfin`, `nctflow` | The service's pages and its Streaming tile or list row. (`tidal` and `qobuz` also require API keys, which can be extracted on-device via **Set up from stock firmware**; see [qobuz-stock-firmware.md](qobuz-stock-firmware.md). See [soundcloud.md](soundcloud.md) for SoundCloud setup and [jellyfin.md](jellyfin.md) for Jellyfin setup. `nctflow` is an opt-in controlled Test Playback prototype; see [nct-test-urls.example.ini](nct-test-urls.example.ini).) |
+| Streaming services | `tidal`, `qobuz`, `podcasts`, `podcastcatcher`, `radio`, `soundcloud`, `subsonic`, `jellyfin`, `nctflow` | The service's pages and its Streaming tile or list row. (`tidal` and `qobuz` also require API keys, which can be extracted on-device via **Set up from stock firmware**; see [qobuz-stock-firmware.md](qobuz-stock-firmware.md). See [soundcloud.md](soundcloud.md) for SoundCloud setup and [jellyfin.md](jellyfin.md) for Jellyfin setup. `nctflow` is an opt-in [Flow playback prototype](#flow-playback-v2).) |
 | Earbuds | `airpods` | The AirPods worker and its page. |
 | Library | `ebook` | The Books shelf and the EPUB reader (home Books tile). |
 | Player | `coverflow` | The album carousel and its larger cover cache. |
@@ -31,6 +31,81 @@ the section heading on the Plugins page.
 Not every feature is a module. Cover Flow's own layout switch, Audiobooks, the
 sleep timer and artwork are not gated. Modules that the fork does not ship are
 not listed.
+
+## Flow Playback v2
+
+Enable **NCT Flow** under Add-ons and open it from Streaming. The player
+matches a Flow share key and codec to an audio source you supply. A share
+link alone cannot grant playback. This build does not log in, use a phone
+session, obtain VIP URLs, or call the classic NCT service.
+
+Copy both sample files from [nct-flow](nct-flow/) to the root of the microSD.
+The examples use synthetic tones. Replace the example IP in the sources file
+with the address of your test host. From the repository root run the existing
+fixture server on that host, using its LAN address in place of 192.0.2.1.
+
+```sh
+python3 tools/nct-test-media/generate_and_serve.py --out-dir ../nct-media --host 192.0.2.1 --port 8080
+```
+
+Use UTF-8, one row per line, four fields separated by **tabs**, and less
+than 8192 bytes per file. Lines starting with `#` are comments.
+
+| File | First field | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| [nct-flow.tsv](nct-flow/nct-flow.tsv) | Flow song link or key | Title | Artist | `mp3` or `flac` |
+| [nct-flow-sources.tsv](nct-flow/nct-flow-sources.tsv) | Key only | `mp3` or `flac` | Unix expiry in seconds | Direct audio URL |
+
+- Use up to 16 entries. Keys are case-sensitive and allow 1–40 ASCII letters,
+  digits, underscores or hyphens. A key and codec pair must be unique. Titles
+  can use up to 127 bytes and artists up to 95 bytes.
+- The player keeps the key from `https://flow-share.nct.vn/s/song/KEY` and
+  ignores the query and fragment. The original file stays unchanged on the card.
+  Prefer bare keys for privacy.
+- Use audio you are authorized to play. Prefer HTTPS. HTTP is useful for test
+  tones on a trusted LAN. URLs must fit in 1023 bytes. Keep credentials, session
+  tokens and private links off the card and out of version control.
+- Use 0 for test sources without expiry. A positive expiry needs a correct device
+  clock. The player checks the mapping when selected and again before opening
+  each stream. Replace expired mappings on the card, then play again. Reopen
+  the page to reload a changed playlist.
+- If the playlist is absent, the original [test INI](nct-test-urls.example.ini)
+  still works. An invalid playlist or missing mapping never selects a legacy
+  track in its place.
+
+Run `make -C sonix-player/tests ncttest NCT_MEDIA_DIR=/path/to/nct-media`
+with the generated fixtures to exercise both formats on a supported host.
+
+## NCT Flow Online Client (v3)
+
+Version 3 (`V1-NCT-FLOW-03`) keeps **Flow Playback v2** intact under the
+**Test (TSV/INI)** mode and adds a strictly separated **Online** mode with:
+
+- **Account** screen: Vietnam phone normalization (`0...`, `+84...`, `84...`),
+  masked password entry (never saved, never pre-filled, scrubbed immediately on
+  submit/cancel/unload), async worker (non-blocking LVGL), and explicit state
+  reporting (signed out, checking, session unverified, Founder VIP, Flow VIP,
+  no entitlement, OTP required, device limit, clock skew, session revoked,
+  transient network error, and service unavailable).
+- **Quality** selector: **MP3 320**, **FLAC**, and **Auto FLAC/320** (never
+  downgrades to 128 kbps). Online tracks queue as `.auto` and finalize to
+  `.mp3` or `.flac` before `decoder_open()` runs; buffered MP3 bitrate is
+  measured directly from frame headers so fake-320 streams are caught.
+- **Session security**: session tokens (never passwords, phone numbers, or
+  media URLs) are persisted only to internal storage next to `device_config.ini`
+  (`/usr/data/nctflow-session.json`, mode `0600`, `O_NOFOLLOW | O_CLOEXEC`,
+  atomic rename) — never to the microSD card — and start as *unverified* on
+  restart until re-checked with the server. RAM-only fallback is used when
+  internal storage is unavailable. Sensitive headers are stripped on
+  cross-origin HTTP redirects, and expired CDN URLs retry at most once without
+  logging out.
+- **Current production status**: this firmware ships **without** an officially
+  authorized V1 client contract and does **not** embed extracted APK secrets or
+  impersonate Android (`flow-android`, `X-OS: android`, `okhttp/4.12.0`). On a
+  real device, Online mode therefore reports *unavailable* honestly and never
+  fakes login success or falls back to TSV/INI test playback. See
+  [docs/nct-flow/README.md](nct-flow/README.md) for usage, rollback to v2, and
+  host mock testing instructions.
 
 ## The podcast catcher (opt-in)
 

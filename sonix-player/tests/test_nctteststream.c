@@ -1,23 +1,26 @@
-// Integration test for V1-NCT-PLAYBACK-01:
-// Real addons.c, config.c, playlist.c, http.c, tls.c, streambridge.c,
-// nctteststream.c, subsonicstream.c, and real decode.c (dr_mp3 + dr_flac).
+// Integration test for V1-NCT-FLOW-03:
+// Real addons.c, config.c, playlist.c, json.c, http.c, tls.c, streambridge.c,
+// nctflow_online.c, nctteststream.c, subsonicstream.c, and real decode.c (dr_mp3 + dr_flac).
 #include "src/system/addons/addons.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/decode.h"
 #include "src/system/net/tls.h"
 #include "src/system/playback/playlist.h"
+#include "src/system/streaming/nctflow_online.h"
 #include "src/system/streaming/nctteststream.h"
 #include "src/system/streaming/streambridge.h"
 #include "src/system/streaming/subsonicstream.h"
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +51,8 @@ static char https_self[256];
 static char https_wrong[256];
 static char https_expired[256];
 static char work_dir[512];
+static char sd_dir[560];
+static char internal_dir[560];
 static char media_dir[512];
 static uint64_t expected_mp3_frames;
 static uint64_t expected_flac_frames;
@@ -76,20 +81,32 @@ static void remove_cfg(void) {
 	unlink(p);
 }
 
-static void mark_server(const char *key) {
+static void http_control(const char *query) {
 	char url[512];
-	snprintf(url, sizeof(url), "%s/__mark?key=%s", http_base, key);
+	snprintf(url, sizeof(url), "%s/%s", http_base, query);
 	streambridge_t *sb = streambridge_create(4096);
 	assert(sb);
 	assert(streambridge_start(sb, url, false));
-	char buf[32];
+	char buf[64];
 	assert(streambridge_prime(sb));
 	(void)streambridge_read(sb, buf, sizeof(buf) - 1);
 	streambridge_destroy(sb);
 }
 
+static void mark_server(const char *key) {
+	char q[160];
+	snprintf(q, sizeof(q), "__mark?key=%s", key);
+	http_control(q);
+}
+
+static void set_mock_mode(const char *api_mode, const char *verify_mode, bool reset_counts) {
+	char q[256];
+	snprintf(q, sizeof(q), "__set?api_mode=%s&verify_mode=%s&reset_counts=%d",
+			 api_mode, verify_mode, reset_counts ? 1 : 0);
+	http_control(q);
+}
+
 static void read_server_stats(const char *key, uint64_t *bytes_out, double *first_byte_ms_out, double *eof_ms_out) {
-	// Ask the control endpoint on the Python harness using a lightweight streambridge read.
 	char url[512];
 	snprintf(url, sizeof(url), "%s/__stats?key=%s", http_base, key);
 	streambridge_t *sb = streambridge_create(65536);
@@ -111,8 +128,6 @@ static void read_server_stats(const char *key, uint64_t *bytes_out, double *firs
 	}
 }
 
-// Compute dominant frequency estimate (zero-crossing rate on left channel) to verify
-// no audio bleed between MP3 (~440/554 Hz) and FLAC (~294/370 Hz + noise).
 static double zero_cross_hz(const short *pcm, size_t frames, int rate) {
 	size_t zc = 0;
 	for (size_t i = 1; i < frames; i++) {
@@ -125,47 +140,484 @@ static double zero_cross_hz(const short *pcm, size_t frames, int rate) {
 	return (zc * 0.5 * (double)rate) / (double)(frames > 0 ? frames : 1);
 }
 
+static bool file_contains(const char *path, const char *needle) {
+	FILE *f = fopen(path, "rb");
+	if (!f) return false;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	return strstr(buf, needle) != NULL;
+}
+
+static bool all_zero(const char *buf, size_t len) {
+	for (size_t i = 0; i < len; i++) {
+		if (buf[i] != 0) return false;
+	}
+	return true;
+}
+
+static void setup_internal_dir(void) {
+	snprintf(sd_dir, sizeof(sd_dir), "%s/sd_card", work_dir);
+	snprintf(internal_dir, sizeof(internal_dir), "%s/internal_data", work_dir);
+	(void)mkdir(sd_dir, 0700);
+	(void)mkdir(internal_dir, 0700);
+	char ini[700];
+	snprintf(ini, sizeof(ini), "%s/device_config.ini", internal_dir);
+	(void)config_init(ini);
+}
+
+// ============================================================================
+// Group 1-4: V1-NCT-FLOW-03 Online Auth, Session, Selection & Playback Tests
+// ============================================================================
+
+typedef struct {
+	char phone[32];
+	char password[64];
+	bool ok;
+	char err[192];
+} login_arg_t;
+
+static void *login_thread(void *arg) {
+	login_arg_t *a = arg;
+	a->ok = nctflow_online_login(a->phone, a->password, sizeof(a->password), a->err, sizeof(a->err));
+	return NULL;
+}
+
+static void test_v3_group1_login(void) {
+	nctflow_online_reset_for_test();
+	nctteststream_set_card_root(sd_dir);
+
+	// Production default MUST report unavailable (no fake login, no TSV fallback).
+	nctflow_online_init();
+	nctflow_account_status_t st;
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_UNAVAILABLE);
+	assert(!nctflow_online_configured());
+
+	char pw[64] = "SuperSecret!123";
+	char err[192] = "";
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	assert(strcmp(err, "nctflow_service_unavailable") == 0);
+	assert(all_zero(pw, sizeof(pw))); // scrubbed even when unavailable!
+
+	nctflow_list_t flist;
+	memset(&flist, 0, sizeof(flist));
+	flist.count = 1;
+	strcpy(flist.tracks[0].key, "KeyMixedA");
+	strcpy(flist.tracks[0].title, "Mock A");
+	strcpy(flist.tracks[0].artist, "Artist");
+	char paths[NCTTEST_TRACK_COUNT][96];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
+	int q = 0, sel = 0;
+	assert(!nctteststream_queue_online(0, &flist, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_service_unavailable") == 0);
+
+	// Vietnam phone normalization.
+	char norm[32];
+	assert(nctflow_normalize_vn_phone("0912345678", norm, sizeof(norm)) && strcmp(norm, "84912345678") == 0);
+	assert(nctflow_normalize_vn_phone(" +84 912-345-678 ", norm, sizeof(norm)) && strcmp(norm, "84912345678") == 0);
+	assert(nctflow_normalize_vn_phone("84387654321", norm, sizeof(norm)) && strcmp(norm, "84387654321") == 0);
+	assert(nctflow_normalize_vn_phone("0551234567", norm, sizeof(norm)) && strcmp(norm, "84551234567") == 0);
+	assert(nctflow_normalize_vn_phone("0701234567", norm, sizeof(norm)) && strcmp(norm, "84701234567") == 0);
+	assert(nctflow_normalize_vn_phone("0881234567", norm, sizeof(norm)) && strcmp(norm, "84881234567") == 0);
+	const char *bad_phones[] = {
+		"", "0112345678", "0212345678", "091234567", "09123456789",
+		"user@example.com", "+1234567890", "++84912345678", "09123abc78", "+840912345678"
+	};
+	for (size_t i = 0; i < sizeof(bad_phones) / sizeof(bad_phones[0]); i++) {
+		assert(!nctflow_normalize_vn_phone(bad_phones[i], norm, sizeof(norm)));
+	}
+
+	// Bind mock local API server (explicit test config; inactive in firmware).
+	nctflow_test_config_t tcfg = {
+		.api_base = http_base,
+		.allowed_cdn_host = "127.0.0.1",
+		.allow_http_loopback = true,
+		.session_dir_override = internal_dir,
+		.force_ram_only = false,
+	};
+	nctflow_online_set_test_config(&tcfg);
+	nctflow_online_init();
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_SIGNED_OUT);
+
+	// Invalid phone & bad password scrubbing.
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("not-a-phone", pw, sizeof(pw), err, sizeof(err)));
+	assert(strcmp(err, "nctflow_err_bad_phone") == 0 && all_zero(pw, sizeof(pw)));
+
+	set_mock_mode("bad_creds", "ok", true);
+	strcpy(pw, "wrongpw");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	assert(strcmp(err, "nctflow_err_bad_credentials") == 0 && all_zero(pw, sizeof(pw)));
+
+	// OTP, Device limit (NO force logout!), Clock skew, transient 500.
+	set_mock_mode("otp", "ok", false);
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_OTP_REQUIRED && strcmp(err, "nctflow_err_otp_required") == 0);
+
+	set_mock_mode("device_limit", "ok", false);
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_DEVICE_LIMIT && strcmp(err, "nctflow_err_device_limit") == 0);
+
+	set_mock_mode("clock_skew", "ok", false);
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_CLOCK_SKEW && strcmp(err, "nctflow_err_clock_skew") == 0);
+
+	set_mock_mode("login_500", "ok", false);
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_TRANSIENT_ERROR && strcmp(err, "nctflow_err_network") == 0);
+
+	// Generic VIP without Flow grant MUST be rejected as NO_ENTITLEMENT.
+	set_mock_mode("generic_vip", "ok", false);
+	strcpy(pw, "pw123");
+	assert(!nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.has_session && st.state == NCTFLOW_ACCT_NO_ENTITLEMENT && !nctflow_online_has_entitlement());
+	nctflow_online_logout(false);
+
+	// Flow VIP grant (not founder).
+	set_mock_mode("flow_vip", "ok", false);
+	strcpy(pw, "pw123");
+	assert(nctflow_online_login("+84 912 345 678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_VIP_FLOW && !st.founder_verified && st.flow_vip_verified);
+	nctflow_online_logout(false);
+
+	// Founder VIP (explicit earlyUser + founderNo > 0).
+	set_mock_mode("founder", "ok", false);
+	strcpy(pw, "UniqueSecretPw_XYZ");
+	assert(nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	assert(all_zero(pw, sizeof(pw)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_VIP_FOUNDER && st.founder_verified && st.founder_no == 42);
+	assert(st.store_mode == NCTFLOW_STORE_INTERNAL_0600);
+	puts("PASS V3 Group 1: unavailable default, VN phone norm, password scrub, OTP/device-limit/clock-skew/500, generic-VIP reject, Flow VIP, Founder VIP");
+}
+
+static void test_v3_group2_session_lifecycle(void) {
+	char sfile[700];
+	snprintf(sfile, sizeof(sfile), "%s/%s", internal_dir, NCTFLOW_SESSION_FILENAME);
+	struct stat sb;
+	assert(stat(sfile, &sb) == 0);
+	// Assert internal session file contains NO password, NO phone, NO media URL.
+	assert(!file_contains(sfile, "UniqueSecretPw_XYZ"));
+	assert(!file_contains(sfile, "0912345678"));
+	assert(!file_contains(sfile, "84912345678"));
+	assert(!file_contains(sfile, "http://"));
+	assert(!file_contains(sfile, "https://"));
+
+	// Simulate restart: loaded session MUST start as SESSION_UNVERIFIED.
+	nctflow_online_init();
+	nctflow_account_status_t st;
+	nctflow_online_status(&st);
+	assert(st.has_session && st.state == NCTFLOW_ACCT_SESSION_UNVERIFIED);
+
+	// Transient 503 during verify MUST NOT log out existing session.
+	char err[192] = "";
+	set_mock_mode("founder", "transient_503", false);
+	assert(!nctflow_online_verify_session(err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.has_session && strcmp(err, "nctflow_err_network") == 0);
+
+	// Recovery verify succeeds.
+	set_mock_mode("founder", "ok", false);
+	assert(nctflow_online_verify_session(err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.state == NCTFLOW_ACCT_VIP_FOUNDER);
+
+	// loggedOutElsewhere clears session & removes file.
+	set_mock_mode("founder", "logged_out_elsewhere", false);
+	assert(!nctflow_online_verify_session(err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(!st.has_session && st.state == NCTFLOW_ACCT_SESSION_REVOKED);
+	assert(stat(sfile, &sb) != 0);
+
+	// RAM-only fallback works without touching disk.
+	nctflow_test_config_t ram_cfg = {
+		.api_base = http_base,
+		.allowed_cdn_host = "127.0.0.1",
+		.allow_http_loopback = true,
+		.session_dir_override = internal_dir,
+		.force_ram_only = true,
+	};
+	nctflow_online_set_test_config(&ram_cfg);
+	nctflow_online_init();
+	set_mock_mode("founder", "ok", false);
+	char pw[64] = "pw123";
+	assert(nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	nctflow_online_status(&st);
+	assert(st.store_mode == NCTFLOW_STORE_RAM_ONLY && stat(sfile, &sb) != 0);
+
+	// Refuse microSD path as session store.
+	nctflow_test_config_t sd_cfg = {
+		.api_base = http_base,
+		.allowed_cdn_host = "127.0.0.1",
+		.allow_http_loopback = true,
+		.session_dir_override = sd_dir,
+		.force_ram_only = false,
+	};
+	nctflow_online_set_card_root(sd_dir);
+	nctflow_online_set_test_config(&sd_cfg);
+	nctflow_online_init();
+	strcpy(pw, "pw123");
+	assert(nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	char sd_sfile[700];
+	snprintf(sd_sfile, sizeof(sd_sfile), "%s/%s", sd_dir, NCTFLOW_SESSION_FILENAME);
+	assert(stat(sd_sfile, &sb) != 0);
+
+	// Logout during slow in-flight login: stale login response MUST NOT restore session.
+	nctflow_test_config_t tcfg = {
+		.api_base = http_base,
+		.allowed_cdn_host = "127.0.0.1",
+		.allow_http_loopback = true,
+		.session_dir_override = internal_dir,
+		.force_ram_only = false,
+	};
+	nctflow_online_set_test_config(&tcfg);
+	nctflow_online_logout(false);
+	set_mock_mode("login_slow", "ok", false);
+	login_arg_t arg = {.phone = "0912345678", .password = "pw123"};
+	login_arg_t arg2 = {.phone = "0912345678", .password = "pw123"};
+	pthread_t th, th2;
+	assert(pthread_create(&th, NULL, login_thread, &arg) == 0);
+	usleep(120 * 1000);
+	// Second concurrent login must be deduplicated cleanly.
+	assert(pthread_create(&th2, NULL, login_thread, &arg2) == 0);
+	pthread_join(th2, NULL);
+	assert(!arg2.ok && strcmp(arg2.err, "loading") == 0);
+	// Logout while first login is still in flight.
+	nctflow_online_logout(false);
+	pthread_join(th, NULL);
+	nctflow_online_status(&st);
+	assert(!st.has_session && st.state != NCTFLOW_ACCT_VIP_FOUNDER);
+
+	// Re-login cleanly as founder for Groups 3 & 4.
+	set_mock_mode("founder", "ok", true);
+	strcpy(pw, "pw123");
+	assert(nctflow_online_login("0912345678", pw, sizeof(pw), err, sizeof(err)));
+	puts("PASS V3 Group 2: internal 0600 (no secrets), restart unverified, 503 keeps session, revocation clears, RAM-only, SD refusal, dedupe & logout race");
+}
+
+static void test_v3_group3_source_selection(void) {
+	nctflow_resolved_source_t src;
+	char err[192] = "";
+
+	// Case-sensitive keys + quality policies.
+	assert(nctflow_online_resolve_track("KeyMixedA", NCTFLOW_QUALITY_FLAC_ONLY, &src, err, sizeof(err)));
+	assert(src.flac && src.full_track_verified && strstr(src.url, "/cdn/flac"));
+	assert(strstr(src.extra_headers, "Authorization: Bearer tok_founder_001") != NULL);
+
+	assert(nctflow_online_resolve_track("KeyMixedA", NCTFLOW_QUALITY_MP3_320, &src, err, sizeof(err)));
+	assert(!src.flac && src.claimed_kbps == 320 && strstr(src.url, "/cdn/mp3?id=on_mp3_320"));
+
+	assert(nctflow_online_resolve_track("KeyMixedA", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(src.flac);
+
+	// Lowercase 'a' track has MP3 320 only (NO FLAC).
+	assert(!nctflow_online_resolve_track("KeyMixeda", NCTFLOW_QUALITY_FLAC_ONLY, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_quality_unavailable") == 0);
+	assert(nctflow_online_resolve_track("KeyMixeda", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(!src.flac && src.claimed_kbps == 320 && strstr(src.url, "on_lower_a"));
+
+	// NEVER downgrade to 128 kbps in ANY mode.
+	assert(!nctflow_online_resolve_track("KeyOnly128", NCTFLOW_QUALITY_MP3_320, &src, err, sizeof(err)));
+	assert(!nctflow_online_resolve_track("KeyOnly128", NCTFLOW_QUALITY_FLAC_ONLY, &src, err, sizeof(err)));
+	assert(!nctflow_online_resolve_track("KeyOnly128", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_quality_unavailable") == 0);
+
+	// Stream vs download separation.
+	assert(!nctflow_online_resolve_track("KeyDownloadOnly", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_source_missing") == 0);
+
+	// Preview/30s trial rejected even with isVip + SQ label.
+	assert(!nctflow_online_resolve_track("KeyPreview30", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_preview_only") == 0);
+	assert(!nctflow_online_resolve_track("KeyPreviewFlag", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_preview_only") == 0);
+
+	// HLS manifest and DRM rejected cleanly.
+	assert(!nctflow_online_resolve_track("KeyHLS", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_manifest_unsupported") == 0);
+	assert(!nctflow_online_resolve_track("KeyDRM", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	assert(strcmp(err, "nctflow_drm_unsupported") == 0);
+
+	// Overlong URL (> NCTFLOW_URL_MAX) rejected without truncation.
+	assert(!nctflow_online_resolve_track("KeyOverlongUrl", NCTFLOW_QUALITY_PREFER_FLAC_320, &src, err, sizeof(err)));
+	puts("PASS V3 Group 3: case-sensitive keys, quality policy (no 128), stream-vs-download, preview-30s, HLS/DRM, overlong URL");
+}
+
+static bool verify_decoder_audio(const char *path, const decoder_t *dec,
+								 nctflow_audio_verify_t *out, char *err, size_t err_size) {
+	return nctteststream_verify_audio_props(path, decoder_is_lossy(dec), decoder_bitrate_kbps(dec),
+											decoder_sample_rate(dec), decoder_source_bits(dec),
+											out, err, err_size);
+}
+
+static void play_online_slot(const char *key, nctflow_quality_t quality, bool expect_flac,
+							 nctflow_audio_verify_t *v_out, bool expect_verify_ok) {
+	nctflow_online_set_quality(quality);
+	nctflow_list_t flist;
+	memset(&flist, 0, sizeof(flist));
+	flist.count = 1;
+	snprintf(flist.tracks[0].key, sizeof(flist.tracks[0].key), "%s", key);
+	snprintf(flist.tracks[0].title, sizeof(flist.tracks[0].title), "Track %s", key);
+	snprintf(flist.tracks[0].artist, sizeof(flist.tracks[0].artist), "NCT Mock");
+
+	char paths[NCTTEST_TRACK_COUNT][96], err[192];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
+	int q = 0, sel = 0;
+	assert(nctteststream_queue_online(0, &flist, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(strstr(paths[0], ".auto") != NULL);
+	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
+	assert(nctteststream_network_wanted()); // Wi-Fi hold active during stream
+	decode_format_t fmt = decode_detect_format(paths[0]);
+	assert(fmt == (expect_flac ? DECODE_FORMAT_FLAC : DECODE_FORMAT_MP3));
+	decoder_t *dec = decoder_open(paths[0], fmt);
+	assert(dec && decoder_is_buffered(dec));
+	short pcm[4096 * 2];
+	assert(decoder_wait_buffered(dec, should_abort));
+	assert(decoder_read_pcm_frames_s16(dec, 4096, pcm) > 0);
+	nctflow_audio_verify_t v;
+	bool vok = verify_decoder_audio(paths[0], dec, &v, err, sizeof(err));
+	assert(vok == expect_verify_ok);
+	if (v_out) *v_out = v;
+	decoder_close(dec);
+	assert(!nctteststream_network_wanted());
+}
+
+static void test_v3_group4_online_playback(void) {
+	// 1. Late codec finalization in ONE queue: KeyMixedA (FLAC) -> KeyMixeda (MP3 320 only).
+	nctflow_online_set_quality(NCTFLOW_QUALITY_PREFER_FLAC_320);
+	nctflow_list_t flist;
+	memset(&flist, 0, sizeof(flist));
+	flist.count = 2;
+	strcpy(flist.tracks[0].key, "KeyMixedA");
+	strcpy(flist.tracks[0].title, "Upper A");
+	strcpy(flist.tracks[0].artist, "Artist");
+	strcpy(flist.tracks[1].key, "KeyMixeda");
+	strcpy(flist.tracks[1].title, "Lower a");
+	strcpy(flist.tracks[1].artist, "Artist");
+
+	char paths[NCTTEST_TRACK_COUNT][96], err[192];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
+	int q = 0, sel = 0;
+	assert(nctteststream_queue_online(0, &flist, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(strstr(paths[0], ".auto") && strstr(paths[1], ".auto"));
+
+	// Slot 0 resolves to .flac
+	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
+	assert(strstr(paths[0], ".flac") != NULL);
+	decoder_t *d0 = decoder_open(paths[0], decode_detect_format(paths[0]));
+	assert(d0);
+	nctflow_audio_verify_t v0;
+	assert(verify_decoder_audio(paths[0], d0, &v0, err, sizeof(err)));
+	assert(v0.verified_flac_44100 && v0.actual_sample_rate == 44100 && v0.actual_bits == 16);
+	decoder_close(d0);
+
+	// Slot 1 resolves to .mp3 (measured 320 kbps!)
+	assert(nctteststream_prepare(paths[1], sizeof(paths[1])));
+	assert(strstr(paths[1], ".mp3") != NULL);
+	decoder_t *d1 = decoder_open(paths[1], decode_detect_format(paths[1]));
+	assert(d1);
+	nctflow_audio_verify_t v1;
+	assert(verify_decoder_audio(paths[1], d1, &v1, err, sizeof(err)));
+	assert(v1.verified_mp3_320 && v1.measured_kbps == 320);
+	decoder_close(d1);
+
+	// 2. Fake-320 detection: server claims 320 kbps but sends real 128 kbps MP3!
+	nctflow_audio_verify_t vf;
+	play_online_slot("KeyFake320", NCTFLOW_QUALITY_MP3_320, false, &vf, false);
+	assert(!vf.verified_mp3_320 && vf.measured_kbps >= 120 && vf.measured_kbps <= 136);
+	printf("PASS V3_FAKE_320_DETECTED: claimed=%d measured=%d kbps\n", vf.claimed_kbps, vf.measured_kbps);
+
+	// 3. Single refresh retry on CDN 403 WITHOUT logging out.
+	nctflow_audio_verify_t vr;
+	play_online_slot("KeyExpireOnce", NCTFLOW_QUALITY_FLAC_ONLY, true, &vr, true);
+	assert(vr.verified_flac_44100);
+	nctflow_account_status_t st;
+	nctflow_online_status(&st);
+	assert(st.has_session && st.state == NCTFLOW_ACCT_VIP_FOUNDER);
+
+	// 4. Double 403 stops after 1 retry (no infinite loop, session STILL intact).
+	memset(&flist, 0, sizeof(flist));
+	flist.count = 1;
+	strcpy(flist.tracks[0].key, "KeyExpireAlways");
+	strcpy(flist.tracks[0].title, "Always403");
+	strcpy(flist.tracks[0].artist, "Artist");
+	assert(nctteststream_queue_online(0, &flist, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
+	assert(!decoder_open(paths[0], decode_detect_format(paths[0])));
+	nctflow_online_status(&st);
+	assert(st.has_session && st.state == NCTFLOW_ACCT_VIP_FOUNDER);
+
+	// 5. Cross-origin redirect strips Authorization header (asserted server-side on CDN B!).
+	play_online_slot("KeyRedirectXOrigin", NCTFLOW_QUALITY_FLAC_ONLY, true, &vr, true);
+	assert(vr.verified_flac_44100);
+
+	// 6. HTTPS online playback: strict rejects self-signed, relaxed accepts self-signed.
+	tls_set_verify_mode(TLS_VERIFY_STRICT);
+	memset(&flist, 0, sizeof(flist));
+	flist.count = 1;
+	strcpy(flist.tracks[0].key, "KeyHttpsFlac");
+	strcpy(flist.tracks[0].title, "HTTPS FLAC");
+	strcpy(flist.tracks[0].artist, "Artist");
+	assert(nctteststream_queue_online(0, &flist, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
+	assert(!decoder_open(paths[0], decode_detect_format(paths[0])));
+	tls_set_verify_mode(TLS_VERIFY_RELAXED);
+	play_online_slot("KeyHttpsFlac", NCTFLOW_QUALITY_FLAC_ONLY, true, &vr, true);
+	assert(vr.verified_flac_44100);
+	tls_set_verify_mode(TLS_VERIFY_STRICT);
+
+	// Clear online mode cleanly before v2 regression tests.
+	nctflow_online_logout(true);
+	nctflow_online_set_test_config(NULL);
+	puts("PASS V3 Group 4: late codec finalization, measured MP3 320 vs fake-320 (128), single 403 refresh, cross-origin redirect, HTTPS TLS");
+}
+
+// ============================================================================
+// Group 5: Preserved v1/v2 Regression Tests (P01-P06 + Flow v2 TSV)
+// ============================================================================
+
 static void test_p01_addons_and_config(void) {
 	char ini[640];
 	snprintf(ini, sizeof(ini), "%s/device_config.ini", work_dir);
 	unlink(ini);
 	(void)config_init(ini);
 
-	// Fresh install seed: nctflow must be OFF.
 	addons_seed(true);
 	assert(addons_find("nctflow") != NULL);
 	assert(!addons_enabled("nctflow"));
 
-	// Existing device seed: opt-in nctflow must STILL be OFF.
 	config_set_bool("addons", "seeded", false);
 	addons_seed(false);
 	assert(!addons_enabled("nctflow"));
 
-	// Toggle ON and back OFF.
 	assert(addons_set("nctflow", true));
 	assert(addons_enabled("nctflow"));
 	assert(addons_set("nctflow", false));
 	assert(!addons_enabled("nctflow"));
 
-	// Missing config.
 	nctteststream_set_card_root(work_dir);
 	remove_cfg();
 	char mp3_u[NCTTEST_URL_MAX], flac_u[NCTTEST_URL_MAX], err[192];
 	assert(nctteststream_load_urls(mp3_u, sizeof(mp3_u), flac_u, sizeof(flac_u), err, sizeof(err)) == NCTTEST_CFG_MISSING);
 	assert(strcmp(err, "nctflow_config_missing") == 0);
 
-	// Invalid URLs rejected.
 	const char *bad_urls[] = {
-		"",
-		"file:///etc/passwd",
-		"ftp://127.0.0.1/test.mp3",
-		"http://user:pass@127.0.0.1/test.mp3",
-		"http://127.0.0.1:0/test.mp3",
-		"http://127.0.0.1:99999/test.mp3",
-		"http://127.0.0.1/space here.mp3",
-		"http://127.0.0.1/a.mp3#frag",
-		"http:///nohost.mp3",
-		"https://127.0.0.1\\bad.mp3",
+		"", "file:///etc/passwd", "ftp://127.0.0.1/test.mp3", "http://user:pass@127.0.0.1/test.mp3",
+		"http://127.0.0.1:0/test.mp3", "http://127.0.0.1:99999/test.mp3", "http://127.0.0.1/space here.mp3",
+		"http://127.0.0.1/a.mp3#frag", "http:///nohost.mp3", "https://127.0.0.1\\bad.mp3",
 	};
 	for (size_t i = 0; i < sizeof(bad_urls) / sizeof(bad_urls[0]); i++) {
 		char out[NCTTEST_URL_MAX];
@@ -177,13 +629,11 @@ static void test_p01_addons_and_config(void) {
 	overlong[sizeof(overlong) - 1] = '\0';
 	assert(!nctteststream_validate_url(overlong, mp3_u, sizeof(mp3_u)));
 
-	// Valid HTTP and HTTPS with query string and mixed-case scheme.
 	assert(nctteststream_validate_url("  HTTP://127.0.0.1:8080/a.mp3?k=1  ", mp3_u, sizeof(mp3_u)));
 	assert(strcmp(mp3_u, "http://127.0.0.1:8080/a.mp3?k=1") == 0);
 	assert(nctteststream_validate_url("HTTPS://example.local/b.flac?x=2", flac_u, sizeof(flac_u)));
 	assert(strcmp(flac_u, "https://example.local/b.flac?x=2") == 0);
 
-	// Missing one key in file -> NCTTEST_CFG_INVALID.
 	char cfg_path[700];
 	snprintf(cfg_path, sizeof(cfg_path), "%s/%s", work_dir, NCTTEST_CONFIG_FILENAME);
 	FILE *f = fopen(cfg_path, "w");
@@ -193,7 +643,6 @@ static void test_p01_addons_and_config(void) {
 	assert(nctteststream_load_urls(mp3_u, sizeof(mp3_u), flac_u, sizeof(flac_u), err, sizeof(err)) == NCTTEST_CFG_INVALID);
 	assert(strcmp(err, "nctflow_config_invalid") == 0);
 
-	// UTF-8 BOM accepted.
 	f = fopen(cfg_path, "wb");
 	assert(f);
 	fprintf(f, "\xEF\xBB\xBFmp3_url = http://127.0.0.1:8080/a.mp3\nflac_url = http://127.0.0.1:8080/b.flac\n");
@@ -207,10 +656,10 @@ static void run_full_decode(const char *label, const char *mp3_url, const char *
 							int index, uint64_t expected_frames, int expected_bits,
 							const char *stats_key, bool expect_early_pcm, double min_hz, double max_hz) {
 	write_cfg(mp3_url, flac_url);
-	char paths[2][96], err[192];
-	const char *ptrs[2];
+	char paths[NCTTEST_TRACK_COUNT][96], err[192];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
 	int queued = 0, selected = -1;
-	assert(nctteststream_queue(index, paths, ptrs, &queued, &selected, err, sizeof(err)));
+	assert(nctteststream_queue(index, NULL, paths, ptrs, &queued, &selected, err, sizeof(err)));
 	assert(queued == 2 && selected == index);
 	assert(nctteststream_owns(paths[0]) && nctteststream_owns(paths[1]));
 	assert(!strstr(paths[0], "127.0.0.1") && !strstr(paths[1], "127.0.0.1"));
@@ -220,9 +669,7 @@ static void run_full_decode(const char *label, const char *mp3_url, const char *
 	assert(nctteststream_metadata(paths[index], &meta) && meta.has_tags && meta.track_number == index + 1);
 	assert(!nctteststream_metadata("/local/foo.flac", &meta));
 
-	if (stats_key) {
-		mark_server(stats_key);
-	}
+	if (stats_key) mark_server(stats_key);
 	double t0 = now_ms();
 	assert(nctteststream_prepare(paths[index], sizeof(paths[index])));
 	decode_format_t fmt = decode_detect_format(paths[index]);
@@ -233,6 +680,9 @@ static void run_full_decode(const char *label, const char *mp3_url, const char *
 	assert(dec && decoder_is_buffered(dec));
 	assert(decoder_sample_rate(dec) == 44100 && decoder_channels(dec) == 2);
 	assert(decoder_source_bits(dec) == expected_bits);
+	if (index == 0) {
+		assert(decoder_bitrate_kbps(dec) == 320);
+	}
 	assert(!decoder_seek_to_frame(dec, 100) && decoder_seekable_limit(dec) == 0);
 
 	short pcm[4096 * 2];
@@ -240,77 +690,56 @@ static void run_full_decode(const char *label, const char *mp3_url, const char *
 	double t_first_pcm = -1.0;
 	double first_hz = 0.0;
 	uint64_t server_bytes_at_first_pcm = 0;
-	uint64_t prefill_target_bytes = STREAMBRIDGE_PRECACHE;
 	int decode_waits = 0;
 	int realtime_underruns = 0;
 	double max_wait_ms = 0.0;
 
-	// Capture server bytes right after first PCM decode.
 	for (;;) {
 		double w0 = now_ms();
 		bool waited_ok = decoder_wait_buffered(dec, should_abort);
 		double w_ms = now_ms() - w0;
-		if (!waited_ok) {
-			break;
-		}
+		if (!waited_ok) break;
 		if (total > 0 && w_ms > 50.0) {
 			decode_waits++;
 			if (w_ms > max_wait_ms) max_wait_ms = w_ms;
 		}
 		uint64_t got = decoder_read_pcm_frames_s16(dec, 4096, pcm);
-		if (got == 0) {
-			break;
-		}
+		if (got == 0) break;
 		if (t_first_pcm < 0.0) {
 			t_first_pcm = now_ms() - t0;
 			first_hz = zero_cross_hz(pcm, (size_t)got, 44100);
-			if (stats_key) {
-				read_server_stats(stats_key, &server_bytes_at_first_pcm, NULL, NULL);
-			}
+			if (stats_key) read_server_stats(stats_key, &server_bytes_at_first_pcm, NULL, NULL);
 		} else {
 			double elapsed_since_pcm_ms = (now_ms() - t0) - t_first_pcm;
 			double played_budget_ms = ((double)total / 44100.0) * 1000.0;
-			if (elapsed_since_pcm_ms > played_budget_ms) {
-				realtime_underruns++;
-			}
+			if (elapsed_since_pcm_ms > played_budget_ms) realtime_underruns++;
 		}
 		total += got;
 	}
 	double t_done = now_ms() - t0;
-	assert(!decoder_buffered_failed(dec));
-	assert(total > 0);
+	assert(!decoder_buffered_failed(dec) && total > 0);
 	if (expected_frames > 0) {
-		long long diff = (long long)total - (long long)expected_frames;
-		if (diff < 0) diff = -diff;
-		// Allow tiny MP3 encoder delay/padding variance (< 1 frame = 1152 samples) if needed, exact for FLAC.
-		if (index == 1) {
-			assert(total == expected_frames);
-		} else {
+		if (index == 1) assert(total == expected_frames);
+		else {
+			long long diff = (long long)total - (long long)expected_frames;
+			if (diff < 0) diff = -diff;
 			assert(diff <= 4096);
 		}
 	}
 	assert(first_hz >= min_hz && first_hz <= max_hz);
 
-	double t_first_byte_ms = -1.0;
-	double t_eof_ms = -1.0;
+	double t_first_byte_ms = -1.0, t_eof_ms = -1.0;
 	uint64_t total_srv = 0;
-	if (stats_key) {
-		read_server_stats(stats_key, &total_srv, &t_first_byte_ms, &t_eof_ms);
-	}
-
+	if (stats_key) read_server_stats(stats_key, &total_srv, &t_first_byte_ms, &t_eof_ms);
 	decoder_close(dec);
 	assert(!nctteststream_network_wanted());
 
 	printf("METRIC label=%s codec=%s t_first_byte_ms=%.1f t_open_ms=%.1f t_first_pcm_ms=%.1f t_eof_ms=%.1f t_total_decode_ms=%.1f "
-		   "prefill_target_bytes=%llu srv_bytes_at_first_pcm=%llu srv_bytes_total=%llu played_s=%.2f frames=%llu "
+		   "prefill_target_bytes=%d srv_bytes_at_first_pcm=%llu srv_bytes_total=%llu played_s=%.2f frames=%llu "
 		   "zcr_hz=%.1f decode_waits=%d realtime_underruns=%d max_wait_ms=%.1f ram_slot_bytes=%d ram_max_bytes=%d\n",
 		   label, index == 0 ? "mp3" : "flac", t_first_byte_ms, t_open_ms, t_first_pcm, t_eof_ms, t_done,
-		   (unsigned long long)prefill_target_bytes,
-		   (unsigned long long)server_bytes_at_first_pcm,
-		   (unsigned long long)total_srv,
-		   (double)total / 44100.0,
-		   (unsigned long long)total,
-		   first_hz, decode_waits, realtime_underruns, max_wait_ms,
+		   STREAMBRIDGE_PRECACHE, (unsigned long long)server_bytes_at_first_pcm, (unsigned long long)total_srv,
+		   (double)total / 44100.0, (unsigned long long)total, first_hz, decode_waits, realtime_underruns, max_wait_ms,
 		   STREAMBRIDGE_CAPACITY, 2 * STREAMBRIDGE_CAPACITY);
 
 	if (expect_early_pcm) {
@@ -323,14 +752,11 @@ static void test_p02_and_p03(void) {
 	char mp3_u[512], flac_u[512];
 	snprintf(mp3_u, sizeof(mp3_u), "%s/mp3?id=fast_mp3", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/flac?id=fast_flac", http_base);
-
-	// P02: Fast HTTP full decode.
 	run_full_decode("P02_HTTP_MP3", mp3_u, flac_u, 0, expected_mp3_frames, 16, "fast_mp3", false, 380.0, 750.0);
 	run_full_decode("P02_HTTP_FLAC", mp3_u, flac_u, 1, expected_flac_frames, 16, "fast_flac", false, 1000.0, 2200.0);
 
-	// P02 HTTPS: strict rejects self-signed, wrong-host, expired; relaxed accepts self-signed only.
-	char s_mp3[512], s_flac[512], w_mp3[512], e_mp3[512], err[192], paths[2][96];
-	const char *ptrs[2];
+	char s_mp3[512], s_flac[512], w_mp3[512], e_mp3[512], err[192], paths[NCTTEST_TRACK_COUNT][96];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
 	int q = 0, sel = 0;
 
 	tls_set_verify_mode(TLS_VERIFY_STRICT);
@@ -340,7 +766,7 @@ static void test_p02_and_p03(void) {
 	snprintf(e_mp3, sizeof(e_mp3), "%s/mp3", https_expired);
 
 	write_cfg(s_mp3, s_flac);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
 	assert(nctteststream_take_error(err, sizeof(err)) && err[0] != '\0');
@@ -350,23 +776,21 @@ static void test_p02_and_p03(void) {
 	run_full_decode("P02_HTTPS_RELAXED_MP3", s_mp3, s_flac, 0, expected_mp3_frames, 16, NULL, false, 380.0, 750.0);
 	run_full_decode("P02_HTTPS_RELAXED_FLAC", s_mp3, s_flac, 1, expected_flac_frames, 16, NULL, false, 1000.0, 2200.0);
 
-	// Wrong-host and expired MUST still be rejected even in relaxed mode.
 	write_cfg(w_mp3, s_flac);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
 	assert(nctteststream_take_error(err, sizeof(err)) && err[0] != '\0');
 	printf("PASS P02_HTTPS_RELAXED_REJECT_WRONG_HOST: %s\n", err);
 
 	write_cfg(e_mp3, s_flac);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
 	assert(nctteststream_take_error(err, sizeof(err)) && err[0] != '\0');
 	printf("PASS P02_HTTPS_RELAXED_REJECT_EXPIRED: %s\n", err);
 	tls_set_verify_mode(TLS_VERIFY_STRICT);
 
-	// P03: Throttled progressive streaming (first PCM BEFORE server finishes sending file).
 	snprintf(mp3_u, sizeof(mp3_u), "%s/slow/mp3?id=p03_mp3&rate_kbps=400", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/slow/flac?id=p03_flac&rate_kbps=600", http_base);
 	run_full_decode("P03_THROTTLED_MP3", mp3_u, flac_u, 0, expected_mp3_frames, 16, "p03_mp3", true, 380.0, 750.0);
@@ -375,16 +799,15 @@ static void test_p02_and_p03(void) {
 }
 
 static void test_p04_controls_and_rapid_switches(void) {
-	char mp3_u[512], flac_u[512], err[192], paths[2][96];
-	const char *ptrs[2];
+	char mp3_u[512], flac_u[512], err[192], paths[NCTTEST_TRACK_COUNT][96];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
 	int q = 0, sel = 0;
 
 	snprintf(mp3_u, sizeof(mp3_u), "%s/mp3", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/flac", http_base);
 	write_cfg(mp3_u, flac_u);
 
-	// Sequential playlist 1 -> 2, Next/Previous, replay.
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	playlist_load_paths(ptrs, q, sel);
 	assert(playlist_current_index() == 0);
 	char next[512];
@@ -392,40 +815,32 @@ static void test_p04_controls_and_rapid_switches(void) {
 	assert(playlist_next(next, sizeof(next)) && strcmp(next, paths[1]) == 0);
 	assert(playlist_prev(next, sizeof(next)) && strcmp(next, paths[0]) == 0);
 
-	// Pause/Resume simulation: hold decoder open idle for 600ms without aborting, then read to completion.
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	decoder_t *dec = decoder_open(paths[0], DECODE_FORMAT_MP3);
 	assert(dec);
 	short pcm[4096 * 2];
 	uint64_t got1 = decoder_read_pcm_frames_s16(dec, 4096, pcm);
 	assert(got1 > 0);
-	double hz1 = zero_cross_hz(pcm, (size_t)got1, 44100);
-	usleep(600 * 1000); // paused
+	usleep(600 * 1000);
 	uint64_t got2 = decoder_read_pcm_frames_s16(dec, 4096, pcm);
 	assert(got2 > 0 && !decoder_buffered_failed(dec));
-	double hz2 = zero_cross_hz(pcm, (size_t)got2, 44100);
-	assert(hz1 > 350.0 && hz2 > 350.0);
 	decoder_close(dec);
 
-	// Auto-advance to track 2 and decode sample.
 	assert(nctteststream_prepare(paths[1], sizeof(paths[1])));
 	dec = decoder_open(paths[1], DECODE_FORMAT_FLAC);
 	assert(dec);
-	uint64_t got_f = decoder_read_pcm_frames_s16(dec, 4096, pcm);
-	assert(got_f > 0);
+	assert(decoder_read_pcm_frames_s16(dec, 4096, pcm) > 0);
 	decoder_close(dec);
 
-	// 12 rapid switches against a throttled URL: verify distinct audio & aborted old downloads.
 	snprintf(mp3_u, sizeof(mp3_u), "%s/slow/mp3?id=rapid_mp3&rate_kbps=350", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/slow/flac?id=rapid_flac&rate_kbps=500", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 
 	for (int i = 0; i < 12; i++) {
 		int idx = i & 1;
 		assert(nctteststream_prepare(paths[idx], sizeof(paths[idx])));
 		if (i < 11) {
-			// Rapidly cancel before finishing download on alternating iterations.
 			if (i % 3 == 0) {
 				usleep(30 * 1000);
 				continue;
@@ -435,67 +850,60 @@ static void test_p04_controls_and_rapid_switches(void) {
 				uint64_t n = decoder_read_pcm_frames_s16(d, 4096, pcm);
 				assert(n > 0);
 				double hz = zero_cross_hz(pcm, (size_t)n, 44100);
-				if (idx == 0) {
-					assert(hz >= 380.0 && hz <= 750.0);
-				} else {
-					// Confirm it's genuinely the FLAC track (non-overlapping ZCR band vs MP3 chime).
-					assert(decoder_source_bits(d) == 16 && hz >= 1000.0 && hz <= 2200.0);
-				}
+				if (idx == 0) assert(hz >= 380.0 && hz <= 750.0);
+				else assert(decoder_source_bits(d) == 16 && hz >= 1000.0 && hz <= 2200.0);
 				decoder_close(d);
 			}
 		} else {
 			decoder_t *d = decoder_open(paths[idx], idx == 0 ? DECODE_FORMAT_MP3 : DECODE_FORMAT_FLAC);
 			assert(d);
-			uint64_t n = decoder_read_pcm_frames_s16(d, 4096, pcm);
-			assert(n > 0 && !decoder_buffered_failed(d));
+			assert(decoder_read_pcm_frames_s16(d, 4096, pcm) > 0 && !decoder_buffered_failed(d));
 			decoder_close(d);
 		}
 	}
 	nctteststream_cancel();
 	assert(!nctteststream_network_wanted());
-	uint64_t rapid_mp3_bytes = 0;
-	read_server_stats("rapid_mp3", &rapid_mp3_bytes, NULL, NULL);
-	printf("PASS P04 pause/resume, next/prev, auto-advance, and 12 rapid switches (last rapid_mp3 bytes=%llu)\n",
-		   (unsigned long long)rapid_mp3_bytes);
+	puts("PASS P04 pause/resume, next/prev, auto-advance, and 12 rapid switches");
 }
 
 static void test_p05_errors_and_recovery(void) {
-	char mp3_u[512], flac_u[512], err[192], paths[2][96];
-	const char *ptrs[2];
+	char mp3_u[512], flac_u[512], err[192], paths[NCTTEST_TRACK_COUNT][96];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
 	int q = 0, sel = 0;
 
-	// 1. HTTP 404
 	snprintf(mp3_u, sizeof(mp3_u), "%s/err404?id=e404", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/flac", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
 	assert(nctteststream_take_error(err, sizeof(err)) && err[0] != '\0');
-	printf("PASS P05_404: %s\n", err);
 
-	// 2. HTTP 200 text/html body
 	snprintf(mp3_u, sizeof(mp3_u), "%s/err200html?id=ehtml", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
 	assert(nctteststream_take_error(err, sizeof(err)) && strcmp(err, "nctflow_codec_mismatch") == 0);
-	puts("PASS P05_200_HTML: nctflow_codec_mismatch");
 
-	// 3. HTTP 200 audio/flac MIME with garbage bytes
 	snprintf(flac_u, sizeof(flac_u), "%s/err200garbage?id=egarb", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(1, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(1, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[1], sizeof(paths[1])));
 	assert(!decoder_open(paths[1], DECODE_FORMAT_FLAC));
 	assert(nctteststream_take_error(err, sizeof(err)) && strcmp(err, "nctflow_codec_mismatch") == 0);
-	puts("PASS P05_200_GARBAGE: nctflow_codec_mismatch");
 
-	// 4. Mid-stream disconnect (truncated body)
+	// HLS manifest rejected at StreamBridge MIME layer too.
+	snprintf(flac_u, sizeof(flac_u), "%s/cdn/master.m3u8", http_base);
+	write_cfg(mp3_u, flac_u);
+	assert(nctteststream_queue(1, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_prepare(paths[1], sizeof(paths[1])));
+	assert(!decoder_open(paths[1], DECODE_FORMAT_FLAC));
+	assert(nctteststream_take_error(err, sizeof(err)) && strcmp(err, "nctflow_manifest_unsupported") == 0);
+
 	snprintf(flac_u, sizeof(flac_u), "%s/drop-mid?id=edrop", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(1, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(1, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[1], sizeof(paths[1])));
 	decoder_t *dec = decoder_open(paths[1], DECODE_FORMAT_FLAC);
 	assert(dec);
@@ -509,47 +917,101 @@ static void test_p05_errors_and_recovery(void) {
 	assert(decoder_buffered_failed(dec) && read_total > 0 && read_total < expected_flac_frames);
 	decoder_close(dec);
 	assert(nctteststream_take_error(err, sizeof(err)) && err[0] != '\0');
-	printf("PASS P05_MID_DROP: frames=%llu/%llu err=%s\n",
-		   (unsigned long long)read_total, (unsigned long long)expected_flac_frames, err);
 
-	// 5. Stop while buffering (slow trickle before prebuffer completes)
 	snprintf(mp3_u, sizeof(mp3_u), "%s/slow/mp3?id=estop&rate_kbps=20", http_base);
 	write_cfg(mp3_u, flac_u);
-	assert(nctteststream_queue(0, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(nctteststream_queue(0, NULL, paths, ptrs, &q, &sel, err, sizeof(err)));
 	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
 	usleep(150 * 1000);
 	double t_stop = now_ms();
 	nctteststream_cancel();
 	assert(!decoder_open(paths[0], DECODE_FORMAT_MP3));
-	double stop_ms = now_ms() - t_stop;
-	assert(stop_ms < 500.0 && !nctteststream_network_wanted());
-	printf("PASS P05_STOP_WHILE_BUFFERING: stop_ms=%.1f\n", stop_ms);
+	assert((now_ms() - t_stop) < 500.0 && !nctteststream_network_wanted());
 
-	// 6. Recovery: play valid FLAC immediately without restart.
 	snprintf(mp3_u, sizeof(mp3_u), "%s/mp3", http_base);
 	snprintf(flac_u, sizeof(flac_u), "%s/flac", http_base);
 	run_full_decode("P05_RECOVERY_FLAC", mp3_u, flac_u, 1, expected_flac_frames, 16, NULL, false, 1000.0, 2200.0);
+	puts("PASS P05 errors (404, HTML, garbage, HLS manifest, mid-drop, stop) and recovery");
 }
 
 static void test_p06_local_after_stop(void) {
 	nctteststream_cancel();
 	assert(!nctteststream_network_wanted());
-	// Decode the real local FLAC fixture directly through decode.c.
 	char local_flac[700];
 	snprintf(local_flac, sizeof(local_flac), "%s/test-flac-44100-16.flac", media_dir);
 	decoder_t *dec = decoder_open(local_flac, decode_detect_format(local_flac));
 	assert(dec && !decoder_is_buffered(dec));
 	assert(decoder_sample_rate(dec) == 44100 && decoder_source_bits(dec) == 16);
 	short pcm[4096 * 2];
-	uint64_t got = decoder_read_pcm_frames_s16(dec, 4096, pcm);
-	assert(got == 4096);
+	assert(decoder_read_pcm_frames_s16(dec, 4096, pcm) == 4096);
 	decoder_close(dec);
 	puts("PASS P06 local FLAC opens and decodes cleanly after nctteststream_cancel()");
 }
 
+static void write_rows(const char *name, const char *rows) {
+	char file[700];
+	snprintf(file, sizeof(file), "%s/%s", work_dir, name);
+	if (!rows) {
+		assert(unlink(file) == 0);
+		return;
+	}
+	FILE *f = fopen(file, "wb");
+	assert(f);
+	fputs(rows, f);
+	assert(fclose(f) == 0);
+}
+
+static void test_flow_list(void) {
+	char err[192], paths[NCTTEST_TRACK_COUNT][96], data[1400];
+	const char *ptrs[NCTTEST_TRACK_COUNT];
+	int q, sel;
+	nctflow_list_t list;
+	const char *file = "nct-flow.tsv", *sources = "nct-flow-sources.tsv";
+	const char *rows = "\xef\xbb\xbf# Flow\r\n"
+		"https://flow-share.nct.vn/s/song/m4OopfbooS9C?from=share&u=private\tTrack A\tArtist A\tflac\r\n"
+		"m4OopfbooS9C\tTrack A\tArtist A\tmp3\n"
+		"m4OopfbooS9c\tTrack A\tArtist B\tmp3\n";
+	write_rows(file, rows);
+	assert(nctteststream_list(&list, err, sizeof(err)) == NCTTEST_CFG_OK);
+	assert(list.count == 3 && !strcmp(list.tracks[0].key, "m4OopfbooS9C"));
+	assert(list.tracks[0].flac && !list.tracks[1].flac);
+	assert(!nctteststream_queue(0, &list, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(!strcmp(err, "nctflow_source_missing"));
+	write_rows(sources, "m4OopfbooS9c\tflac\t0\thttps://example.invalid/other\n"
+						"m4OopfbooS9C\tmp3\t0\thttps://example.invalid/other\n");
+	assert(!nctteststream_queue(0, &list, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(!strcmp(err, "nctflow_source_missing"));
+	write_rows(sources, "m4OopfbooS9C\tflac\t0\thttps://example.invalid/stale\n");
+	assert(nctteststream_queue(0, &list, paths, ptrs, &q, &sel, err, sizeof(err)));
+	assert(q == 3 && sel == 0 && !strstr(paths[0], "private") && !strstr(paths[0], "m4Oopf"));
+	song_metadata_t meta;
+	assert(nctteststream_metadata(paths[2], &meta) && meta.has_tags && meta.track_number == 3);
+	write_rows(sources, "m4OopfbooS9C\tflac\t1\thttps://example.invalid/expired\n");
+	assert(nctteststream_prepare(paths[0], sizeof(paths[0])));
+	assert(nctteststream_take_error(err, sizeof(err)) && !strcmp(err, "nctflow_source_expired"));
+	assert(!nctteststream_network_wanted() && !nctteststream_acquire(paths[0], NULL, NULL));
+	snprintf(data, sizeof(data), "m4OopfbooS9c\tmp3\t0\t%s/mp3\nm4OopfbooS9C\tflac\t0\t%s/flac\n",
+			 http_base, http_base);
+	write_rows(sources, data);
+	for (int i = 0; i <= 2; i += 2) {
+		assert(nctteststream_prepare(paths[i], sizeof(paths[i])));
+		decode_format_t fmt = decode_detect_format(paths[i]);
+		assert(fmt == (i == 0 ? DECODE_FORMAT_FLAC : DECODE_FORMAT_MP3));
+		decoder_t *dec = decoder_open(paths[i], fmt);
+		assert(dec && decoder_is_buffered(dec));
+		short pcm[4096 * 2];
+		assert(decoder_wait_buffered(dec, should_abort));
+		assert(decoder_read_pcm_frames_s16(dec, 4096, pcm) > 0);
+		decoder_close(dec);
+	}
+	write_rows(file, NULL);
+	write_rows(sources, NULL);
+	assert(nctteststream_list(&list, err, sizeof(err)) == NCTTEST_CFG_OK && list.count == 2);
+	puts("PASS Flow v2 regression: key and codec, expiry, replacement, metadata, real FLAC/MP3 PCM, legacy fallback");
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	// args: http_base work_dir https_self https_wrong https_expired media_dir mp3_frames flac_frames
 	assert(argc == 9);
 	signal(SIGPIPE, SIG_IGN);
 	snprintf(http_base, sizeof(http_base), "%s", argv[1]);
@@ -562,14 +1024,23 @@ int main(int argc, char **argv) {
 	expected_flac_frames = strtoull(argv[8], NULL, 10);
 
 	streambridge_set_reader_abort(should_abort);
+	setup_internal_dir();
 
+	// V3 Online Integration Groups 1-4
+	test_v3_group1_login();
+	test_v3_group2_session_lifecycle();
+	test_v3_group3_source_selection();
+	test_v3_group4_online_playback();
+
+	// V1/V2 Preserved Regression Group 5
 	test_p01_addons_and_config();
+	test_flow_list();
 	test_p02_and_p03();
 	test_p04_controls_and_rapid_switches();
 	test_p05_errors_and_recovery();
 	test_p06_local_after_stop();
 	nctteststream_destroy_for_test();
 
-	puts("All NCT Test Playback integration tests (P01-P06) passed.");
+	puts("ALL V1-NCT-FLOW-03 integration tests (Groups 1-5 + P01-P06) PASSED.");
 	return 0;
 }

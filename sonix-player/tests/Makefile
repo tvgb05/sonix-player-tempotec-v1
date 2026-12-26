@@ -19,7 +19,9 @@ LDFLAGS += -Wl,--gc-sections
 CORE = $(ROOT)/src/system/streaming/subsonic.c \
        $(ROOT)/src/system/streaming/streambridge.c \
        $(ROOT)/src/system/streaming/subsonicstream.c \
+       $(ROOT)/src/system/streaming/nctflow_online.c \
        $(ROOT)/src/system/streaming/nctteststream.c \
+       $(ROOT)/src/system/library/tagtext.c $(ROOT)/src/system/library/jisx0208.c \
        $(ROOT)/src/system/image/png_scaled.c \
        $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
        $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/md5.c \

@@ -1137,6 +1137,50 @@ bool http_get_ex(const char *url, const char *extra_headers, bool want_error_bod
 	return http_request(url, &req, out, out_len, limit, timeout_secs, status_out);
 }
 
+static bool same_origin(const url_t *a, const url_t *b) {
+	return a && b && a->secure == b->secure && a->port == b->port && strcasecmp(a->host, b->host) == 0;
+}
+
+static bool is_sensitive_header_line(const char *line, size_t len) {
+	static const char *const names[] = {
+		"Authorization:", "Cookie:", "Proxy-Authorization:",
+		"X-Auth-Token:", "X-Session-Token:", "X-Access-Token:", "X-Token:",
+	};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		size_t n = strlen(names[i]);
+		if (len >= n && strncasecmp(line, names[i], n) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool strip_sensitive_headers(const char *headers, char *out, size_t out_size) {
+	if (!out || !out_size) {
+		return false;
+	}
+	out[0] = '\0';
+	if (!headers || !headers[0]) {
+		return true;
+	}
+	size_t used = 0;
+	const char *p = headers;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
+		if (!is_sensitive_header_line(p, len)) {
+			if (used + len >= out_size) {
+				return false;
+			}
+			memcpy(out + used, p, len);
+			used += len;
+			out[used] = '\0';
+		}
+		p += len;
+	}
+	return true;
+}
+
 bool http_request(const char *url, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs,
 				  int *status_out) {
 	static const http_req_t plain_get;
@@ -1159,8 +1203,10 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 	}
 
 	// The request changes hop by hop: after a redirect that changes the
-	// method, what gets re-sent is a GET with no body.
+	// method, what gets re-sent is a GET with no body. Sensitive headers are
+	// stripped when crossing origins.
 	http_req_t hop_req = *req;
+	char safe_headers[1024] = "";
 
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		url_t u;
@@ -1211,14 +1257,32 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 		// answer port 80 with nothing but a redirect to their https self.
 		if (location[0] == '/') {
 			char base[512];
-			snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
-			snprintf(current, sizeof(current), "%s%s", base, location);
+			int bn = snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
+			if (bn < 0 || bn >= (int)sizeof(base) ||
+				snprintf(current, sizeof(current), "%s%s", base, location) >= (int)sizeof(current)) {
+				set_last_error("subsonic_invalid_url");
+				return false;
+			}
 		} else {
-			snprintf(current, sizeof(current), "%s", location);
+			if (snprintf(current, sizeof(current), "%s", location) >= (int)sizeof(current)) {
+				set_last_error("subsonic_invalid_url");
+				return false;
+			}
 		}
 		if (req && req->no_https_downgrade && u.secure && strncasecmp(current, "http://", 7) == 0) {
 			set_last_error("subsonic_https_downgrade");
 			return false;
+		}
+		url_t next_u;
+		if (!url_parse(current, &next_u)) {
+			set_last_error(req->no_https_downgrade ? "subsonic_invalid_url" : tr("http_bad_address"), current);
+			return false;
+		}
+		if (hop_req.extra_headers && !same_origin(&u, &next_u)) {
+			if (!strip_sensitive_headers(hop_req.extra_headers, safe_headers, sizeof(safe_headers))) {
+				return false;
+			}
+			hop_req.extra_headers = safe_headers[0] ? safe_headers : NULL;
 		}
 	}
 	return false;
@@ -1381,10 +1445,14 @@ bool http_stream_open_ex(http_stream_t *st, const char *url, int timeout_secs, c
 		return false;
 	}
 
+	http_stream_options_t hop_options = options ? *options : (http_stream_options_t){0};
+	char safe_headers[1024] = "";
+
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		location[0] = '\0';
-		if (stream_open_once(st, current, timeout_secs, &status, location, HTTP_URL_PATH_MAX, options)) {
+		if (stream_open_once(st, current, timeout_secs, &status, location, HTTP_URL_PATH_MAX,
+							 options ? &hop_options : NULL)) {
 			if (options && options->status_out) {
 				*options->status_out = status;
 			}
@@ -1416,10 +1484,35 @@ bool http_stream_open_ex(http_stream_t *st, const char *url, int timeout_secs, c
 		}
 		if (location[0] == '/') {
 			char base[512];
-			snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
-			snprintf(current, HTTP_URL_MAX, "%s%s", base, location);
+			int bn = snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
+			if (bn < 0 || bn >= (int)sizeof(base) ||
+				snprintf(current, HTTP_URL_MAX, "%s%s", base, location) >= HTTP_URL_MAX) {
+				set_last_error("subsonic_invalid_url");
+				free(current);
+				free(location);
+				return false;
+			}
 		} else {
-			snprintf(current, HTTP_URL_MAX, "%s", location);
+			if (snprintf(current, HTTP_URL_MAX, "%s", location) >= HTTP_URL_MAX) {
+				set_last_error("subsonic_invalid_url");
+				free(current);
+				free(location);
+				return false;
+			}
+		}
+		url_t next_u;
+		if (!url_parse(current, &next_u)) {
+			free(current);
+			free(location);
+			return false;
+		}
+		if (hop_options.extra_headers && !same_origin(&u, &next_u)) {
+			if (!strip_sensitive_headers(hop_options.extra_headers, safe_headers, sizeof(safe_headers))) {
+				free(current);
+				free(location);
+				return false;
+			}
+			hop_options.extra_headers = safe_headers[0] ? safe_headers : NULL;
 		}
 	}
 	free(current);

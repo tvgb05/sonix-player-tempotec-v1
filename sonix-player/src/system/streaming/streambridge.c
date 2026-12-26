@@ -15,6 +15,7 @@
 #define FETCH_TIMEOUT 10
 #define READER_TIMEOUT 30
 #define URL_CAP 2048
+#define HEADERS_CAP 512
 #define HEADER_PROBE_WINDOW (32 * 1024)
 
 struct streambridge {
@@ -25,9 +26,11 @@ struct streambridge {
 	size_t capacity, quota, mask, probe_window;
 	uint64_t read_pos, write_pos, floor;
 	unsigned generation, live_generation;
+	int http_status;
 	bool pending, quit, canceled, opened, eof, failed, fetching;
 	int fd; // published/retired under lock; only the worker ever closes it
 	char url[URL_CAP];
+	char extra_headers[HEADERS_CAP];
 	char error[192];
 };
 
@@ -116,23 +119,38 @@ static void *producer(void *arg) {
 		}
 		unsigned generation = b->generation;
 		char url[URL_CAP];
+		char hdrs[HEADERS_CAP];
 		memcpy(url, b->url, sizeof(url));
+		memcpy(hdrs, b->extra_headers, sizeof(hdrs));
 		memset(b->url, 0, sizeof(b->url));
+		memset(b->extra_headers, 0, sizeof(b->extra_headers));
 		b->pending = false;
 		b->live_generation = generation;
 		b->read_pos = b->write_pos = b->floor = 0;
+		b->http_status = 0;
 		b->opened = b->eof = b->failed = false;
 		b->error[0] = '\0';
 		b->fetching = true;
 		pthread_mutex_unlock(&b->lock);
 
 		http_stream_t stream;
+		int http_status = 0;
 		opening_t opening = {b, generation};
-		http_stream_options_t options = {.socket_cb = observe_socket, .socket_user = &opening,
-			.no_icy = true, .no_https_downgrade = true};
+		http_stream_options_t options = {
+			.socket_cb = observe_socket,
+			.socket_user = &opening,
+			.no_icy = true,
+			.no_https_downgrade = true,
+			.extra_headers = hdrs[0] ? hdrs : NULL,
+			.status_out = &http_status,
+		};
 		bool opened = http_stream_open_ex(&stream, url, FETCH_TIMEOUT, &options);
 		memset(url, 0, sizeof(url));
+		memset(hdrs, 0, sizeof(hdrs));
 		pthread_mutex_lock(&b->lock);
+		if (current(b, generation)) {
+			b->http_status = http_status;
+		}
 		if (!opened) {
 			if (current(b, generation)) {
 				fail_locked(b, http_last_error() ? http_last_error() : "subsonic_stream_failed");
@@ -148,14 +166,20 @@ static void *producer(void *arg) {
 			close_stream(b, &stream);
 			continue;
 		}
-		// Subsonic sometimes reports API errors with HTTP 200. Never hand a JSON
-		// or XML failure page to a decoder, even if the track's suffix says MP3.
+		// Subsonic sometimes reports API errors with HTTP 200. Never hand a JSON,
+		// XML, HTML, or HLS/DASH manifest page to a decoder.
 		char mime[sizeof(stream.content_type)];
 		size_t mime_len = strcspn(stream.content_type, "; ");
 		memcpy(mime, stream.content_type, mime_len);
 		mime[mime_len] = '\0';
 		for (size_t i = 0; i < mime_len; i++) {
 			if (mime[i] >= 'A' && mime[i] <= 'Z') mime[i] += 'a' - 'A';
+		}
+		if (strstr(mime, "mpegurl") || strstr(mime, "dash+xml")) {
+			fail_locked(b, "nctflow_manifest_unsupported");
+			pthread_mutex_unlock(&b->lock);
+			close_stream(b, &stream);
+			continue;
 		}
 		if (strstr(mime, "json") || strstr(mime, "xml") || strncmp(mime, "text/", 5) == 0) {
 			fail_locked(b, "subsonic_stream_refused");
@@ -324,6 +348,7 @@ void streambridge_cancel(streambridge_t *b) {
 	b->canceled = true;
 	b->opened = false;
 	memset(b->url, 0, sizeof(b->url));
+	memset(b->extra_headers, 0, sizeof(b->extra_headers));
 	if (b->fd >= 0) {
 		shutdown(b->fd, SHUT_RDWR);
 	}
@@ -347,8 +372,11 @@ void streambridge_destroy(streambridge_t *b) {
 	free(b);
 }
 
-bool streambridge_start(streambridge_t *b, const char *url, bool prefetch) {
+bool streambridge_start_ex(streambridge_t *b, const char *url, bool prefetch, const char *extra_headers) {
 	if (!b || !url || !url[0] || strlen(url) >= sizeof(b->url)) {
+		return false;
+	}
+	if (extra_headers && strlen(extra_headers) >= sizeof(b->extra_headers)) {
 		return false;
 	}
 	pthread_mutex_lock(&b->lock);
@@ -357,13 +385,23 @@ bool streambridge_start(streambridge_t *b, const char *url, bool prefetch) {
 		shutdown(b->fd, SHUT_RDWR);
 	}
 	snprintf(b->url, sizeof(b->url), "%s", url);
+	if (extra_headers && extra_headers[0]) {
+		snprintf(b->extra_headers, sizeof(b->extra_headers), "%s", extra_headers);
+	} else {
+		memset(b->extra_headers, 0, sizeof(b->extra_headers));
+	}
 	b->quota = prefetch && b->capacity > STREAMBRIDGE_PRECACHE ? STREAMBRIDGE_PRECACHE : b->capacity;
+	b->http_status = 0;
 	b->canceled = b->opened = b->eof = b->failed = false;
 	b->error[0] = '\0';
 	b->pending = true;
 	pthread_cond_broadcast(&b->changed);
 	pthread_mutex_unlock(&b->lock);
 	return true;
+}
+
+bool streambridge_start(streambridge_t *b, const char *url, bool prefetch) {
+	return streambridge_start_ex(b, url, prefetch, NULL);
 }
 
 void streambridge_promote(streambridge_t *b) {
@@ -383,6 +421,7 @@ void streambridge_state(streambridge_t *b, streambridge_state_t *out) {
 	out->buffered = buffered(b);
 	out->capacity = b->capacity;
 	out->received = b->live_generation == b->generation ? b->write_pos : 0;
+	out->http_status = b->live_generation == b->generation ? b->http_status : 0;
 	out->opened = b->opened;
 	out->eof = b->eof;
 	out->failed = b->failed;
